@@ -307,7 +307,21 @@ pub(super) async fn business_tool_inner(
     };
     let mut extra_roots =
         crate::tools::tool_approvals::approved_writable_roots(s.state.workspace.root(), s.task)?;
-    let outside = outside_read_paths(tool_workspace.root(), &extra_roots, name, &args);
+    let mut outside = outside_read_paths(tool_workspace.root(), &extra_roots, name, &args);
+    if matches!(name, "db__query" | "db__inspect_schema" | "db__explain") {
+        let host_state_db = resolve_existing_prefix(
+            s.state
+                .workspace
+                .root()
+                .join(".codex-workspace-mcp")
+                .join("codex_state.db"),
+        );
+        outside.retain(|raw| {
+            let clean = crate::tools::file_edit::strip_verbatim_prefix(std::path::Path::new(raw));
+            let resolved = resolve_existing_prefix(clean);
+            resolved != host_state_db
+        });
+    }
     if !outside.is_empty()
         && !matches!(
             s.state.permission_mode,
@@ -711,7 +725,22 @@ pub(super) async fn business_tool_inner(
                         } else {
                             // Plugins that need the calling task inside their handler
                             // scope; every other tool simply runs.
-                            crate::server::builtin_plugins::scoped_plugin(
+                            let approved_db_reads: Vec<std::path::PathBuf> = if matches!(
+                                name,
+                                "db__query" | "db__inspect_schema" | "db__explain"
+                            ) {
+                                outside
+                                    .iter()
+                                    .map(|raw| {
+                                        crate::tools::file_edit::strip_verbatim_prefix(
+                                            std::path::Path::new(raw),
+                                        )
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let run_plugin = crate::server::builtin_plugins::scoped_plugin(
                                 s.task.to_owned(),
                                 guarded,
                                 crate::server::plugin_io::execute(
@@ -721,8 +750,20 @@ pub(super) async fn business_tool_inner(
                                     name,
                                     args.clone(),
                                 ),
-                            )
-                            .await
+                            );
+                            if approved_db_reads.is_empty() {
+                                run_plugin.await
+                            } else {
+                                crate::server::skill_packages::command::scope_command_context(
+                                    crate::server::skill_packages::command::CommandExecutionContext {
+                                        readonly_sqlite_files: approved_db_reads,
+                                        extra_roots: Vec::new(),
+                                        allow_outside_workspace: false,
+                                    },
+                                    run_plugin,
+                                )
+                                .await
+                            }
                         }
                     } => result?,
                     _ = s.cancel.cancelled() => anyhow::bail!("task cancelled during skill tool execution"),
@@ -1145,6 +1186,9 @@ pub(super) fn outside_read_paths(
             | "stat_paths"
             | "copy_path"
             | "ssh__upload"
+            | "db__query"
+            | "db__inspect_schema"
+            | "db__explain"
             | "read_git"
             | "blueprint__overview"
             | "blueprint__open"
@@ -1230,6 +1274,11 @@ pub(super) fn outside_read_paths(
             .chain(
                 (name == "ssh__upload")
                     .then(|| args["local_path"].as_str())
+                    .flatten(),
+            )
+            .chain(
+                matches!(name, "db__query" | "db__inspect_schema" | "db__explain")
+                    .then(|| args["sqlite_path"].as_str())
                     .flatten(),
             )
             .chain(

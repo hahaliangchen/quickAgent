@@ -4,7 +4,7 @@ use crate::{
     drivers::{self, Command, DbDriver, Driver, Pools, QueryRegistry, ReadCancel, Window},
     grid_patch::{self, GridPatch, Patch},
     sql_guard,
-    workspace::Workspace,
+    workspace::{SqliteAccessPolicy, Workspace},
     xlsx_bridge,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -123,22 +123,35 @@ impl Service {
         Ok(json!({"attachment_id":id}))
     }
     fn workspace(&self, root: Option<&str>) -> Result<Workspace> {
-        Workspace::open(
+        self.workspace_with_policy(root, SqliteAccessPolicy::default())
+    }
+    fn workspace_with_policy(
+        &self,
+        root: Option<&str>,
+        policy: SqliteAccessPolicy,
+    ) -> Result<Workspace> {
+        Workspace::open_with_policy(
             root.unwrap_or(
                 self.default_root
                     .to_str()
                     .context("workspace path is not UTF-8")?,
             ),
+            policy,
         )
     }
-    fn profile(&self, w: &Workspace, target: &Target) -> Result<Profile> {
+    fn profile(&self, w: &Workspace, target: &Target, action: &str) -> Result<Profile> {
         match (&target.connection_id, &target.sqlite_path) {
             (Some(id), None) => self.config.get(&w.root, id),
-            (None, Some(path)) => Ok(Profile {
-                name: path.clone(),
-                file_path: Some(path.clone()),
-                ..Profile::default()
-            }),
+            (None, Some(path)) => {
+                let read_only = w.is_readonly_sqlite(path)
+                    || matches!(action, "query" | "explain" | "inspect_schema" | "export_xlsx");
+                Ok(Profile {
+                    name: path.clone(),
+                    read_only,
+                    file_path: Some(path.clone()),
+                    ..Profile::default()
+                })
+            }
             _ => bail!("provide exactly one of connection_id or sqlite_path"),
         }
     }
@@ -196,7 +209,27 @@ impl Service {
         input: Value,
         rpc: bool,
     ) -> Result<Output> {
-        self.call_inner_with_id(action, root, input, rpc, None).await
+        self.call_inner_with_id_and_policy(
+            action,
+            root,
+            SqliteAccessPolicy::default(),
+            input,
+            rpc,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn call_inner_with_policy(
+        &self,
+        action: &str,
+        root: Option<&str>,
+        policy: SqliteAccessPolicy,
+        input: Value,
+        rpc: bool,
+    ) -> Result<Output> {
+        self.call_inner_with_id_and_policy(action, root, policy, input, rpc, None)
+            .await
     }
 
     pub(crate) fn cancel_query(&self, id: uuid::Uuid, early: bool) -> &'static str {
@@ -217,6 +250,26 @@ impl Service {
         rpc: bool,
         id: Option<uuid::Uuid>,
     ) -> Result<Output> {
+        self.call_inner_with_id_and_policy(
+            action,
+            root,
+            SqliteAccessPolicy::default(),
+            input,
+            rpc,
+            id,
+        )
+        .await
+    }
+
+    async fn call_inner_with_id_and_policy(
+        &self,
+        action: &str,
+        root: Option<&str>,
+        policy: SqliteAccessPolicy,
+        input: Value,
+        rpc: bool,
+        id: Option<uuid::Uuid>,
+    ) -> Result<Output> {
         let mut query = match id.filter(|_| matches!(action, "query" | "inspect_schema")) {
             Some(id) => match self.queries.register(id) {
                 Ok(query) => Some(query),
@@ -230,7 +283,7 @@ impl Service {
         };
         let cancel = query.as_ref().map(|q| q.signal());
         let request = async {
-            let dispatch = self.dispatch(action, root, input, rpc, cancel);
+            let dispatch = self.dispatch(action, root, policy, input, rpc, cancel);
             if action == "inspect_schema" {
                 tokio::select! {
                     biased;
@@ -266,12 +319,13 @@ impl Service {
         &self,
         action: &str,
         root: Option<&str>,
+        policy: SqliteAccessPolicy,
         input: Value,
         rpc: bool,
         cancel: Option<&ReadCancel>,
     ) -> Result<Output> {
         diagnostics::phase(Phase::Resolve);
-        let w = self.workspace(root)?;
+        let w = self.workspace_with_policy(root, policy)?;
         diagnostics::phase(Phase::Request);
         let args: Args = parse(input.clone())?;
         if matches!(action, "query" | "explain" | "inspect_schema") {
@@ -428,7 +482,7 @@ impl Service {
                 Some(private),
             )
         } else {
-            (self.profile(&w, &args.target)?, None)
+            (self.profile(&w, &args.target, action)?, None)
         };
         diagnostics::driver(p.driver);
         let result = self

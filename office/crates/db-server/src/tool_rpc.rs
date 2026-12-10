@@ -1,10 +1,14 @@
 use crate::{
     diagnostics::{self, Category, Phase},
     service::{Output, Service},
+    workspace::SqliteAccessPolicy,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Read, Write};
+use std::{
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+};
 pub const MAX_OUT: usize = 200 * 1024;
 const MAX_IN: u64 = 1024 * 1024;
 pub const TOOLS: [&str; 9] = [
@@ -41,6 +45,31 @@ fn encode(value: Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn parse_sqlite_access_policy(params: &Value) -> SqliteAccessPolicy {
+    let Some(access) = params.get("sqlite_access").and_then(Value::as_object) else {
+        return SqliteAccessPolicy::default();
+    };
+    let paths = |key: &str| {
+        access
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+    };
+    SqliteAccessPolicy {
+        readonly_files: paths("readonly_files"),
+        extra_roots: paths("extra_roots"),
+        allow_outside_workspace: access
+            .get("allow_outside_workspace")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
 async fn request(service: &Service, v: Value, expected: Option<&str>) -> Result<Option<Vec<u8>>> {
     let id = v.get("id").cloned().unwrap_or(Value::Null);
     if v["jsonrpc"] != "2.0"
@@ -62,7 +91,11 @@ async fn request(service: &Service, v: Value, expected: Option<&str>) -> Result<
             return service.observe(action, None, async {
                 let response = if let Some(root) = p["workspace_root"].as_str() {
                     let input = p.get("arguments").cloned().unwrap_or(json!({}));
-                    match service.call_inner(action, Some(root), input, true).await {
+                    let policy = parse_sqlite_access_policy(p);
+                    match service
+                        .call_inner_with_policy(action, Some(root), policy, input, true)
+                        .await
+                    {
                         Ok(Output::Json(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                         Ok(Output::Xlsx(_)) => error(id, -32602, "output_path required"),
                         Err(e) => error(id, -32602, &format!("{e:#}")),

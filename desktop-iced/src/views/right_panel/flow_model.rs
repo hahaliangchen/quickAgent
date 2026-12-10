@@ -450,48 +450,41 @@ impl TurnBuilder {
             return None;
         }
 
-        // Promote the final assistant reply of the turn into the specialized `final_reply` hero node,
-        // and demote all earlier assistant narrations into muted `progress` ("阶段进展") nodes.
+        // A running turn only has progress narration; promote a reply after the turn settles.
         let mut final_reply: Option<FlowCardNode> = None;
-
-        // 1. Check post_nodes from the end for the final assistant reply.
-        if let Some(pos) = self.post_nodes.iter().rposition(|n| n.kind == "reply") {
-            let mut node = self.post_nodes.remove(pos);
-            node.kind = "final_reply";
-            node.kind_label = "最终回复";
-            node.title = plain_snippet(&node.full_detail, 64);
-            node.summary = plain_snippet(&node.full_detail, 170);
-            final_reply = Some(node);
-        } else {
-            // 2. Otherwise check the last branch that has a trailing reply (after all tools).
-            let last_branch_reply = self
-                .branches
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(bi, b)| {
-                    b.children
-                        .last()
-                        .filter(|c| c.kind == "reply")
-                        .map(|_| bi)
-                });
-            if let Some(bi) = last_branch_reply {
-                if let Some(mut node) = self.branches[bi].children.pop() {
+        if !force_running {
+            // 1. Check post_nodes from the end for the final assistant reply.
+            if let Some(pos) = self.post_nodes.iter().rposition(|n| n.kind == "reply") {
+                let mut node = self.post_nodes.remove(pos);
+                node.kind = "final_reply";
+                node.kind_label = "最终回复";
+                node.title = plain_snippet(&node.full_detail, 64);
+                node.summary = plain_snippet(&node.full_detail, 170);
+                final_reply = Some(node);
+            } else {
+                // 2. Otherwise check the last branch that has a trailing reply (after all tools).
+                let last_branch_reply =
+                    self.branches.iter().enumerate().rev().find_map(|(bi, b)| {
+                        b.children.last().filter(|c| c.kind == "reply").map(|_| bi)
+                    });
+                if let Some(bi) = last_branch_reply {
+                    if let Some(mut node) = self.branches[bi].children.pop() {
+                        node.kind = "final_reply";
+                        node.kind_label = "最终回复";
+                        node.title = plain_snippet(&node.full_detail, 64);
+                        node.summary = plain_snippet(&node.full_detail, 170);
+                        final_reply = Some(node);
+                    }
+                } else if self.branches.is_empty()
+                    && let Some(pos) = self.pre_nodes.iter().rposition(|n| n.kind == "reply")
+                {
+                    let mut node = self.pre_nodes.remove(pos);
                     node.kind = "final_reply";
                     node.kind_label = "最终回复";
                     node.title = plain_snippet(&node.full_detail, 64);
                     node.summary = plain_snippet(&node.full_detail, 170);
                     final_reply = Some(node);
                 }
-            } else if self.branches.is_empty()
-                && let Some(pos) = self.pre_nodes.iter().rposition(|n| n.kind == "reply")
-            {
-                let mut node = self.pre_nodes.remove(pos);
-                node.kind = "final_reply";
-                node.kind_label = "最终回复";
-                node.title = plain_snippet(&node.full_detail, 64);
-                node.summary = plain_snippet(&node.full_detail, 170);
-                final_reply = Some(node);
             }
         }
 
@@ -993,5 +986,37 @@ mod tests {
         assert!(final_node.full_detail.contains("[school_grade4.rs](src/school_grade4.rs#L10)"));
         assert!(!final_node.title.contains("**"));
         assert!(!final_node.title.contains("src/school_grade4.rs"));
+    }
+
+    #[test]
+    fn running_turn_does_not_promote_progress_to_final_reply() {
+        let blocks = vec![
+            TranscriptBlock::User {
+                seq: 1,
+                turn: 1,
+                text: "继续执行检查".into(),
+                studio_badge: None,
+                attachments: Vec::new(),
+                interjection: false,
+            },
+            TranscriptBlock::Assistant {
+                seq: 2,
+                turn: 1,
+                text: "我正在继续检查，尚未完成".into(),
+                reasoning: String::new(),
+                streaming: false,
+                tool_progress: None,
+                question: None,
+            },
+            tool_block(3, "read_file", "读取了文件", "继续核对源码", json!({})),
+        ];
+
+        let turns = build_flow_turns_from_blocks(&blocks, true);
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.status, "running");
+        assert!(turn.final_reply.is_none());
+        assert!(turn.pre_nodes.iter().any(|node| node.kind == "progress"));
+        assert!(turn.pre_nodes.iter().all(|node| node.kind != "final_reply"));
     }
 }

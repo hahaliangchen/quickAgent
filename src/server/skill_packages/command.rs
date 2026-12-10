@@ -2,9 +2,36 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Default)]
+pub struct CommandExecutionContext {
+    pub readonly_sqlite_files: Vec<PathBuf>,
+    pub extra_roots: Vec<PathBuf>,
+    pub allow_outside_workspace: bool,
+}
+
+tokio::task_local! {
+    static COMMAND_EXECUTION_CONTEXT: CommandExecutionContext;
+}
+
+pub async fn scope_command_context<F, T>(ctx: CommandExecutionContext, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    COMMAND_EXECUTION_CONTEXT.scope(ctx, future).await
+}
+
+pub fn current_command_context() -> Option<CommandExecutionContext> {
+    COMMAND_EXECUTION_CONTEXT.try_with(Clone::clone).ok()
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -99,9 +126,47 @@ pub async fn execute(
     let stdout = child.stdout.take().context("tool stdout missing")?;
     let stderr = child.stderr.take().context("tool stderr missing")?;
     let clean_workspace = crate::tools::file_edit::display_path(workspace);
-    let request = serde_json::to_vec(
-        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool.name,"arguments":args,"workspace_root":clean_workspace}}),
-    )?;
+    let mut params = json!({
+        "name": tool.name,
+        "arguments": args,
+        "workspace_root": clean_workspace,
+    });
+    if tool.name.starts_with("db__") {
+        let ctx = current_command_context().unwrap_or_else(|| {
+            let sandbox = crate::tools::process_sandbox::current_tool_sandbox();
+            CommandExecutionContext {
+                readonly_sqlite_files: Vec::new(),
+                extra_roots: sandbox
+                    .as_ref()
+                    .map(|s| s.extra_writable_roots.clone())
+                    .unwrap_or_default(),
+                allow_outside_workspace: sandbox
+                    .as_ref()
+                    .is_some_and(|s| s.boundary == ExecutionBoundary::Host),
+            }
+        });
+        let readonly_files: Vec<String> = ctx
+            .readonly_sqlite_files
+            .iter()
+            .map(|p| crate::tools::file_edit::display_path(p))
+            .collect();
+        let extra_roots: Vec<String> = ctx
+            .extra_roots
+            .iter()
+            .map(|p| crate::tools::file_edit::display_path(p))
+            .collect();
+        params["sqlite_access"] = json!({
+            "readonly_files": readonly_files,
+            "extra_roots": extra_roots,
+            "allow_outside_workspace": ctx.allow_outside_workspace,
+        });
+    }
+    let request = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": params,
+    }))?;
     ensure!(request.len() <= 1048576, "package tool input exceeds 1 MiB");
     let io = async {
         tokio::try_join!(

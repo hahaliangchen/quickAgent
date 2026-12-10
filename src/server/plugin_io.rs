@@ -110,12 +110,33 @@ pub async fn execute(
     if let Some(adapter) = adapter(state, task)? {
         return adapter.execute(state, task, workspace, name, args).await;
     }
-    state
+    let mut cmd_ctx = crate::server::skill_packages::command::current_command_context()
+        .unwrap_or_default();
+    let host_state_db = state
+        .workspace
+        .root()
+        .join(".codex-workspace-mcp")
+        .join("codex_state.db");
+    if !cmd_ctx.readonly_sqlite_files.contains(&host_state_db) {
+        cmd_ctx.readonly_sqlite_files.push(host_state_db);
+    }
+    for root in crate::tools::process_sandbox::current_extra_writable_roots() {
+        if !cmd_ctx.extra_roots.contains(&root) {
+            cmd_ctx.extra_roots.push(root);
+        }
+    }
+    if state.permission_mode == crate::server::agent_service::PermissionMode::FullAccess {
+        cmd_ctx.allow_outside_workspace = true;
+    }
+    let catalog = state
         .tool_catalog
         .as_ref()
-        .context("tool registry unavailable")?
-        .execute(workspace, name, args)
-        .await
+        .context("tool registry unavailable")?;
+    crate::server::skill_packages::command::scope_command_context(
+        cmd_ctx,
+        catalog.execute(workspace, name, args),
+    )
+    .await
 }
 pub async fn program_resource(state: &AgentServiceState, task: &str, path: &str) -> Result<Vec<u8>> {
     ensure!(
