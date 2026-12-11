@@ -24,7 +24,7 @@ Blueprint stores a cross-domain knowledge graph, not only code architecture. Use
 - Use `blueprint.upsert_class_method` for one method or `blueprint.set_class_relation` for inheritance and composition; both require the current module hash.
 - Use `blueprint.upsert_relations({ relations })` only for explicit semantic edges. Do not duplicate inheritance, composition or call edges already visible in JS.
 - When a live blueprint node or relation has `provenance` and its historical rationale matters, call `blueprint.recall_turn({ task_id, turn })` to read the compact evidence card.
-- Use `blueprint.verify_sync({})` to inspect drift and `blueprint.upsert_playbook` to record verified runbooks. Use `blueprint.inspect_session({ task_id })` before distilling facts from a historical session.
+- Use `blueprint.verify_sync({})` to inspect drift via top-down entity->relation pruning (`pruned_entities`, `pruned_relations`, `drifted_relations`, `minimal_updates`), and call `blueprint.prune_stale({})` to deterministically drop dangling relations of vanished entities without refreshing intact parts of the Blueprint. Use `blueprint.upsert_playbook` to record verified runbooks and `blueprint.inspect_session({ task_id })` before distilling facts from a historical session.
 
 ## Observer inbox and older projects
 

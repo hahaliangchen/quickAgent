@@ -17,4 +17,5 @@ pub(crate) mod plugin_runtime;
 pub(crate) mod plugin_sessions;
 pub(crate) mod remote_sessions;
 pub(crate) mod skill_packages;
+pub(crate) mod usage_stats;
 pub(crate) mod workflow_drafts;

@@ -699,6 +699,270 @@ fn find_typography_spans(source: &str, old_text: &str, replace_all: bool) -> Vec
     spans
 }
 
+fn is_collapsed_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+struct CollapsedText {
+    text: String,
+    byte_starts: Vec<usize>,
+    byte_ends: Vec<usize>,
+    non_ws_chars: usize,
+}
+
+/// Canonicalize code for formatter-resilient matching (e.g. `rustfmt` wrapping a
+/// single line across multiple lines or inserting spaces after commas):
+/// - Outside double-quoted strings, collapse whitespace between two word chars to
+///   one `' '`, drop whitespace adjacent to punctuation/delimiters, and ignore a
+///   trailing `,` followed by a newline and a closing `)`, `]`, or `}`.
+/// - Inside `"..."` on a single line, preserve characters verbatim (resetting on
+///   newline so an unclosed quote in a comment cannot affect later lines).
+fn canonicalize_collapsed_ws(input: &str) -> CollapsedText {
+    let mut text = String::with_capacity(input.len());
+    let mut byte_starts = Vec::with_capacity(input.len());
+    let mut byte_ends = Vec::with_capacity(input.len());
+    let mut non_ws_chars = 0usize;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    let mut pending_ws: Option<(usize, usize)> = None;
+    let mut last_char: Option<char> = None;
+
+    let push_char = |text: &mut String,
+                     byte_starts: &mut Vec<usize>,
+                     byte_ends: &mut Vec<usize>,
+                     ch: char,
+                     start: usize,
+                     end: usize| {
+        text.push(ch);
+        for _ in 0..ch.len_utf8() {
+            byte_starts.push(start);
+            byte_ends.push(end);
+        }
+    };
+
+    for (idx, ch) in input.char_indices() {
+        let end = idx + ch.len_utf8();
+        if in_double_quote {
+            if ch == '\n' || ch == '\r' {
+                in_double_quote = false;
+                escaped = false;
+                pending_ws = Some(match pending_ws {
+                    Some((s, _)) => (s, end),
+                    None => (idx, end),
+                });
+                continue;
+            }
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double_quote = false;
+            }
+            push_char(&mut text, &mut byte_starts, &mut byte_ends, ch, idx, end);
+            last_char = Some(ch);
+            if !ch.is_whitespace() {
+                non_ws_chars += 1;
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            pending_ws = Some(match pending_ws {
+                Some((s, _)) => (s, end),
+                None => (idx, end),
+            });
+            continue;
+        }
+
+        if ch == ',' {
+            let mut saw_newline = false;
+            let mut closes_after_nl = false;
+            for next in input[end..].chars() {
+                if next == '\n' || next == '\r' {
+                    saw_newline = true;
+                } else if next.is_whitespace() {
+                    continue;
+                } else {
+                    closes_after_nl = saw_newline && matches!(next, ')' | ']' | '}');
+                    break;
+                }
+            }
+            if closes_after_nl {
+                pending_ws = Some(match pending_ws {
+                    Some((s, _)) => (s, end),
+                    None => (idx, end),
+                });
+                continue;
+            }
+        }
+
+        if let Some((ws_start, ws_end)) = pending_ws.take() {
+            if last_char.is_some_and(is_collapsed_word_char) && is_collapsed_word_char(ch) {
+                push_char(&mut text, &mut byte_starts, &mut byte_ends, ' ', ws_start, ws_end);
+            }
+        }
+
+        if ch == '"' {
+            in_double_quote = true;
+            escaped = false;
+        }
+        push_char(&mut text, &mut byte_starts, &mut byte_ends, ch, idx, end);
+        last_char = Some(ch);
+        non_ws_chars += 1;
+    }
+
+    CollapsedText {
+        text,
+        byte_starts,
+        byte_ends,
+        non_ws_chars,
+    }
+}
+
+/// Last-resort conservative fallback for formatter-wrapped or intra-line spacing
+/// mismatches (e.g. single-line `old_text` vs `rustfmt`-wrapped multi-line code).
+/// Refuses short anchors (`< 12` non-whitespace chars), pure-whitespace edits,
+/// multi-line indentation-only mismatches, and ambiguous matches.
+fn find_collapsed_ws_match(
+    source: &str,
+    old_text: &str,
+    new_text: &str,
+    line_hint: Option<usize>,
+    ending: &str,
+) -> std::result::Result<Option<(usize, usize, String)>, String> {
+    let needle = canonicalize_collapsed_ws(old_text);
+    if needle.non_ws_chars < 12 || needle.text.is_empty() {
+        return Ok(None);
+    }
+    let new_collapsed = canonicalize_collapsed_ws(new_text);
+    if needle.text == new_collapsed.text {
+        return Ok(None);
+    }
+
+    let haystack = canonicalize_collapsed_ws(source);
+    let Some(first_ch) = needle.text.chars().next() else {
+        return Ok(None);
+    };
+    let last_ch = needle.text.chars().next_back().unwrap_or(first_ch);
+    let need_start_boundary = is_collapsed_word_char(first_ch);
+    let need_end_boundary = is_collapsed_word_char(last_ch);
+
+    let old_norm = normalize(old_text);
+    let old_ends_nl = old_norm.ends_with('\n');
+    let old_lead = leading_ws(old_norm.split('\n').next().unwrap_or(""));
+    let old_trimmed_lines: Vec<&str> = old_norm
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let stride = first_ch.len_utf8();
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    let mut from = 0usize;
+    while let Some(found) = haystack.text[from..].find(&needle.text) {
+        let m_start = from + found;
+        let m_end = m_start + needle.text.len();
+        from = m_start + stride;
+
+        let raw_start = haystack.byte_starts[m_start];
+        let raw_end = haystack.byte_ends[m_end - 1];
+
+        if need_start_boundary
+            && source[..raw_start]
+                .chars()
+                .next_back()
+                .is_some_and(is_collapsed_word_char)
+        {
+            continue;
+        }
+        if need_end_boundary
+            && source[raw_end..]
+                .chars()
+                .next()
+                .is_some_and(is_collapsed_word_char)
+        {
+            continue;
+        }
+
+        // Preserve safety for indentation-only multi-line mismatches (already rejected
+        // by `find_indent_shifted_spans` when relative indentation differs).
+        if old_trimmed_lines.len() >= 2 {
+            let file_norm = normalize(&source[raw_start..raw_end]);
+            let file_trimmed_lines: Vec<&str> = file_norm
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if file_trimmed_lines == old_trimmed_lines {
+                continue;
+            }
+        }
+
+        let line_start = source[..raw_start].rfind('\n').map_or(0, |i| i + 1);
+        let at_line_indent = source[line_start..raw_start]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t');
+        if !old_lead.is_empty() && !at_line_indent {
+            continue;
+        }
+
+        let span_start = if !old_lead.is_empty() && at_line_indent {
+            line_start
+        } else {
+            raw_start
+        };
+        let mut span_end = raw_end;
+        if old_ends_nl {
+            let tail = &source[raw_end..];
+            let ws_len = tail
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            let after_ws = &tail[ws_len..];
+            if after_ws.starts_with("\r\n") {
+                span_end = raw_end + ws_len + 2;
+            } else if after_ws.starts_with('\n') {
+                span_end = raw_end + ws_len + 1;
+            }
+        }
+        candidates.push((span_start, span_end, raw_start));
+    }
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let spans: Vec<(usize, usize)> = candidates.iter().map(|&(s, e, _)| (s, e)).collect();
+    let chosen = select_span(source, &spans, line_hint)?;
+    let &(_, _, raw_start) = candidates
+        .iter()
+        .find(|&&(s, e, _)| (s, e) == chosen)
+        .expect("selected span comes from candidates");
+
+    let replacement = normalize(new_text).replace('\n', ending);
+    let body = if !old_lead.is_empty() {
+        let file_lead = &source[chosen.0..raw_start];
+        if file_lead == old_lead {
+            replacement
+        } else {
+            let Some(reindented) = reindent_replacement(
+                new_text,
+                old_lead,
+                file_lead,
+                IndentMode::SameRelative,
+                ending,
+            ) else {
+                return Ok(None);
+            };
+            reindented
+        }
+    } else {
+        replacement
+    };
+    Ok(Some((chosen.0, chosen.1, body)))
+}
+
 fn find_trailing_ws_spans(source: &str, old_text: &str) -> Vec<(usize, usize)> {
     let norm = normalize(old_text);
     let ends_with_nl = norm.ends_with('\n');
@@ -1239,7 +1503,8 @@ pub fn text_edits_with_ranges_replace_all(
         // then newline-normalized bytes, then trailing-whitespace-normalized full lines,
         // then uniform leading-indentation-shifted full lines (auto-reindenting new_text),
         // then a unique whole-line core with verified unchanged edge context,
-        // and finally a conservative Unicode typography normalization.
+        // then a conservative Unicode typography normalization,
+        // and finally a conservative formatter/whitespace-collapsed unique match.
         let normalized = normalize(&edit.old_text).replace('\n', ending);
         let replacement = normalize(&edit.new_text).replace('\n', ending);
         let old_preview = old_text_preview(&edit.old_text);
@@ -1300,9 +1565,24 @@ pub fn text_edits_with_ranges_replace_all(
                     } else {
                         let spans = find_typography_spans(&output, &edit.old_text, all);
                         if spans.is_empty() {
-                            return Err(not_found_error(&output));
-                        }
-                        if all {
+                            if !all {
+                                if let Some(fallback) = find_collapsed_ws_match(
+                                    &output,
+                                    &edit.old_text,
+                                    &edit.new_text,
+                                    edit.line_hint,
+                                    ending,
+                                )
+                                .map_err(invalid)?
+                                {
+                                    vec![fallback]
+                                } else {
+                                    return Err(not_found_error(&output));
+                                }
+                            } else {
+                                return Err(not_found_error(&output));
+                            }
+                        } else if all {
                             spans.into_iter().map(|(s, e)| (s, e, replacement.clone())).collect()
                         } else {
                             let (s, e) = select_span(&output, &spans, edit.line_hint).map_err(invalid)?;
@@ -2070,5 +2350,175 @@ mod tests {
         .unwrap();
         let err = text_edits(source, &partial).unwrap_err().to_string();
         assert!(err.contains("must both be provided"), "{err}");
+    }
+
+    #[test]
+    fn collapsed_ws_fallback_recovers_formatter_wrapped_and_spacing_mismatches() {
+        // 1. Single-line println! old_text vs rustfmt-wrapped 5-line println! (preserves 8-space indent, no doubling).
+        let wrapped_println = concat!(
+            "    #[test]\n",
+            "    fn demo() {\n",
+            "        println!(\n",
+            "            \"PHYS TEST tags={:?} profile={:?}\",\n",
+            "            Jieba::new().tag(\"钢板滚烫\", false),\n",
+            "            s.profile(\"钢板\")\n",
+            "        );\n",
+            "        assert!(s.profile(\"钢板\")[0] > 0.);\n",
+            "    }\n",
+        );
+        let edit_println = [crate::tools::TextEdit {
+            old_text: "        println!(\"PHYS TEST tags={:?} profile={:?}\", Jieba::new().tag(\"钢板滚烫\", false), s.profile(\"钢板\"));".into(),
+            new_text: "        println!(\n            \"PHYS TEST tags={:?} polarity={:?}\",\n            Jieba::new().tag(\"钢板滚烫\", false),\n            exact_polarity(\"滚烫\"),\n        );".into(),
+            ..Default::default()
+        }];
+        let updated = text_edits(wrapped_println, &edit_println).unwrap();
+        assert_eq!(
+            updated,
+            concat!(
+                "    #[test]\n",
+                "    fn demo() {\n",
+                "        println!(\n",
+                "            \"PHYS TEST tags={:?} polarity={:?}\",\n",
+                "            Jieba::new().tag(\"钢板滚烫\", false),\n",
+                "            exact_polarity(\"滚烫\"),\n",
+                "        );\n",
+                "        assert!(s.profile(\"钢板\")[0] > 0.);\n",
+                "    }\n",
+            )
+        );
+
+        // 2. Single-line chained call without leading indent vs rustfmt-wrapped 3-line call.
+        let wrapped_chain = concat!(
+            "    fn build() {\n",
+            "        let profiles = evidence\n",
+            "            .into_iter()\n",
+            "            .filter_map(|(word, votes)| {\n",
+            "                Some((word, votes))\n",
+            "            });\n",
+            "    }\n",
+        );
+        let edit_chain = [crate::tools::TextEdit {
+            old_text: "let profiles = evidence.into_iter().filter_map(|(word, votes)| {".into(),
+            new_text: "let profiles = evidence\n            .into_iter()\n            .filter_map(|(word, votes)| {\n                if skip(&word) { return None; }".into(),
+            ..Default::default()
+        }];
+        let updated_chain = text_edits(wrapped_chain, &edit_chain).unwrap();
+        assert!(
+            updated_chain.contains("        let profiles = evidence\n            .into_iter()\n            .filter_map(|(word, votes)| {\n                if skip(&word) { return None; }\n"),
+            "{updated_chain}"
+        );
+
+        // 3. rustfmt-wrapped array & use list with trailing comma before newline + closing delimiter.
+        let wrapped_list = concat!(
+            "use crate::kernel::{\n",
+            "    DbApiPage, DbDialect, build_delete, build_insert,\n",
+            "};\n",
+            "fn f() {\n",
+            "    for word in [\n",
+            "        \"琼玛\",\n",
+            "        \"菲索拉\",\n",
+            "        \"三角形\",\n",
+            "    ] {\n",
+            "        check(word);\n",
+            "    }\n",
+            "}\n",
+        );
+        let edit_list = [
+            crate::tools::TextEdit {
+                old_text: "use crate::kernel::{DbApiPage, DbDialect, build_delete, build_insert};".into(),
+                new_text: "use crate::kernel::{DbApiPage, DbDialect, build_delete, build_insert, build_update};".into(),
+                ..Default::default()
+            },
+            crate::tools::TextEdit {
+                old_text: "    for word in [\"琼玛\", \"菲索拉\", \"三角形\"] {".into(),
+                new_text: "    for word in NEUTRAL_AUDIT_WORDS {".into(),
+                ..Default::default()
+            },
+        ];
+        let updated_list = text_edits(wrapped_list, &edit_list).unwrap();
+        assert!(updated_list.contains("build_update};"), "{updated_list}");
+        assert!(updated_list.contains("    for word in NEUTRAL_AUDIT_WORDS {\n"), "{updated_list}");
+
+        // 4. Intra-line spacing difference (e.g. `|(&a,b)|` vs `|(&a, b)|`) + CRLF preservation.
+        let spacing_src = "fn check() {\r\n    let retained = after.iter().zip(old).all(|(&a, b)| a >= b);\r\n}\r\n";
+        let edit_spacing = [crate::tools::TextEdit {
+            old_text: "    let retained = after.iter().zip(old).all(|(&a,b)| a >= b);".into(),
+            new_text: "    let retained = after.iter().zip(old).all(|(&a, b)| a >= b && a.is_finite());".into(),
+            ..Default::default()
+        }];
+        let updated_spacing = text_edits(spacing_src, &edit_spacing).unwrap();
+        assert_eq!(
+            updated_spacing,
+            "fn check() {\r\n    let retained = after.iter().zip(old).all(|(&a, b)| a >= b && a.is_finite());\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn collapsed_ws_fallback_preserves_safety_guards() {
+        // 1. Inside double-quoted strings, internal whitespace differences must NOT match.
+        let str_src = "let msg = \"hello   world from rust\";\n";
+        let str_edit = [crate::tools::TextEdit {
+            old_text: "let msg = \"hello world from rust\";".into(),
+            new_text: "let msg = \"changed\";".into(),
+            ..Default::default()
+        }];
+        assert!(text_edits(str_src, &str_edit).unwrap_err().to_string().contains("old_text not found"));
+
+        // 2. Single-line Python 1-tuple `(item_value,)` must NOT match `(item_value)`.
+        let py_tuple = "result_pair = (item_value_long,)\n";
+        let tuple_edit = [crate::tools::TextEdit {
+            old_text: "result_pair = (item_value_long)".into(),
+            new_text: "result_pair = None".into(),
+            ..Default::default()
+        }];
+        assert!(text_edits(py_tuple, &tuple_edit).unwrap_err().to_string().contains("old_text not found"));
+
+        // 3. Short anchors (< 12 non-whitespace chars) must NOT trigger collapsed-ws fallback.
+        let short_src = "fn f() {\n    let x = a(\n        b,\n    );\n}\n";
+        let short_edit = [crate::tools::TextEdit {
+            old_text: "let x = a(b);".into(),
+            new_text: "let x = c;".into(),
+            ..Default::default()
+        }];
+        assert!(text_edits(short_src, &short_edit).unwrap_err().to_string().contains("old_text not found"));
+
+        // 4. Pure-whitespace / formatter-only edits must NOT silently clobber.
+        let pure_ws_src = "fn check() {\n    let retained = after.iter().zip(old).all(|(&a, b)| a >= b);\n}\n";
+        let pure_ws_edit = [crate::tools::TextEdit {
+            old_text: "    let retained = after.iter().zip(old).all(|(&a,b)| a >= b);".into(),
+            new_text: "    let retained = after.iter().zip(old).all(|(&a, b)| a >= b);".into(),
+            ..Default::default()
+        }];
+        assert!(text_edits(pure_ws_src, &pure_ws_edit).unwrap_err().to_string().contains("old_text not found"));
+
+        // 5. Ambiguous collapsed-ws matches fail unless disambiguated by line_hint.
+        let dup_src = concat!(
+            "fn first() {\n",
+            "    let retained = after\n",
+            "        .iter()\n",
+            "        .all(|(&a, b)| a >= b);\n",
+            "}\n",
+            "fn second() {\n",
+            "    let retained = after\n",
+            "        .iter()\n",
+            "        .all(|(&a, b)| a >= b);\n",
+            "}\n",
+        );
+        let dup_edit = crate::tools::TextEdit {
+            old_text: "    let retained = after.iter().all(|(&a,b)| a >= b);".into(),
+            new_text: "    let retained = true;".into(),
+            ..Default::default()
+        };
+        assert!(
+            text_edits(dup_src, std::slice::from_ref(&dup_edit))
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        let mut hinted = dup_edit;
+        hinted.line_hint = Some(7);
+        let updated = text_edits(dup_src, &[hinted]).unwrap();
+        assert!(updated.contains("fn first() {\n    let retained = after\n"));
+        assert!(updated.contains("fn second() {\n    let retained = true;\n"));
     }
 }

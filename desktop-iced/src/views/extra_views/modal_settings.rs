@@ -78,6 +78,12 @@ pub(super) fn view_settings_modal_card<'a>(app: &'a AppRuntime, p: Palette) -> E
                             false,
                         ),
                         nav_item(
+                            SettingsTab::Usage,
+                            "用量统计",
+                            settings_icon(SettingsIcon::Usage, 18.0),
+                            false,
+                        ),
+                        nav_item(
                             SettingsTab::PluginsAndMcp,
                             "插件状态",
                             settings_icon(SettingsIcon::Plugins, 18.0),
@@ -927,6 +933,9 @@ pub(super) fn view_settings_modal_card<'a>(app: &'a AppRuntime, p: Palette) -> E
                 // G05 (T20) · Editable Special Models (`专用模型`)
                 SettingsTab::SpecialModels => {
                     super::settings_special_models::view_special_models_tab(app, p)
+                }
+                SettingsTab::Usage => {
+                    super::usage_view::view_usage_stats_tab(app, p)
                 }
                 // T20 · Plugins Status (`插件状态`)
                 SettingsTab::PluginsAndMcp => {

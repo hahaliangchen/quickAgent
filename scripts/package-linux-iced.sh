@@ -10,11 +10,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.2.1}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 INTERNAL_DAILY_REPORT="${INTERNAL_DAILY_REPORT:-0}"
+ENABLE_SMART_SEARCH="${ENABLE_SMART_SEARCH:-0}"
 for arg in "$@"; do
   case "$arg" in
     --internal-daily-report) INTERNAL_DAILY_REPORT=1 ;;
+    --smart-search) ENABLE_SMART_SEARCH=1 ;;
     *)
-      echo "ERROR: Unknown argument: $arg (supported: --internal-daily-report)" >&2
+      echo "ERROR: Unknown argument: $arg (supported: --internal-daily-report, --smart-search)" >&2
       exit 2
       ;;
   esac
@@ -67,10 +69,13 @@ step "Staging clean runtime bundle ($APP_DIR)"
 install -m 0755 "$MAIN_BIN" "$APP_DIR/quickagent-iced"
 
 # Copy only runtime built-in plugin manifests/skills/schemas (never leak .rs sources;
-# exclude internal daily_report assets unless INTERNAL_DAILY_REPORT=1)
+# exclude internal daily_report and experimental smart_search assets unless explicitly enabled)
 while IFS= read -r -d '' src_file; do
   rel="${src_file#"$REPO_ROOT"/}"
   if [[ "$INTERNAL_DAILY_REPORT" != "1" && "$rel" == src/server/builtin_plugins/daily_report/* ]]; then
+    continue
+  fi
+  if [[ "$ENABLE_SMART_SEARCH" != "1" && "$rel" == src/server/builtin_plugins/smart_search/* ]]; then
     continue
   fi
   mkdir -p "$APP_DIR/$(dirname "$rel")"
@@ -101,8 +106,8 @@ if [[ -d "$REPO_ROOT/bundled_plugins" ]]; then
   done
 fi
 
-# Stage optional standalone Smart Search engine binary + pretrained seed weights
-if [[ -f "$SMART_SEARCH_ENGINE_BIN" ]]; then
+# Stage optional standalone Smart Search engine binary + pretrained seed weights only when enabled
+if [[ "$ENABLE_SMART_SEARCH" == "1" && -f "$SMART_SEARCH_ENGINE_BIN" ]]; then
   step "Staging standalone Smart Search engine + pretrained seed weights"
   mkdir -p "$APP_DIR/engines/smart_search/bin" "$APP_DIR/engines/smart_search/brain"
   install -m 0755 "$SMART_SEARCH_ENGINE_BIN" "$APP_DIR/engines/smart_search/bin/smart-search-engine"

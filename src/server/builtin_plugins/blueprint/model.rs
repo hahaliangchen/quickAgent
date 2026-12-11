@@ -391,6 +391,67 @@ pub(super) struct EntityStatus {
     pub properties: BTreeMap<String, Anchor>,
     pub ports: BTreeMap<String, Anchor>,
 }
+#[derive(Debug, Clone, Default, Serialize)]
+pub(super) struct KgEntityLiveness {
+    pub entity_id: String,
+    pub qualified_name: String,
+    pub status: PortStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_anchors: Vec<String>,
+    pub local_anchor_count: usize,
+    pub alive_anchor_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_anchors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drifted_anchors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_ports: Vec<String>,
+    #[serde(default)]
+    pub relations_pruned: bool,
+    #[serde(default)]
+    pub pruned_relation_count: usize,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct PrunedRelation {
+    pub edge_id: String,
+    pub source_entity: String,
+    pub target_entity: String,
+    pub relation: Relation,
+    pub origin: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct DriftedRelation {
+    pub edge_id: String,
+    pub source_entity: String,
+    pub source_port: String,
+    pub target_entity: String,
+    pub target_port: String,
+    pub relation: Relation,
+    pub origin: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct MinimalUpdateItem {
+    pub kind: String,
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_anchors: Vec<String>,
+    pub reason: String,
+    pub suggested_action: String,
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub(super) struct KgSyncSnapshot {
+    pub has_live_workspace_code: bool,
+    pub entities: BTreeMap<String, KgEntityLiveness>,
+    pub pruned_entities: Vec<String>,
+    pub drifted_entities: Vec<String>,
+    pub pruned_relations: Vec<PrunedRelation>,
+    pub drifted_relations: Vec<DriftedRelation>,
+    pub minimal_updates: Vec<MinimalUpdateItem>,
+}
 #[derive(Debug, Default, Serialize)]
 pub(super) struct VerifyReport {
     pub exists: bool,
@@ -413,6 +474,16 @@ pub(super) struct VerifyReport {
     pub stale: bool,
     pub entities: BTreeMap<String, EntityStatus>,
     pub playbooks: BTreeMap<String, PlaybookStatus>,
+    #[serde(default)]
+    pub kg_entities: BTreeMap<String, KgEntityLiveness>,
+    #[serde(default)]
+    pub pruned_entities: Vec<String>,
+    #[serde(default)]
+    pub pruned_relations: Vec<PrunedRelation>,
+    #[serde(default)]
+    pub drifted_relations: Vec<DriftedRelation>,
+    #[serde(default)]
+    pub minimal_updates: Vec<MinimalUpdateItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

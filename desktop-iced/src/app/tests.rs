@@ -673,6 +673,109 @@ mod chat_continuation_tests {
     }
 
     #[test]
+    fn usage_stats_tab_tracks_range_ignores_stale_results_and_renders() {
+        let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Usage));
+        assert_eq!(app.state.active_modal, Some(ModalKind::Settings));
+        assert_eq!(app.state.settings_tab, SettingsTab::Usage);
+        assert_eq!(app.state.usage_stats.range, UsageRange::All);
+
+        let report_all = UsageStatsReport {
+            range: "all".into(),
+            bucket_granularity: "month".into(),
+            generated_at_ms: 1_796_867_000_000,
+            request_count: 10,
+            session_count: 2,
+            input_tokens: 1_000_000,
+            uncached_input_tokens: 150_000,
+            cached_tokens: 850_000,
+            cache_write_tokens: 0,
+            output_tokens: 50_000,
+            reasoning_tokens: 12_000,
+            total_tokens: 1_050_000,
+            cache_hit_pct: 85.0,
+            costs: vec![
+                UsageCurrencyCost {
+                    currency: "USD".into(),
+                    amount: 12.34,
+                    request_count: 8,
+                },
+                UsageCurrencyCost {
+                    currency: "CNY".into(),
+                    amount: 5.67,
+                    request_count: 2,
+                },
+            ],
+            unpriced_requests: 0,
+            first_timestamp_ms: Some(1_796_800_000_000),
+            last_timestamp_ms: Some(1_796_867_000_000),
+            models: vec![ModelUsageItem {
+                provider: "subapi".into(),
+                model: "gpt-6.2-sol".into(),
+                request_count: 8,
+                session_count: 2,
+                input_tokens: 900_000,
+                uncached_input_tokens: 100_000,
+                cached_tokens: 800_000,
+                cache_write_tokens: 0,
+                output_tokens: 40_000,
+                reasoning_tokens: 12_000,
+                total_tokens: 940_000,
+                cache_hit_pct: 88.9,
+                costs: vec![UsageCurrencyCost {
+                    currency: "USD".into(),
+                    amount: 12.34,
+                    request_count: 8,
+                }],
+                unpriced_requests: 0,
+                last_used_ms: 1_796_867_000_000,
+            }],
+            series: vec![],
+            daily: vec![DailyUsageItem {
+                date: "2026-12-10".into(),
+                request_count: 10,
+                input_tokens: 1_000_000,
+                cached_tokens: 850_000,
+                output_tokens: 50_000,
+                total_tokens: 1_050_000,
+                cache_hit_pct: 85.0,
+                costs: vec![UsageCurrencyCost {
+                    currency: "USD".into(),
+                    amount: 12.34,
+                    request_count: 8,
+                }],
+            }],
+        };
+
+        let _ = app.update(Message::UsageStatsLoaded {
+            range: UsageRange::All,
+            result: Ok(report_all.clone()),
+        });
+        assert_eq!(
+            app.state.usage_stats.report.as_ref().map(|r| r.cache_hit_pct),
+            Some(85.0)
+        );
+
+        // Switching range ignores stale responses from an earlier range.
+        let _ = app.update(Message::SelectUsageRange(UsageRange::Last7Days));
+        assert_eq!(app.state.usage_stats.range, UsageRange::Last7Days);
+        let _ = app.update(Message::UsageStatsLoaded {
+            range: UsageRange::All,
+            result: Err("stale error".into()),
+        });
+        assert!(app.state.usage_stats.last_error.is_none());
+        assert_eq!(app.state.usage_stats.report.as_ref(), Some(&report_all));
+
+        // Ensure view builds cleanly across both pie & bar chart modes.
+        let _ = app.view();
+        let _ = app.update(Message::SelectUsagePieMode(UsagePieMode::ByComposition));
+        let _ = app.update(Message::SelectUsageBarMode(UsageBarMode::ByModel));
+        assert_eq!(app.state.usage_stats.pie_mode, UsagePieMode::ByComposition);
+        assert_eq!(app.state.usage_stats.bar_mode, UsageBarMode::ByModel);
+        let _ = app.view();
+    }
+
+    #[test]
     fn ssh_auto_jumps_on_new_live_call_links_code_chat_and_ignores_history_replay() {
         let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
         let task_id = "task-ssh-auto".to_owned();

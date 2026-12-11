@@ -18,6 +18,7 @@
     "blueprint__resolve_inbox",
     "blueprint__impact",
     "blueprint__verify_sync",
+    "blueprint__prune_stale",
     "blueprint__upsert_entities",
     "blueprint__upsert_graph",
     "blueprint__upsert_playbook",

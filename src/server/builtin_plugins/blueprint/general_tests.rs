@@ -1,7 +1,10 @@
 use super::{
     ast_patch::{self, MetadataPatch},
     js_modules,
-    model::{Entity, EntityKind, EntityProperty, Manifest, PropertyKind, clean_anchor_path, clean_anchor_ref},
+    model::{
+        Entity, EntityKind, EntityProperty, Manifest, PortStatus, PropertyKind, Relation,
+        SemanticRelation, Severity, clean_anchor_path, clean_anchor_ref,
+    },
     store::Store,
     turn_evidence::{self, TurnEvidenceCard},
     verify,
@@ -125,6 +128,182 @@ fn verify_sync_does_not_report_concepts_or_resource_anchors_as_missing_files() {
     let report = verify::verify(&store, Some(&Manifest::default()), &[entity], &[], &[]);
     assert!(!report.stale);
     assert_eq!(report.entities["decision.pricing"].status, super::model::PortStatus::Ok);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn top_down_pruning_short_circuits_dead_entity_relations_and_finds_minimal_updates() {
+    let root = temp_root("top_down_prune");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/router.rs"), "pub fn route() {}\n").unwrap();
+    std::fs::write(root.join("src/graph_search.rs"), "pub fn bfs_search() {}\n").unwrap();
+    std::fs::write(root.join("src/ranker.rs"), "pub fn rank_nodes() {}\n").unwrap();
+    std::fs::write(root.join("src/ranker_helper.rs"), "pub fn score() {}\n").unwrap();
+
+    let store = Store::open(&root).unwrap();
+    store
+        .upsert_js_module(
+            "core.search",
+            r#"
+export class SearchRouter {
+  static domain = "搜索路由";
+  static tags = ["路由入口"];
+  static anchors = ["src/router.rs#route"];
+  dispatch() { return "src/router.rs"; }
+}
+export class GraphSearch {
+  static domain = "图搜索";
+  static tags = ["图搜索", "BFS"];
+  static anchors = ["src/graph_search.rs#bfs_search"];
+  runSearch() { return "src/graph_search.rs"; }
+}
+export class ResultRanker {
+  static domain = "结果排序";
+  static anchors = ["src/ranker.rs#rank_nodes"];
+  scoreWithHelper() { return io.read({ path: "src/ranker_helper.rs" }); }
+}
+"#,
+        )
+        .unwrap();
+    store
+        .upsert_relations(
+            vec![
+                SemanticRelation {
+                    id: "rel.router_to_graph".into(),
+                    source_entity: "js:core.search.SearchRouter".into(),
+                    source_port: "dispatch".into(),
+                    target_entity: "js:core.search.GraphSearch".into(),
+                    target_port: "runSearch".into(),
+                    relation: Relation::Calls,
+                    label: "routes to graph search".into(),
+                    invariant: None,
+                    severity: Severity::Info,
+                    source: Some("test".into()),
+                    provenance: vec![],
+                },
+                SemanticRelation {
+                    id: "rel.router_to_ranker".into(),
+                    source_entity: "js:core.search.SearchRouter".into(),
+                    source_port: "dispatch".into(),
+                    target_entity: "js:core.search.ResultRanker".into(),
+                    target_port: "scoreWithHelper".into(),
+                    relation: Relation::Calls,
+                    label: "ranks results".into(),
+                    invariant: None,
+                    severity: Severity::Info,
+                    source: Some("test".into()),
+                    provenance: vec![],
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+    // Simulate external edits by another agent:
+    // 1. Delete `src/graph_search.rs` completely -> GraphSearch entity vanished!
+    // 2. Delete `src/ranker_helper.rs` only -> ResultRanker stays alive, only one method port broke!
+    std::fs::remove_file(root.join("src/graph_search.rs")).unwrap();
+    std::fs::remove_file(root.join("src/ranker_helper.rs")).unwrap();
+
+    // Top-down verification:
+    // - GraphSearch is Missing & short-circuited -> edge `rel.router_to_graph` is pruned!
+    // - ResultRanker is Drifted (alive entity, broken method port) -> edge `rel.router_to_ranker` is drifted!
+    // - SearchRouter stays Ok!
+    let report = verify::verify(&store, Some(&Manifest::default()), &[], &[], &[]);
+    assert!(report.stale);
+    assert_eq!(
+        report.kg_entities["js:core.search.SearchRouter"].status,
+        PortStatus::Ok
+    );
+    assert_eq!(
+        report.kg_entities["js:core.search.GraphSearch"].status,
+        PortStatus::Missing
+    );
+    assert!(report.kg_entities["js:core.search.GraphSearch"].relations_pruned);
+    assert_eq!(
+        report.kg_entities["js:core.search.GraphSearch"].pruned_relation_count,
+        1
+    );
+    assert_eq!(
+        report.kg_entities["js:core.search.ResultRanker"].status,
+        PortStatus::Drifted
+    );
+    assert!(report
+        .pruned_relations
+        .iter()
+        .any(|r| r.edge_id == "rel.router_to_graph" && r.reason == "target_entity_missing"));
+    assert!(report
+        .drifted_relations
+        .iter()
+        .any(|r| r.edge_id == "rel.router_to_ranker" && r.reason == "target_port_missing"));
+    assert!(report
+        .minimal_updates
+        .iter()
+        .any(|u| u.kind == "prune_entity_and_relations" && u.target_id == "js:core.search.GraphSearch"));
+    assert!(report
+        .minimal_updates
+        .iter()
+        .any(|u| u.kind == "reanchor_entity" && u.target_id == "js:core.search.ResultRanker"));
+
+    // Proactive discovery in search_knowledge_graph:
+    // Searching stable semantic anchor "图搜索" STILL finds GraphSearch, flags it missing,
+    // and actively prunes its dead edge out of `edges` into `pruned_edges`!
+    let search = super::knowledge_graph::search_knowledge_graph(
+        &store,
+        Some("图搜索"),
+        None,
+        None,
+        10,
+    )
+    .unwrap();
+    let hit = &search["classes"][0];
+    assert_eq!(hit["name"], "GraphSearch");
+    assert_eq!(hit["liveness"], "missing");
+    assert_eq!(hit["relations_pruned"], true);
+    assert!(
+        !search["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "rel.router_to_graph"),
+        "dead edge touching vanished GraphSearch must be pruned from edges: {}",
+        search["edges"]
+    );
+    assert!(
+        search["pruned_edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "rel.router_to_graph"),
+        "dead edge must be reported in pruned_edges: {}",
+        search["pruned_edges"]
+    );
+    assert!(!search["minimal_updates"].as_array().unwrap().is_empty());
+
+    // shortest_path short-circuits immediately when target entity is missing
+    let path_dead =
+        super::knowledge_graph::shortest_path(&store, "SearchRouter", "GraphSearch", 4).unwrap();
+    assert_eq!(path_dead["found"], false);
+    assert_eq!(path_dead["pruned"], true);
+    assert_eq!(path_dead["reason"], "target_entity_missing");
+
+    // shortest_path between live entities still works
+    let path_live =
+        super::knowledge_graph::shortest_path(&store, "SearchRouter", "ResultRanker", 4).unwrap();
+    assert_eq!(path_live["found"], true);
+
+    // Deterministic zero-LLM self-healing via `prune_stale`
+    let dry = verify::prune_stale(&store, true).unwrap();
+    assert_eq!(dry.pruned_semantic_relations, vec!["rel.router_to_graph"]);
+    assert_eq!(store.relations().unwrap().relations.len(), 2);
+
+    let applied = verify::prune_stale(&store, false).unwrap();
+    assert_eq!(applied.pruned_semantic_relations, vec!["rel.router_to_graph"]);
+    let after_rels = store.relations().unwrap().relations;
+    assert_eq!(after_rels.len(), 1);
+    assert_eq!(after_rels[0].id, "rel.router_to_ranker");
+
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -558,6 +558,11 @@ impl QuickAgentApp {
                 | Message::ReclaimIdleMemory
                 | Message::FrontendMemorySampled(..)
                 | Message::MemoryDiagnosticsLoaded(..)
+                | Message::RefreshUsageStats
+                | Message::SelectUsageRange(..)
+                | Message::SelectUsagePieMode(..)
+                | Message::SelectUsageBarMode(..)
+                | Message::UsageStatsLoaded { .. }
                 | Message::FullSettingsLoaded(..)
                 | Message::ShellStatusLoaded(..)
                 | Message::DetectShellNow

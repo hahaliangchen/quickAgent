@@ -525,6 +525,7 @@ pub fn directory(libraries: &Libraries) -> String {
     let sections: &[(&str, &[(&str, &str)])] = &[
         ("Read and navigate code", &[
             ("io", "List files, search text, read small files, tail line ranges, or stream large files chunk by chunk. Use for raw source and workspace paths."),
+            #[cfg(feature = "experimental-smart-search")]
             ("smart_search", "Fast pure-CPU Chinese/English semantic code locator (`smart_search.locate`) with continual EWC post-training (`smart_search.feedback`, `smart_search.learn`, `smart_search.train_from_blueprint`, `smart_search.status`). Prefer `smart_search.locate` BEFORE blind text grep when locating features/bugs, and feed confirmed hits/lessons back via `smart_search.feedback` or `smart_search.train_from_blueprint`; discover full schemas on demand with `host.contracts({ libraries: [\"smart_search\"] })`."),
         ]),
         ("Inspect repository history", &[

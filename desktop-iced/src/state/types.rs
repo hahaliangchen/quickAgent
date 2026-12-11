@@ -241,6 +241,7 @@ pub enum SettingsTab {
     General,
     Models,
     SpecialModels,
+    Usage,
     PluginsAndMcp,
     Diagnostics,
 }

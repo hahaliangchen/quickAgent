@@ -582,6 +582,7 @@ pub(super) fn search_knowledge_graph(
     limit: usize,
 ) -> Result<Value> {
     let kg = build_knowledge_graph(store)?;
+    let liveness = super::verify::inspect_kg_top_down(store, &kg, None);
     let manifest = store.manifest()?;
     let playbooks = manifest
         .as_ref()
@@ -687,15 +688,42 @@ pub(super) fn search_knowledge_graph(
     scored_nodes.truncate(limit.clamp(1, 50));
 
     let matched_ids: BTreeSet<&str> = scored_nodes.iter().map(|(_, n)| n.id.as_str()).collect();
-    let related_edges: Vec<&KgEdge> = kg
-        .edges
-        .iter()
-        .filter(|e| {
-            matched_ids.contains(e.source_entity.as_str())
-                || matched_ids.contains(e.target_entity.as_str())
-        })
-        .take(40)
-        .collect();
+    let mut related_edges: Vec<&KgEdge> = Vec::new();
+    let mut pruned_edges: Vec<Value> = Vec::new();
+    for e in kg.edges.iter().filter(|e| {
+        matched_ids.contains(e.source_entity.as_str())
+            || matched_ids.contains(e.target_entity.as_str())
+    }) {
+        if liveness.has_live_workspace_code {
+            let src_dead = liveness
+                .entities
+                .get(&e.source_entity)
+                .is_some_and(|s| s.status == PortStatus::Missing);
+            let tgt_dead = liveness
+                .entities
+                .get(&e.target_entity)
+                .is_some_and(|s| s.status == PortStatus::Missing);
+            if src_dead || tgt_dead {
+                pruned_edges.push(json!({
+                    "id": e.id,
+                    "source_entity": e.source_entity,
+                    "target_entity": e.target_entity,
+                    "relation": e.relation,
+                    "reason": if src_dead && tgt_dead {
+                        "both_entities_missing"
+                    } else if src_dead {
+                        "source_entity_missing"
+                    } else {
+                        "target_entity_missing"
+                    }
+                }));
+                continue;
+            }
+        }
+        if related_edges.len() < 40 {
+            related_edges.push(e);
+        }
+    }
 
     let mut matched_playbooks: Vec<(usize, &Playbook)> = Vec::new();
     for pb in &playbooks {
@@ -744,7 +772,9 @@ pub(super) fn search_knowledge_graph(
     let class_hits: Vec<Value> = scored_nodes
         .iter()
         .map(|(score, n)| {
-            json!({
+            let live = liveness.entities.get(&n.id);
+            let status = live.map(|s| s.status).unwrap_or(PortStatus::Ok);
+            let mut obj = json!({
                 "id": n.id,
                 "namespace": n.namespace,
                 "name": n.name,
@@ -759,10 +789,36 @@ pub(super) fn search_knowledge_graph(
                 "anchors": n.anchors,
                 "rules": n.rules,
                 "methods": n.ports.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
+                "liveness": status,
                 "score": score
-            })
+            });
+            if let Some(s) = live
+                && status != PortStatus::Ok
+            {
+                if !s.missing_anchors.is_empty() {
+                    obj["missing_anchors"] = json!(s.missing_anchors);
+                }
+                if !s.missing_ports.is_empty() {
+                    obj["missing_ports"] = json!(s.missing_ports);
+                }
+                if s.relations_pruned {
+                    obj["relations_pruned"] = json!(true);
+                    obj["pruned_relation_count"] = json!(s.pruned_relation_count);
+                }
+            }
+            obj
         })
         .collect();
+
+    let minimal_updates: Vec<&MinimalUpdateItem> = if liveness.has_live_workspace_code {
+        liveness
+            .minimal_updates
+            .iter()
+            .filter(|item| matched_ids.contains(item.target_id.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let pb_hits: Vec<Value> = matched_playbooks
         .iter()
@@ -789,6 +845,8 @@ pub(super) fn search_knowledge_graph(
         "total_edges": kg.edges.len(),
         "classes": class_hits,
         "edges": related_edges,
+        "pruned_edges": pruned_edges,
+        "minimal_updates": minimal_updates,
         "playbooks": pb_hits,
         "similar_pairs": kg.similar_pairs
     }))
@@ -802,6 +860,7 @@ pub(super) fn shortest_path(
     max_depth: usize,
 ) -> Result<Value> {
     let kg = build_knowledge_graph(store)?;
+    let liveness = super::verify::inspect_kg_top_down(store, &kg, None);
     let resolve = |q: &str| -> Option<String> {
         let ql = q.trim().to_lowercase();
         kg.nodes
@@ -819,12 +878,44 @@ pub(super) fn shortest_path(
     let Some(goal) = resolve(to) else {
         return Ok(json!({"found": false, "error": format!("target class `{to}` not found")}));
     };
+    if liveness.has_live_workspace_code {
+        for (role, id) in [("source", &start), ("target", &goal)] {
+            if let Some(ent) = liveness.entities.get(id)
+                && ent.status == PortStatus::Missing
+            {
+                return Ok(json!({
+                    "found": false,
+                    "pruned": true,
+                    "reason": format!("{role}_entity_missing"),
+                    "missing_entity": id,
+                    "semantic_anchors": ent.semantic_anchors,
+                    "missing_anchors": ent.missing_anchors,
+                    "repair_hint": "Entity's local code anchors vanished; its relations were short-circuit pruned. Re-bind this stable semantic anchor or call `blueprint__prune_stale({})`."
+                }));
+            }
+        }
+    }
     if start == goal {
         return Ok(json!({"found": true, "nodes": [start], "edges": []}));
     }
 
     let mut adj: BTreeMap<&str, Vec<(&str, &KgEdge)>> = BTreeMap::new();
+    let mut pruned_edges_skipped = 0usize;
     for edge in &kg.edges {
+        if liveness.has_live_workspace_code {
+            let src_dead = liveness
+                .entities
+                .get(&edge.source_entity)
+                .is_some_and(|s| s.status == PortStatus::Missing);
+            let tgt_dead = liveness
+                .entities
+                .get(&edge.target_entity)
+                .is_some_and(|s| s.status == PortStatus::Missing);
+            if src_dead || tgt_dead {
+                pruned_edges_skipped += 1;
+                continue;
+            }
+        }
         adj.entry(edge.source_entity.as_str())
             .or_default()
             .push((edge.target_entity.as_str(), edge));
@@ -856,7 +947,8 @@ pub(super) fn shortest_path(
                         "found": true,
                         "hops": next_edges.len(),
                         "nodes": next_nodes,
-                        "edges": next_edges
+                        "edges": next_edges,
+                        "pruned_edges_skipped": pruned_edges_skipped
                     }));
                 }
                 queue.push_back((next.to_owned(), next_nodes, next_edges));
@@ -868,6 +960,7 @@ pub(super) fn shortest_path(
         "found": false,
         "from": start,
         "to": goal,
-        "max_depth": cap
+        "max_depth": cap,
+        "pruned_edges_skipped": pruned_edges_skipped
     }))
 }

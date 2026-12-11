@@ -24,6 +24,9 @@ const PLUGIN_EVENT_KINDS: &[&str] = &[
     "assistant/message",
     "assistant/delta",
     "task/node_started",
+    "task/node_running",
+    "task/node_done",
+    "task/node_failed",
     "task/node_returned",
     "tool/call",
     "tool/result",
@@ -41,7 +44,14 @@ fn sanitize_plugin_event(
     let mut data = e.data()?;
     // Plugin pages need frame identity and the returned value, not
     // the potentially huge source HTML or captured inputs.
-    if matches!(e.kind.as_str(), "task/node_started" | "task/node_returned") {
+    if matches!(
+        e.kind.as_str(),
+        "task/node_started"
+            | "task/node_running"
+            | "task/node_done"
+            | "task/node_failed"
+            | "task/node_returned"
+    ) {
         data = json!({
             "node_id": data["node_id"],
             "task_node_id": data["task_node_id"],

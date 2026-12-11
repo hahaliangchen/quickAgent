@@ -11,6 +11,8 @@ mod settings_model_directory;
 mod settings_special_models;
 mod office_and_plugins;
 mod overlays;
+mod usage_charts;
+mod usage_view;
 
 pub use modal_dialogs::view_modal_overlay;
 pub use office_and_plugins::{view_skills, view_ssh_server_modal_overlay};

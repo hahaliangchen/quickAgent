@@ -817,6 +817,34 @@ impl QuickAgentApp {
                         self.state.settings_tab = SettingsTab::Models;
                         tasks_out.push(self.update(Message::OpenModal(ModalKind::Settings)));
                     }
+                    Some("settings_usage") | Some("settings_usage_7d") => {
+                        self.state.settings_tab = SettingsTab::Usage;
+                        self.state.usage_stats.range = UsageRange::Last7Days;
+                        self.state.usage_stats.report =
+                            Some(UsageStatsReport::demo_sample_for(UsageRange::Last7Days));
+                        self.state.active_modal = Some(ModalKind::Settings);
+                    }
+                    Some("settings_usage_today") => {
+                        self.state.settings_tab = SettingsTab::Usage;
+                        self.state.usage_stats.range = UsageRange::Today;
+                        self.state.usage_stats.report =
+                            Some(UsageStatsReport::demo_sample_for(UsageRange::Today));
+                        self.state.active_modal = Some(ModalKind::Settings);
+                    }
+                    Some("settings_usage_30d") => {
+                        self.state.settings_tab = SettingsTab::Usage;
+                        self.state.usage_stats.range = UsageRange::Last30Days;
+                        self.state.usage_stats.report =
+                            Some(UsageStatsReport::demo_sample_for(UsageRange::Last30Days));
+                        self.state.active_modal = Some(ModalKind::Settings);
+                    }
+                    Some("settings_usage_all") => {
+                        self.state.settings_tab = SettingsTab::Usage;
+                        self.state.usage_stats.range = UsageRange::All;
+                        self.state.usage_stats.report =
+                            Some(UsageStatsReport::demo_sample_for(UsageRange::All));
+                        self.state.active_modal = Some(ModalKind::Settings);
+                    }
                     Some("settings_edit_provider") => {
                         self.state.settings_tab = SettingsTab::Models;
                         self.state.settings_draft.dirty = true;

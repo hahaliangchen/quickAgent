@@ -56,6 +56,7 @@ pub enum SettingsIcon {
     General,
     Models,
     SpecialModels,
+    Usage,
     Plugins,
     Diagnostics,
 }
@@ -355,14 +356,26 @@ pub fn dock_icon<'a, M: 'a>(kind: DockIcon, size: f32, color: Color) -> Element<
         .into()
 }
 
-/// Settings modal sidebar icons: all 5 tabs render matching HD colorful flat-clay transparent PNGs.
+/// Settings modal sidebar icons: HD colorful flat-clay icons.
 pub fn settings_icon<'a, M: 'a>(kind: SettingsIcon, size: f32) -> Element<'a, M> {
+    if matches!(kind, SettingsIcon::Usage) {
+        const USAGE_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="3" y="13" width="4.4" height="8" rx="1.6" fill="#38BDF8"/>
+  <rect x="9.8" y="8" width="4.4" height="13" rx="1.6" fill="#10B981"/>
+  <rect x="16.6" y="3.5" width="4.4" height="17.5" rx="1.6" fill="#F59E0B"/>
+</svg>"##;
+        return iced::widget::svg(Handle::from_memory(USAGE_ICON_SVG))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .into();
+    }
     let png_bytes = match kind {
         SettingsIcon::General => SETTINGS_GENERAL_PNG,
         SettingsIcon::Models => SETTINGS_MODELS_PNG,
         SettingsIcon::SpecialModels => SETTINGS_SPECIAL_MODELS_PNG,
         SettingsIcon::Plugins => DOCK_PLUGINS_PNG,
         SettingsIcon::Diagnostics => SETTINGS_DIAGNOSTICS_PNG,
+        SettingsIcon::Usage => unreachable!(),
     };
     let handle = cached_dock_png_handle(png_bytes, size);
     iced::widget::image(handle)

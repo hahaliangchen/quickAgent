@@ -346,6 +346,7 @@ impl QuickAgentApp {
             history_selected_date: None,
             lightbox: None,
             memory_diag,
+            usage_stats: UsageStatsState::default(),
         };
 
         let text_cache = MacTextCache::new(tone, scale_factor);

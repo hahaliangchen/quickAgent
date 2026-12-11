@@ -27,7 +27,8 @@ param(
   [string]$SmartSearchSeedDir = "D:\project\bert-simple\outputs\big_chinese_tree",
   [switch]$InstallDeps,
   [switch]$SkipInstaller,
-  [switch]$InternalDailyReport
+  [switch]$InternalDailyReport,
+  [switch]$IncludeSmartSearch
 )
 
 $ErrorActionPreference = "Stop"
@@ -150,6 +151,9 @@ Get-ChildItem -Path $BuiltinSrc -Recurse -File | Where-Object {
   if ((-not $InternalDailyReport) -and ($rel -like "daily_report\*")) {
     return
   }
+  if ((-not $IncludeSmartSearch) -and ($rel -like "smart_search\*")) {
+    return
+  }
   $dstFile = Join-Path $BuiltinDst $rel
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstFile) | Out-Null
   Copy-Item -LiteralPath $_.FullName -Destination $dstFile -Force
@@ -182,35 +186,37 @@ if (Test-Path $BundledSrc) {
   }
 }
 
-# Stage standalone 3x6 Smart Search model executable + pretrained 0.97KB weights (zero Python required!)
-$ResolvedEngineBin = if (Test-Path $SmartSearchEngineBin) {
-  $SmartSearchEngineBin
-} else {
-  Join-Path $BuildRepo "engines\smart_search\bin\smart-search-engine.exe"
-}
-if (Test-Path $ResolvedEngineBin) {
-  Write-Step "Staging standalone Smart Search 3x6 engine binary + pretrained seed weights"
-  $EngineBinDst = Join-Path $StageDir "engines\smart_search\bin"
-  $EngineBrainDst = Join-Path $StageDir "engines\smart_search\brain"
-  New-Item -ItemType Directory -Force -Path $EngineBinDst, $EngineBrainDst | Out-Null
-  Copy-Item -LiteralPath $ResolvedEngineBin -Destination (Join-Path $EngineBinDst "smart-search-engine.exe") -Force
-  $SeedFiles = @(
-    "code_locator_3x6.npz",
-    "code_locator_3x6_meta.json",
-    "contradiction_3x6.npz",
-    "contradiction_3x6_meta.json"
-  )
-  foreach ($sf in $SeedFiles) {
-    $srcSeed = Join-Path $SmartSearchSeedDir $sf
-    if (-not (Test-Path $srcSeed)) {
-      $srcSeed = Join-Path $BuildRepo ("engines\smart_search\brain\" + $sf)
-    }
-    if (Test-Path $srcSeed) {
-      Copy-Item -LiteralPath $srcSeed -Destination (Join-Path $EngineBrainDst $sf) -Force
-    }
+# Stage standalone 3x6 Smart Search model executable + pretrained weights only when -IncludeSmartSearch is passed
+if ($IncludeSmartSearch) {
+  $ResolvedEngineBin = if (Test-Path $SmartSearchEngineBin) {
+    $SmartSearchEngineBin
+  } else {
+    Join-Path $BuildRepo "engines\smart_search\bin\smart-search-engine.exe"
   }
-} else {
-  Write-Host "[WARN] Standalone smart-search-engine.exe not found at $ResolvedEngineBin; skipped bundling." -ForegroundColor Yellow
+  if (Test-Path $ResolvedEngineBin) {
+    Write-Step "Staging standalone Smart Search 3x6 engine binary + pretrained seed weights"
+    $EngineBinDst = Join-Path $StageDir "engines\smart_search\bin"
+    $EngineBrainDst = Join-Path $StageDir "engines\smart_search\brain"
+    New-Item -ItemType Directory -Force -Path $EngineBinDst, $EngineBrainDst | Out-Null
+    Copy-Item -LiteralPath $ResolvedEngineBin -Destination (Join-Path $EngineBinDst "smart-search-engine.exe") -Force
+    $SeedFiles = @(
+      "code_locator_3x6.npz",
+      "code_locator_3x6_meta.json",
+      "contradiction_3x6.npz",
+      "contradiction_3x6_meta.json"
+    )
+    foreach ($sf in $SeedFiles) {
+      $srcSeed = Join-Path $SmartSearchSeedDir $sf
+      if (-not (Test-Path $srcSeed)) {
+        $srcSeed = Join-Path $BuildRepo ("engines\smart_search\brain\" + $sf)
+      }
+      if (Test-Path $srcSeed) {
+        Copy-Item -LiteralPath $srcSeed -Destination (Join-Path $EngineBrainDst $sf) -Force
+      }
+    }
+  } else {
+    Write-Host "[WARN] Standalone smart-search-engine.exe not found at $ResolvedEngineBin; skipped bundling." -ForegroundColor Yellow
+  }
 }
 
 Write-Step "Creating portable ZIP package"

@@ -819,5 +819,19 @@
       "required": ["relations"],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "blueprint__prune_stale",
+    "description": "Deterministically self-heal externally broken Blueprint entries (top-down pruning): removes dangling semantic relations and legacy entities/edges whose local code anchors vanished, and returns only the minimal remaining entity/relation updates needed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "type": "boolean",
+          "description": "When true, preview what would be pruned without modifying `.quickagent/blueprint`."
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]

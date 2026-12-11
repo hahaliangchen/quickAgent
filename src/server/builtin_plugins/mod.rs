@@ -6,6 +6,7 @@ pub(crate) mod daily_report;
 pub(crate) mod desktop;
 pub mod git;
 pub(crate) mod headless_ui;
+#[cfg(feature = "experimental-smart-search")]
 pub mod smart_search;
 pub(crate) mod ssh;
 pub mod web;
@@ -42,7 +43,9 @@ pub(crate) async fn scoped_plugin<F: Future>(task: String, approved: bool, actio
 
 #[allow(unused_mut)]
 pub fn packages() -> anyhow::Result<Vec<crate::server::skill_packages::Package>> {
-    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?, smart_search::package()?];
+    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?];
+    #[cfg(feature = "experimental-smart-search")]
+    roster.push(smart_search::package()?);
     #[cfg(feature = "internal-daily-report")]
     roster.push(daily_report::package()?);
     Ok(roster)
@@ -81,5 +84,16 @@ mod tests {
             .filter(|name| name.starts_with("daily_report__"))
             .collect::<Vec<_>>();
         assert!(leaked.is_empty(), "default builds advertise {leaked:?}");
+    }
+
+    #[test]
+    fn default_roster_excludes_experimental_smart_search() {
+        let packages = packages().expect("builtin packages load");
+        let has_plugin = packages.iter().any(|p| p.manifest.id == "smart-search");
+        assert_eq!(
+            has_plugin,
+            cfg!(feature = "experimental-smart-search"),
+            "smart-search plugin must follow experimental-smart-search feature"
+        );
     }
 }

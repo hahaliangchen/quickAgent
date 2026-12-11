@@ -107,7 +107,7 @@ fn build_prompt(root: &Path, card: &TurnEvidenceCard) -> Result<String> {
     let store = super::store::Store::open(root)?;
     let query = card.user_intent.chars().take(220).collect::<String>();
     let related = super::knowledge_graph::search_knowledge_graph(&store, Some(&query), None, None, 8).unwrap_or_else(|_| json!({"nodes":[],"edges":[]}));
-    Ok(format!("你是 KnowledgeGraphArchivist（通用知识图谱归档器），把已完成会话轮次沉淀为可复用知识图谱。\n严格规则：依据领域选择 code.*、domain.*、docs.*、data.*、ops.*、decision.* 命名空间，使用 static kind 与 static tags 标注实体；纯知识实体记录 summary、rules、anchors 与关系，不要写空方法；只依据 evidence 与相关图谱事实；先调用 blueprint.search/read_module 查证并合并现有类；绝不触碰业务源码、shell、网络、Git 或其他项目数据；只使用已开放的 blueprint 增量写工具。无稳定、可复用的知识时回答“本轮无需更新知识图谱”且不写入。写入类元数据时用 patch_class_metadata；显式关系用 upsert_relations。所有写入均由宿主强制标注来源 task_id={}、turn={}、seq={}，note 写简短事实。完成后用简短结论结束。\n\n本轮证据卡：\n{}\n\n已有相关蓝图（仅查证线索）：\n{}", serde_json::to_string(&card.task_id)?, card.turn, card.end_seq, serde_json::to_string(card)?, serde_json::to_string(&related)?))
+    Ok(format!("你是 KnowledgeGraphArchivist（通用知识图谱归档器），把已完成会话轮次沉淀为可复用知识图谱。\n严格规则：依据领域选择 code.*、domain.*、docs.*、data.*、ops.*、decision.* 命名空间，使用 static kind 与 static tags 标注实体；纯知识实体记录 summary、rules、anchors 与关系，不要写空方法；只依据 evidence 与相关图谱事实；先调用 blueprint.search/read_module 查证并合并现有类；若相关图谱中发现 `liveness: \"missing\"`、`pruned_edges` 或 `minimal_updates`（说明项目在其他地方被改动导致实体或边失效），先调用 `blueprint.prune_stale({{}})` 自动清理悬空关系，并仅针对最小脏点增量修补（切勿全量重写未受影响的模块）；绝不触碰业务源码、shell、网络、Git 或其他项目数据；只使用已开放的 blueprint 增量写工具。无稳定、可复用的知识且无需修补漂移时回答“本轮无需更新知识图谱”且不写入。写入类元数据时用 patch_class_metadata；显式关系用 upsert_relations。所有写入均由宿主强制标注来源 task_id={}、turn={}、seq={}，note 写简短事实。完成后用简短结论结束。\n\n本轮证据卡：\n{}\n\n已有相关蓝图（仅查证线索）：\n{}", serde_json::to_string(&card.task_id)?, card.turn, card.end_seq, serde_json::to_string(card)?, serde_json::to_string(&related)?))
 }
 
 fn child_touches(root: &Path, child: &str) -> Result<(Vec<String>, Vec<String>)> {
@@ -115,7 +115,7 @@ fn child_touches(root: &Path, child: &str) -> Result<(Vec<String>, Vec<String>)>
     let mut stmt = conn.prepare("SELECT kind,data FROM agent_task_events WHERE task_id=?1 AND kind IN ('tool/call','tool/result') ORDER BY seq")?;
     let rows = stmt.query_map([child], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
     let mut calls=HashMap::<String,(String,Value)>::new();
-    let mut succeeded=HashSet::new();
+    let mut succeeded=HashMap::<String,Value>::new();
     for row in rows {
         let (kind,raw)=row?;
         let Ok(data)=serde_json::from_str::<Value>(&raw) else {continue};
@@ -125,13 +125,14 @@ fn child_touches(root: &Path, child: &str) -> Result<(Vec<String>, Vec<String>)>
             calls.insert(id.to_owned(),(data["name"].as_str().unwrap_or_default().to_owned(),args));
         } else if data.pointer("/message/isError")!=Some(&Value::Bool(true))
             && let Some(id)=data.pointer("/message/toolCallId").and_then(Value::as_str) {
-            succeeded.insert(id.to_owned());
+            let result = data.pointer("/meta/result").cloned().unwrap_or(Value::Null);
+            succeeded.insert(id.to_owned(), result);
         }
     }
     let mut nodes=HashSet::new();
     let mut edges=HashSet::new();
     for (id,(name,args)) in calls {
-        if !succeeded.contains(&id) {continue;}
+        let Some(result) = succeeded.get(&id) else {continue;};
         if name.ends_with("patch_class_metadata") {
             nodes.insert(format!("{}.{}",args["namespace"].as_str().unwrap_or(""),args["class_name"].as_str().unwrap_or("")));
         }
@@ -142,6 +143,14 @@ fn child_touches(root: &Path, child: &str) -> Result<(Vec<String>, Vec<String>)>
         }
         if name.ends_with("upsert_class_method") || name.ends_with("set_class_relation") || name.ends_with("upsert_module") {
             if let Some(namespace)=args["namespace"].as_str() { nodes.insert(namespace.to_owned()); }
+        }
+        if name.ends_with("prune_stale") && args["dry_run"] != Value::Bool(true) {
+            for pruned_rel in result["pruned_semantic_relations"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                edges.insert(format!("pruned:{pruned_rel}"));
+            }
+            for pruned_ent in result["pruned_legacy_entities"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                nodes.insert(format!("pruned:{pruned_ent}"));
+            }
         }
     }
     Ok((nodes.into_iter().collect(),edges.into_iter().collect()))
@@ -192,7 +201,7 @@ pub(crate) fn is_archivist_session(root:&Path, scope:&str, task:&str)->bool {
 
 pub(crate) fn filter_libraries(libs:&mut crate::runtime::agent_program::libraries::Libraries) {
     libs.retain(|library,methods| match library.as_str() {
-        "blueprint" => { methods.retain(|method,_| matches!(method.as_str(),"search"|"read_module"|"read_graph"|"read_playbook"|"overview"|"recall_turn"|"patch_class_metadata"|"upsert_class_method"|"set_class_relation"|"upsert_relations"|"upsert_module")); !methods.is_empty() }
+        "blueprint" => { methods.retain(|method,_| matches!(method.as_str(),"search"|"read_module"|"read_graph"|"read_playbook"|"overview"|"recall_turn"|"verify_sync"|"prune_stale"|"patch_class_metadata"|"upsert_class_method"|"set_class_relation"|"upsert_relations"|"upsert_module")); !methods.is_empty() }
         "io" => { methods.retain(|method,_| matches!(method.as_str(),"read"|"read_lines"|"read_chunk"|"search"|"stat")); !methods.is_empty() }
         _=>false,
     });
@@ -273,9 +282,11 @@ mod tests {
     #[test]
     fn archivist_tool_scope_excludes_shell_and_general_writes() {
         let mut libs=crate::runtime::agent_program::libraries::builtin();
-        libs.insert("blueprint".into(),["search","patch_class_metadata","upsert_relations","upsert_entities"].into_iter().map(|m|(m.into(),format!("blueprint__{m}"))).collect());
+        libs.insert("blueprint".into(),["search","verify_sync","prune_stale","patch_class_metadata","upsert_relations","upsert_entities"].into_iter().map(|m|(m.into(),format!("blueprint__{m}"))).collect());
         filter_libraries(&mut libs);
         assert_eq!(libs.keys().map(String::as_str).collect::<Vec<_>>(),vec!["blueprint","io"]);
+        assert!(libs["blueprint"].contains_key("verify_sync"));
+        assert!(libs["blueprint"].contains_key("prune_stale"));
         assert!(libs["blueprint"].contains_key("patch_class_metadata"));
         assert!(!libs["blueprint"].contains_key("upsert_entities"));
         assert!(!libs["io"].contains_key("write"));

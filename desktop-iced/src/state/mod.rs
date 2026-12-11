@@ -333,6 +333,7 @@ pub struct AppRuntime {
     pub history_selected_date: Option<String>,
     pub lightbox: Option<LightboxState>,
     pub memory_diag: MemoryDiagnosticsState,
+    pub usage_stats: UsageStatsState,
     pub download_dir: String,
 }
 

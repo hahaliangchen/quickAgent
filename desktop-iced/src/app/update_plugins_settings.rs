@@ -430,6 +430,9 @@ impl QuickAgentApp {
                 if t == SettingsTab::Diagnostics {
                     return self.update(Message::RefreshMemoryDiagnostics);
                 }
+                if t == SettingsTab::Usage {
+                    return self.update(Message::RefreshUsageStats);
+                }
                 Task::none()
             }
             Message::OpenMemoryDiagnostics => {
@@ -476,6 +479,55 @@ impl QuickAgentApp {
                     }
                     Err(err) => {
                         self.state.memory_diag.last_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectUsageRange(range) => {
+                self.state.usage_stats.range = range;
+                self.state.usage_stats.loading = false;
+                self.update(Message::RefreshUsageStats)
+            }
+            Message::SelectUsagePieMode(mode) => {
+                self.state.usage_stats.pie_mode = mode;
+                Task::none()
+            }
+            Message::SelectUsageBarMode(mode) => {
+                self.state.usage_stats.bar_mode = mode;
+                Task::none()
+            }
+            Message::RefreshUsageStats => {
+                let range = self.state.usage_stats.range;
+                let Some(client) = self.state.client.clone() else {
+                    self.state.usage_stats.loading = false;
+                    return Task::none();
+                };
+                self.state.usage_stats.loading = true;
+                self.state.usage_stats.last_error = None;
+                Task::perform(
+                    async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            client.fetch_usage_stats(range).map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("{e}")));
+                        Message::UsageStatsLoaded { range, result }
+                    },
+                    |msg| msg,
+                )
+            }
+            Message::UsageStatsLoaded { range, result } => {
+                if range != self.state.usage_stats.range {
+                    return Task::none();
+                }
+                self.state.usage_stats.loading = false;
+                match result {
+                    Ok(report) => {
+                        self.state.usage_stats.report = Some(report);
+                        self.state.usage_stats.last_error = None;
+                    }
+                    Err(err) => {
+                        self.state.usage_stats.last_error = Some(err);
                     }
                 }
                 Task::none()

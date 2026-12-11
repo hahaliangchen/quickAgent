@@ -67,7 +67,13 @@ pub(super) fn playbook_view(store: &Store, id: &str) -> Result<Value> {
 
 fn accepts_workspace_write(name: &str) -> bool {
     name.starts_with("blueprint__upsert_")
-        || matches!(name, "blueprint__resolve_inbox" | "blueprint__patch_class_metadata" | "blueprint__set_class_relation")
+        || matches!(
+            name,
+            "blueprint__resolve_inbox"
+                | "blueprint__patch_class_metadata"
+                | "blueprint__set_class_relation"
+                | "blueprint__prune_stale"
+        )
 }
 
 fn execute(workspace: &Path, name: &str, args: Value) -> Result<Value> {
@@ -97,7 +103,27 @@ fn execute(workspace: &Path, name: &str, args: Value) -> Result<Value> {
                 .into_iter()
                 .filter(|item| item.status == ObserverSubmissionStatus::Pending)
                 .count();
-            json!({"exists":manifest.is_some(),"manifest":manifest,"pending_inbox":pending_inbox})
+            let liveness_summary = knowledge_graph::build_knowledge_graph(&store)
+                .ok()
+                .filter(|kg| !kg.nodes.is_empty() || !kg.edges.is_empty())
+                .map(|kg| {
+                    let snap = verify::inspect_kg_top_down(&store, &kg, None);
+                    json!({
+                        "has_live_workspace_code": snap.has_live_workspace_code,
+                        "missing_entities": snap.pruned_entities.len(),
+                        "drifted_entities": snap.drifted_entities.len(),
+                        "pruned_relations": snap.pruned_relations.len(),
+                        "drifted_relations": snap.drifted_relations.len(),
+                        "minimal_update_count": snap.minimal_updates.len(),
+                        "needs_repair": snap.has_live_workspace_code && !snap.minimal_updates.is_empty()
+                    })
+                });
+            json!({
+                "exists": manifest.is_some(),
+                "manifest": manifest,
+                "pending_inbox": pending_inbox,
+                "liveness": liveness_summary
+            })
         }
         "blueprint__open" => {
             runtime_graph::build_runtime_graph(&store, args["graph_id"].as_str())?
@@ -227,6 +253,10 @@ fn execute(workspace: &Path, name: &str, args: Value) -> Result<Value> {
                 &playbooks,
             ))?
         }
+        "blueprint__prune_stale" => {
+            let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            serde_json::to_value(verify::prune_stale(&store, dry_run)?)?
+        }
         "blueprint__upsert_entities" => {
             let all = store.upsert_entities(serde_json::from_value(args)?)?;
             json!({"entity_count":all.entities.len()})
@@ -270,11 +300,11 @@ pub(in crate::server::builtin_plugins) fn package() -> Result<Package> {
             let handler: ToolHandler = Arc::new(move |workspace, _, args| {
                 let target = target.clone();
                 Box::pin(async move {
-                    #[cfg(not(test))]
+                    #[cfg(all(not(test), feature = "experimental-smart-search"))]
                     let (ws_root, target_for_hook) = (workspace.root().to_path_buf(), target.clone());
                     let res = tokio::task::spawn_blocking(move || execute(workspace.root(), &target, args))
                         .await??;
-                    #[cfg(not(test))]
+                    #[cfg(all(not(test), feature = "experimental-smart-search"))]
                     if accepts_workspace_write(&target_for_hook) {
                         crate::server::builtin_plugins::smart_search::spawn_background_blueprint_train(ws_root);
                     }

@@ -718,7 +718,7 @@ impl QuickAgentApp {
                     ModalKind::Settings => {
                         let c1 = client.clone();
                         let c2 = client.clone();
-                        Task::batch([
+                        let mut tasks = vec![
                             Task::perform(
                                 async move {
                                     tokio::task::spawn_blocking(move || {
@@ -739,7 +739,11 @@ impl QuickAgentApp {
                                 },
                                 Message::ShellStatusLoaded,
                             ),
-                        ])
+                        ];
+                        if self.state.settings_tab == SettingsTab::Usage {
+                            tasks.push(self.update(Message::RefreshUsageStats));
+                        }
+                        Task::batch(tasks)
                     }
                     ModalKind::History => self.update(Message::SearchHistorySubmit),
                     ModalKind::Workspace => Task::none(),
