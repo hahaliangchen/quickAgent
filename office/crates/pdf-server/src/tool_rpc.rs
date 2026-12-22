@@ -399,10 +399,13 @@ fn inspect_page(doc: &lopdf::Document, start: u32, offset: usize) -> Result<Valu
 fn dispatch(call: Call) -> Result<Value> {
     let ws = Workspace::open(&call.workspace_root)?;
     let input = call.arguments;
-    let doc = |path: &str| {
+    let doc_with_path = |path: &str| -> Result<(lopdf::Document, PathBuf)> {
+        let rel = ws.relative(path, Some("pdf"))?;
         let (file, size) = ws.open_pdf(path)?;
-        crate::load_reader(BufReader::new(file), size)
+        let loaded = crate::load_reader(BufReader::new(file), size)?;
+        Ok((loaded, ws.root.join(rel)))
     };
+    let doc = |path: &str| -> Result<lopdf::Document> { Ok(doc_with_path(path)?.0) };
     Ok(match call.name.as_str() {
         "pdf__inspect" => {
             let a: InspectArgs = serde_json::from_value(input)?;
@@ -410,8 +413,10 @@ fn dispatch(call: Call) -> Result<Value> {
         }
         "pdf__read_pages" => {
             let a: ReadArgs = serde_json::from_value(input)?;
-            serde_json::to_value(inspect::read_pages(
-                &doc(&a.path)?,
+            let (loaded, abs_path) = doc_with_path(&a.path)?;
+            serde_json::to_value(inspect::read_pages_with_path(
+                &loaded,
+                Some(&abs_path),
                 a.start_page,
                 a.end_page,
                 a.char_offset,
@@ -420,8 +425,10 @@ fn dispatch(call: Call) -> Result<Value> {
         }
         "pdf__search" => {
             let a: SearchArgs = serde_json::from_value(input)?;
-            serde_json::to_value(inspect::search(
-                &doc(&a.path)?,
+            let (loaded, abs_path) = doc_with_path(&a.path)?;
+            serde_json::to_value(inspect::search_with_path(
+                &loaded,
+                Some(&abs_path),
                 &a.query,
                 a.case_sensitive,
                 a.start_page,

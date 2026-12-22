@@ -2,6 +2,8 @@ use anyhow::{ensure, Result};
 use lopdf::{Document, Object, ObjectId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
 
 pub(crate) fn inherited(doc: &Document, mut id: ObjectId, key: &[u8]) -> Option<Object> {
     for _ in 0..128 {
@@ -224,10 +226,92 @@ pub struct Reading {
     pub pages: Vec<TextPage>,
     pub next_page: Option<u32>,
     pub next_char_offset: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn pdftotext_page(pdf_path: &Path, page: u32) -> Option<String> {
+    let page_str = page.to_string();
+    let out = Command::new("pdftotext")
+        .args(["-layout", "-enc", "UTF-8", "-f", &page_str, "-l", &page_str])
+        .arg(pdf_path)
+        .arg("-")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn pymupdf_page(pdf_path: &Path, page: u32) -> Option<String> {
+    let script = "import fitz,sys; d=fitz.open(sys.argv[1]); print(d[int(sys.argv[2])-1].get_text('text'), end='')";
+    for py in ["python3", "python"] {
+        if let Ok(out) = Command::new(py)
+            .args(["-c", script])
+            .arg(pdf_path)
+            .arg(page.to_string())
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Extract text for a single 1-based page with resilient fallback when AutoCAD/Chinese
+/// PDFs carry malformed `/ToUnicode` CMap streams that `lopdf` rejects.
+pub(crate) fn extract_page_text_resilient(
+    doc: &Document,
+    pdf_path: Option<&Path>,
+    page: u32,
+) -> (String, Option<String>) {
+    match doc.extract_text(&[page]) {
+        Ok(text) => (text, None),
+        Err(err) => {
+            if let Some(path) = pdf_path {
+                if let Some(text) = pdftotext_page(path, page) {
+                    return (
+                        text,
+                        Some(format!(
+                            "第 {page} 页字体 ToUnicode CMap 解析异常，已自动降级使用 pdftotext 提取。"
+                        )),
+                    );
+                }
+                if let Some(text) = pymupdf_page(path, page) {
+                    return (
+                        text,
+                        Some(format!(
+                            "第 {page} 页字体 ToUnicode CMap 解析异常，已自动降级使用 PyMuPDF 提取。"
+                        )),
+                    );
+                }
+            }
+            (
+                String::new(),
+                Some(format!(
+                    "第 {page} 页字体编码(ToUnicode CMap)无法解析（{err}）；文本层不可读，建议调用 pdf__render_pages 渲染为图片后进行视觉读取。"
+                )),
+            )
+        }
+    }
 }
 
 pub fn read_pages(
     doc: &Document,
+    start: u32,
+    end: Option<u32>,
+    offset: usize,
+    max_chars: usize,
+) -> Result<Reading> {
+    read_pages_with_path(doc, None, start, end, offset, max_chars)
+}
+
+pub fn read_pages_with_path(
+    doc: &Document,
+    pdf_path: Option<&Path>,
     start: u32,
     end: Option<u32>,
     offset: usize,
@@ -245,13 +329,17 @@ pub fn read_pages(
         pages: vec![],
         next_page: None,
         next_char_offset: 0,
+        warnings: vec![],
     };
     for page in start..=end {
         if budget == 0 || result.pages.len() == 100 {
             result.next_page = Some(page);
             break;
         }
-        let text = doc.extract_text(&[page])?;
+        let (text, warning) = extract_page_text_resilient(doc, pdf_path, page);
+        if let Some(w) = warning {
+            result.warnings.push(w);
+        }
         let skip = if page == start { offset } else { 0 };
         let mut tail = text.chars().skip(skip);
         let piece: String = tail.by_ref().take(budget).collect();
@@ -278,10 +366,24 @@ pub struct Search {
     pub matches: Vec<Match>,
     pub next_page: Option<u32>,
     pub next_char_offset: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 pub fn search(
     doc: &Document,
+    query: &str,
+    sensitive: bool,
+    start: u32,
+    offset: usize,
+    limit: usize,
+) -> Result<Search> {
+    search_with_path(doc, None, query, sensitive, start, offset, limit)
+}
+
+pub fn search_with_path(
+    doc: &Document,
+    pdf_path: Option<&Path>,
     query: &str,
     sensitive: bool,
     start: u32,
@@ -306,13 +408,17 @@ pub fn search(
         matches: vec![],
         next_page: None,
         next_char_offset: 0,
+        warnings: vec![],
     };
     for page in start..=count {
         if page - start >= 100 {
             result.next_page = Some(page);
             break;
         }
-        let text = doc.extract_text(&[page])?;
+        let (text, warning) = extract_page_text_resilient(doc, pdf_path, page);
+        if let Some(w) = warning {
+            result.warnings.push(w);
+        }
         let mut hay = String::new();
         let mut map = Vec::new();
         let chars: Vec<_> = text.chars().collect();
