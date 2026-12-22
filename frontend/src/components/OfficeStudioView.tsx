@@ -9,8 +9,10 @@ import type { PendingOpen, PreviewTheme } from '../filePreview.ts'
 import {
   OFFICE_FILE_EXTENSIONS,
   basenameOfPath,
+  convertedOfficeFilename,
   formatRelativeOpenedAt,
   inferOfficeSlotId,
+  isLegacyOfficeFile,
   loadRecentOfficeFiles,
   officeLocalFileUrl,
   parentDirOfPath,
@@ -44,7 +46,7 @@ function accentClass(accent: StudioModuleCard['accent']): string | undefined {
 
 function slotBadgeLabel(slotId: string, filename?: string): string {
   const ext = filename?.split('.').pop()?.toUpperCase()
-  if (ext && ['MD', 'MARKDOWN', 'DOCX', 'XLSX', 'PPTX', 'PDF'].includes(ext)) {
+  if (ext && ['MD', 'MARKDOWN', 'DOCX', 'DOC', 'XLSX', 'XLS', 'PPTX', 'PPT', 'PDF'].includes(ext)) {
     return ext === 'MARKDOWN' ? 'MD' : ext
   }
   switch (slotId) {
@@ -120,7 +122,6 @@ export function OfficeStudioView({
   const lastPendingSeqRef = useRef<number | undefined>(undefined)
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const browserFileInputRef = useRef<HTMLInputElement>(null)
-  const blobUrlsRef = useRef<string[]>([])
 
   const hasNativePicker = useMemo(() => systemFilePicker() !== undefined, [])
 
@@ -135,8 +136,6 @@ export function OfficeStudioView({
 
   useEffect(() => () => {
     if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current)
-    for (const url of blobUrlsRef.current) URL.revokeObjectURL(url)
-    blobUrlsRef.current = []
   }, [])
 
   const recordRecent = useCallback((entry: {
@@ -263,13 +262,18 @@ export function OfficeStudioView({
     const filename = basenameOfPath(clean)
     const slotId = inferOfficeSlotId(filename)
     if (!slotId) {
-      showNotice(`暂不支持打开该格式：${filename}（支持 .md / .docx / .xlsx / .pptx / .pdf）`, 'error')
+      showNotice(`暂不支持打开该格式：${filename}（支持 .md / .docx / .doc / .xlsx / .xls / .pptx / .ppt / .pdf）`, 'error')
       return
+    }
+    const legacy = isLegacyOfficeFile(filename)
+    const targetName = legacy ? convertedOfficeFilename(filename) : filename
+    if (legacy) {
+      showNotice(`正在将 ${filename} 无损转换为 .${targetName.split('.').pop()} 以供在线预览与编辑…`)
     }
     openDocumentRequest({
       slotId,
-      fileUrl: officeLocalFileUrl(clean),
-      filename,
+      fileUrl: officeLocalFileUrl(clean, legacy),
+      filename: targetName,
       filePath: clean,
     })
   }, [openDocumentRequest, showNotice])
@@ -325,9 +329,9 @@ export function OfficeStudioView({
           filters: [
             { name: '所有支持的办公文档', extensions: [...OFFICE_FILE_EXTENSIONS] },
             { name: 'Markdown', extensions: ['md', 'markdown'] },
-            { name: 'Word 文档', extensions: ['docx'] },
-            { name: 'Excel 表格', extensions: ['xlsx'] },
-            { name: 'PPT 演示文稿', extensions: ['pptx'] },
+            { name: 'Word 文档', extensions: ['docx', 'doc'] },
+            { name: 'Excel 表格', extensions: ['xlsx', 'xls'] },
+            { name: 'PPT 演示文稿', extensions: ['pptx', 'ppt'] },
             { name: 'PDF 文档', extensions: ['pdf'] },
           ],
         })
@@ -340,21 +344,29 @@ export function OfficeStudioView({
     browserFileInputRef.current?.click()
   }, [currentFileDir, workspaceRoot, openLocalPath, showNotice])
 
-  const handleBrowserFileSelected = useCallback((file: File | undefined) => {
+  const handleBrowserFileSelected = useCallback(async (file: File | undefined) => {
     if (!file) return
     const slotId = inferOfficeSlotId(file.name)
     if (!slotId) {
       showNotice(`暂不支持打开该格式：${file.name}`, 'error')
       return
     }
-    const url = URL.createObjectURL(file)
-    blobUrlsRef.current.push(url)
-    openDocumentRequest({
-      slotId,
-      fileUrl: url,
-      filename: file.name,
-    })
-  }, [openDocumentRequest, showNotice])
+    const legacy = isLegacyOfficeFile(file.name)
+    showNotice(legacy ? `正在上传并无损转换 ${file.name}…` : `正在加载 ${file.name}…`)
+    try {
+      const prepared = await api.uploadAndPrepareOfficeFile(file)
+      openDocumentRequest({
+        slotId,
+        fileUrl: prepared.fileUrl,
+        filename: prepared.filename,
+      })
+      if (prepared.convertedFrom) {
+        showNotice(`已无损转换为 ${prepared.filename}，可在线预览、编辑并导出`)
+      }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : `打开失败：${file.name}`, 'error')
+    }
+  }, [api, openDocumentRequest, showNotice])
 
   const handleRevealFolder = useCallback(async (targetPath: string) => {
     if (!targetPath) return
@@ -410,10 +422,10 @@ export function OfficeStudioView({
       <input
         ref={browserFileInputRef}
         type="file"
-        accept=".md,.markdown,.docx,.xlsx,.pptx,.pdf"
+        accept=".md,.markdown,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.pdf"
         hidden
         onChange={event => {
-          handleBrowserFileSelected(event.target.files?.[0])
+          void handleBrowserFileSelected(event.target.files?.[0])
           event.target.value = ''
         }}
       />
@@ -470,7 +482,7 @@ export function OfficeStudioView({
                         </span>
                         <span className={css.menuRowBody}>
                           <span className={css.menuRowTitle}>打开本地文件…</span>
-                          <span className={css.menuRowSub}>支持 Markdown、Word、Excel、PPT、PDF</span>
+                          <span className={css.menuRowSub}>支持 .doc/.docx、.xls/.xlsx、.ppt/.pptx、PDF、Markdown</span>
                         </span>
                       </button>
 
@@ -566,10 +578,12 @@ export function OfficeStudioView({
                                 type="button"
                                 className={css.menuDocMain}
                                 onClick={() => {
+                                  const legacy = isLegacyOfficeFile(item.filename)
+                                  const nextName = legacy ? convertedOfficeFilename(item.filename) : item.filename
                                   openDocumentRequest({
                                     slotId: item.slotId,
-                                    fileUrl: item.path ? officeLocalFileUrl(item.path) : item.fileUrl,
-                                    filename: item.filename,
+                                    fileUrl: item.path ? officeLocalFileUrl(item.path, legacy) : item.fileUrl,
+                                    filename: nextName,
                                     filePath: item.path,
                                   })
                                 }}

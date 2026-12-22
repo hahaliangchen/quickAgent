@@ -11,7 +11,7 @@ export type PreviewFile = { url: string; path: string; diskPath?: string | undef
 const images = new Set('png jpg jpeg webp gif svg avif bmp ico'.split(' '))
 const text = new Set('txt log csv tsv ts tsx mts cts js jsx mjs cjs css scss sass less html htm xhtml xml xsd xsl json jsonc jsonl ndjson yaml yml toml ini cfg conf properties env rs go py pyw pyi sh bash zsh fish ps1 bat cmd c cc cpp cxx h hh hpp hxx java kt kts groovy scala cs swift rb php sql lua dart zig r m mm vue svelte astro prisma graphql gql proto gradle cmake tf hcl nix diff patch lock jsp ftl vm makefile dockerfile gitignore dockerignore gitattributes editorconfig npmrc prettierrc eslintrc'.split(' '))
 const extensionlessCode = new Set('makefile dockerfile jenkinsfile procfile vagrantfile gemfile rakefile brewfile license notice authors codeowners'.split(' '))
-const office = new Map([['pdf','pdf'], ['xlsx','excel'], ['docx','word'], ['pptx','ppt']])
+const office = new Map([['pdf','pdf'], ['xlsx','excel'], ['xls','excel'], ['docx','word'], ['doc','word'], ['pptx','ppt'], ['ppt','ppt']])
 
 /** Split optional `#L10`, `#L10-L20`, `:10`, `:10-20`, `:10:4` suffix from a path. */
 export function splitPathLine(rawPath: string): { path: string; line?: number | undefined } {

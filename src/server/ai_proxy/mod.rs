@@ -314,6 +314,15 @@ impl AgentServices {
                     .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
             )
             .route("/agent/office/local-file", get(crate::server::agent_service::office_local_file))
+            .route(
+                "/agent/office/convert-upload",
+                post(crate::server::agent_service::office_convert_upload)
+                    .layer(axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024)),
+            )
+            .route(
+                "/agent/office/converted/{cache_key}/{filename}",
+                get(crate::server::agent_service::office_converted_file),
+            )
             .route("/agent/office/reveal-folder", post(crate::server::agent_service::office_reveal_folder))
             .route("/agent/office/recent-docs", get(crate::server::agent_service::office_recent_docs))
             .route(

@@ -2,8 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   basenameOfPath,
+  convertedOfficeFilename,
   formatRelativeOpenedAt,
   inferOfficeSlotId,
+  isLegacyOfficeFile,
   loadRecentOfficeFiles,
   officeLocalFileUrl,
   parentDirOfPath,
@@ -16,11 +18,21 @@ test('infers Office Studio slot id for supported extensions', () => {
   assert.equal(inferOfficeSlotId('SKILL.md'), 'markdown')
   assert.equal(inferOfficeSlotId('notes.MARKDOWN'), 'markdown')
   assert.equal(inferOfficeSlotId('spec.docx'), 'word')
+  assert.equal(inferOfficeSlotId('legacy.doc'), 'word')
   assert.equal(inferOfficeSlotId('budget.xlsx'), 'excel')
+  assert.equal(inferOfficeSlotId('legacy.XLS'), 'excel')
   assert.equal(inferOfficeSlotId('deck.pptx'), 'ppt')
+  assert.equal(inferOfficeSlotId('legacy.ppt'), 'ppt')
   assert.equal(inferOfficeSlotId('manual.pdf'), 'pdf')
   assert.equal(inferOfficeSlotId('app.ts'), undefined)
   assert.equal(inferOfficeSlotId('README'), undefined)
+  assert.equal(isLegacyOfficeFile('a.xls'), true)
+  assert.equal(isLegacyOfficeFile('a.PPT'), true)
+  assert.equal(isLegacyOfficeFile('a.xlsx'), false)
+  assert.equal(convertedOfficeFilename('报价表.xls'), '报价表.xlsx')
+  assert.equal(convertedOfficeFilename('汇报.ppt'), '汇报.pptx')
+  assert.equal(convertedOfficeFilename('方案.doc'), '方案.docx')
+  assert.match(officeLocalFileUrl('/tmp/a.xls'), /convert=1/)
 })
 
 test('extracts basename and parent directory on Unix and Windows paths', () => {

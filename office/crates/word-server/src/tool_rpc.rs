@@ -369,18 +369,74 @@ fn next_unique_id(doc: &Document, prefix: &str) -> String {
         .unwrap()
 }
 
-fn safe_path(root: &Path, requested: &str, allow_new: bool) -> Result<PathBuf> {
+fn fnv1a_128_hex(data: &[u8]) -> String {
+    let mut hash: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    for &b in data {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(0x0000000001000000_000000000000013b);
+    }
+    format!("{hash:032x}_{}", data.len())
+}
+
+fn convert_legacy_doc_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() <= MAX_FILE as usize, "DOC exceeds file budget");
+    let cache_dir = std::env::temp_dir().join("quickagent-office-tool-cache");
+    let key = fnv1a_128_hex(bytes);
+    let cached = cache_dir.join(format!("{key}.docx"));
+    if let Ok(data) = std::fs::read(&cached)
+        && !data.is_empty()
+    {
+        return Ok(data);
+    }
+    let staging = tempfile::tempdir()?;
+    let profile = staging.path().join("lo_profile");
+    let out_dir = staging.path().join("out");
+    fs::create_dir_all(&profile)?;
+    fs::create_dir_all(&out_dir)?;
+    let in_file = staging.path().join("input.doc");
+    fs::write(&in_file, bytes)?;
+    let bin = std::env::var("QUICKAGENT_LIBREOFFICE_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "soffice".to_owned());
+    let output = std::process::Command::new(&bin)
+        .arg(format!("-env:UserInstallation=file://{}", profile.display()))
+        .args(["--headless", "--norestore", "--convert-to", "docx", "--outdir"])
+        .arg(&out_dir)
+        .arg(&in_file)
+        .output()
+        .with_context(|| format!("failed to start LibreOffice ({bin}) for .doc conversion; install libreoffice-writer"))?;
+    let out_file = out_dir.join("input.docx");
+    ensure!(
+        output.status.success() && out_file.is_file(),
+        "LibreOffice failed to convert .doc (install libreoffice-writer): {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let converted = fs::read(&out_file)?;
+    ensure!(converted.len() <= MAX_FILE as usize, "DOCX exceeds file budget");
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        let tmp = cache_dir.join(format!("{key}.docx.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &converted).is_ok() {
+            let _ = fs::rename(&tmp, &cached);
+        }
+    }
+    Ok(converted)
+}
+
+fn safe_path(root: &Path, requested: &str, allow_new: bool) -> Result<(PathBuf, bool)> {
     ensure!(root.is_absolute(), "workspace_root must be absolute");
     let root = root.canonicalize().context("invalid workspace root")?;
     ensure!(root.is_dir(), "workspace_root is not a directory");
     let filename = Path::new(requested);
-    ensure!(
-        filename
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("docx")),
-        "path must end in .docx"
-    );
+    let ext = filename
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let is_doc = match ext.as_deref() {
+        Some("docx") => false,
+        Some("doc") => true,
+        _ => bail!("path must end in .docx or .doc"),
+    };
     ensure!(
         !filename
             .components()
@@ -396,7 +452,7 @@ fn safe_path(root: &Path, requested: &str, allow_new: bool) -> Result<PathBuf> {
                 f.starts_with(&root) && f.is_file(),
                 "path is outside workspace or is not a file"
             );
-            Ok(f)
+            Ok((f, is_doc))
         }
         Err(e) if allow_new && e.kind() == std::io::ErrorKind::NotFound => {
             let parent = p
@@ -407,7 +463,7 @@ fn safe_path(root: &Path, requested: &str, allow_new: bool) -> Result<PathBuf> {
                 parent.starts_with(&root) && parent.is_dir(),
                 "parent is outside the workspace"
             );
-            Ok(parent.join(p.file_name().context("missing file name")?))
+            Ok((parent.join(p.file_name().context("missing file name")?), is_doc))
         }
         Err(e) => Err(e).context("cannot open DOCX path"),
     }
@@ -428,7 +484,7 @@ fn save(p: &Path, doc: &Document, overwrite: bool) -> Result<()> {
     }
     Ok(())
 }
-fn read(p: &Path) -> Result<Document> {
+fn read(p: &Path, is_doc: bool) -> Result<Document> {
     let mut private = Vec::new();
     fs::File::open(p)?
         .take(MAX_FILE + 1)
@@ -437,7 +493,12 @@ fn read(p: &Path) -> Result<Document> {
         private.len() <= MAX_FILE as usize,
         "DOCX exceeds file budget"
     );
-    ooxml::parse(&private)
+    if is_doc {
+        let converted = convert_legacy_doc_bytes(&private)?;
+        ooxml::parse(&converted)
+    } else {
+        ooxml::parse(&private)
+    }
 }
 fn runs(old: &[Run], text: Option<String>, runs: Option<Vec<Run>>) -> Result<Vec<Run>> {
     match (text, runs) {
@@ -451,7 +512,11 @@ fn runs(old: &[Run], text: Option<String>, runs: Option<Vec<Run>>) -> Result<Vec
 }
 fn invoke(name: &str, root: &Path, v: &Value) -> Result<Value> {
     let PathArg { path } = args(v)?;
-    let file = safe_path(root, &path, name == "word__create_docx")?;
+    let (file, is_doc) = safe_path(root, &path, name == "word__create_docx")?;
+    ensure!(
+        !is_doc || matches!(name, "word__get_outline" | "word__read_blocks"),
+        "老版 .doc 仅支持只读读取（word__get_outline / word__read_blocks）；如需编辑请另存为 .docx"
+    );
     if name == "word__create_docx" {
         let a: Create = args(v)?;
         let mut d = a.document.unwrap_or_else(|| Document {
@@ -463,7 +528,7 @@ fn invoke(name: &str, root: &Path, v: &Value) -> Result<Value> {
         save(&file, &d, a.overwrite)?;
         return Ok(json!({"created":true,"block_count":d.blocks.len()}));
     }
-    let mut d = read(&file)?;
+    let mut d = read(&file, is_doc)?;
     match name {
         "word__get_outline" => {
             let a: ReadArgs = args(v)?;

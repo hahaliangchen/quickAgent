@@ -54,15 +54,15 @@ impl Workspace {
             root: canonical,
         })
     }
-    fn path(&self, path: &str) -> Result<(Dir, String)> {
+    fn path(&self, path: &str) -> Result<(Dir, String, bool)> {
         ensure!(
             !path.is_empty() && !path.contains('\0'),
-            "expected a workspace-relative .xlsx path"
+            "expected a workspace-relative .xlsx or .xls path"
         );
         #[cfg(not(windows))]
         ensure!(
             !path.contains(['\\', ':']),
-            "expected a workspace-relative .xlsx path"
+            "expected a workspace-relative .xlsx or .xls path"
         );
         #[cfg(windows)]
         let cleaned = path
@@ -97,22 +97,25 @@ impl Workspace {
             #[cfg(windows)]
             ensure!(
                 !cleaned.contains(':'),
-                "expected a workspace-relative .xlsx path"
+                "expected a workspace-relative .xlsx or .xls path"
             );
             candidate
         };
-        ensure!(
-            rel.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("xlsx")),
-            "expected a workspace-relative .xlsx path"
-        );
+        let ext = rel
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let is_xls = match ext.as_deref() {
+            Some("xlsx") => false,
+            Some("xls") => true,
+            _ => bail!("expected a workspace-relative .xlsx path"),
+        };
         let mut dir = self.dir.try_clone()?;
         let mut parts = rel.components().peekable();
         while let Some(part) = parts.next() {
             match part {
                 Component::Normal(name) if parts.peek().is_none() => {
-                    return Ok((dir, name.to_string_lossy().into_owned()));
+                    return Ok((dir, name.to_string_lossy().into_owned(), is_xls));
                 }
                 Component::Normal(name) => {
                     dir = dir
@@ -124,7 +127,7 @@ impl Workspace {
         }
         bail!("missing workbook path")
     }
-    fn read(dir: &Dir, name: &str) -> Result<Workbook> {
+    fn read(dir: &Dir, name: &str, is_xls: bool) -> Result<Workbook> {
         let mut opts = OpenOptions::new();
         opts.read(true).follow(FollowSymlinks::No);
         ensure!(
@@ -137,7 +140,12 @@ impl Workspace {
         ensure!(f.metadata()?.is_file(), "workbook is not a regular file");
         let mut bytes = Vec::new();
         f.take(codec::MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
-        codec::decode(&bytes)
+        if is_xls {
+            let converted = convert_legacy_xls_bytes(&bytes)?;
+            codec::decode(&converted)
+        } else {
+            codec::decode(&bytes)
+        }
     }
     fn save(dir: &Dir, name: &str, wb: &Workbook, overwrite: bool) -> Result<()> {
         if let Ok(meta) = dir.symlink_metadata(name) {
@@ -177,6 +185,59 @@ impl Workspace {
         let _ = dir.remove_file(&tmp);
         result
     }
+}
+
+fn fnv1a_128_hex(data: &[u8]) -> String {
+    let mut hash: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    for &b in data {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(0x0000000001000000_000000000000013b);
+    }
+    format!("{hash:032x}_{}", data.len())
+}
+
+fn convert_legacy_xls_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() <= codec::MAX_FILE, "workbook exceeds 32 MiB");
+    let cache_dir = std::env::temp_dir().join("quickagent-office-tool-cache");
+    let key = fnv1a_128_hex(bytes);
+    let cached = cache_dir.join(format!("{key}.xlsx"));
+    if let Ok(data) = std::fs::read(&cached)
+        && !data.is_empty()
+    {
+        return Ok(data);
+    }
+    let staging = tempfile::tempdir()?;
+    let profile = staging.path().join("lo_profile");
+    let out_dir = staging.path().join("out");
+    std::fs::create_dir_all(&profile)?;
+    std::fs::create_dir_all(&out_dir)?;
+    let in_file = staging.path().join("input.xls");
+    std::fs::write(&in_file, bytes)?;
+    let bin = std::env::var("QUICKAGENT_LIBREOFFICE_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "soffice".to_owned());
+    let output = std::process::Command::new(&bin)
+        .arg(format!("-env:UserInstallation=file://{}", profile.display()))
+        .args(["--headless", "--norestore", "--convert-to", "xlsx", "--outdir"])
+        .arg(&out_dir)
+        .arg(&in_file)
+        .output()
+        .with_context(|| format!("failed to start LibreOffice ({bin}) for .xls conversion; install libreoffice-calc"))?;
+    let out_file = out_dir.join("input.xlsx");
+    ensure!(
+        output.status.success() && out_file.is_file(),
+        "LibreOffice failed to convert .xls (install libreoffice-calc): {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let converted = std::fs::read(&out_file)?;
+    if std::fs::create_dir_all(&cache_dir).is_ok() {
+        let tmp = cache_dir.join(format!("{key}.xlsx.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &converted).is_ok() {
+            let _ = std::fs::rename(&tmp, &cached);
+        }
+    }
+    Ok(converted)
 }
 
 #[derive(Default, Deserialize)]
@@ -399,7 +460,11 @@ fn call(name: &str, root: &str, mut args: Value) -> Result<Value> {
         .and_then(|args| args.remove("path"))
         .and_then(|p| p.as_str().map(str::to_owned))
         .context("path is required")?;
-    let (dir, file) = Workspace::open(root)?.path(&path)?;
+    let (dir, file, is_xls) = Workspace::open(root)?.path(&path)?;
+    ensure!(
+        !is_xls || matches!(name, "excel__inspect" | "excel__read_range" | "excel__search"),
+        "老版 .xls 仅支持只读读取；如需编辑请先在办公台转为 .xlsx 或另存为 .xlsx"
+    );
     if name == "excel__create_xlsx" {
         let mut a: Create = parse(args)?;
         a.workbook.source = None;
@@ -416,7 +481,7 @@ fn call(name: &str, root: &str, mut args: Value) -> Result<Value> {
         Workspace::save(&dir, &file, &a.workbook, a.overwrite)?;
         return Ok(json!({"path":path,"worksheets":a.workbook.sheets.len()}));
     }
-    let mut wb = Workspace::read(&dir, &file)?;
+    let mut wb = Workspace::read(&dir, &file, is_xls)?;
     match name {
         "excel__inspect" => {
             let a: Inspect = parse(args)?;

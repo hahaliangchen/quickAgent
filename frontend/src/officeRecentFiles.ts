@@ -27,12 +27,37 @@ const EXTENSION_TO_SLOT: Readonly<Record<string, string>> = {
   md: 'markdown',
   markdown: 'markdown',
   docx: 'word',
+  doc: 'word',
   xlsx: 'excel',
+  xls: 'excel',
   pptx: 'ppt',
+  ppt: 'ppt',
   pdf: 'pdf',
 }
 
-export const OFFICE_FILE_EXTENSIONS = ['md', 'markdown', 'docx', 'xlsx', 'pptx', 'pdf'] as const
+export const OFFICE_FILE_EXTENSIONS = ['md', 'markdown', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'pdf'] as const
+
+const LEGACY_TO_OOXML: Readonly<Record<string, string>> = {
+  doc: 'docx',
+  xls: 'xlsx',
+  ppt: 'pptx',
+}
+
+export function isLegacyOfficeFile(filename: string): boolean {
+  const clean = filename.trim()
+  const dot = clean.lastIndexOf('.')
+  if (dot <= 0 || dot === clean.length - 1) return false
+  return clean.slice(dot + 1).toLowerCase() in LEGACY_TO_OOXML
+}
+
+export function convertedOfficeFilename(filename: string): string {
+  const clean = filename.trim()
+  const dot = clean.lastIndexOf('.')
+  if (dot <= 0 || dot === clean.length - 1) return clean
+  const ext = clean.slice(dot + 1).toLowerCase()
+  const nextExt = LEGACY_TO_OOXML[ext]
+  return nextExt ? `${clean.slice(0, dot)}.${nextExt}` : clean
+}
 
 export function inferOfficeSlotId(filename: string): string | undefined {
   const clean = filename.trim()
@@ -58,8 +83,10 @@ export function parentDirOfPath(filePath: string): string {
   return dir
 }
 
-export function officeLocalFileUrl(absPath: string): string {
-  return `/agent/office/local-file?${new URLSearchParams({ path: absPath }).toString()}`
+export function officeLocalFileUrl(absPath: string, convert = isLegacyOfficeFile(absPath)): string {
+  const params = new URLSearchParams({ path: absPath })
+  if (convert) params.set('convert', '1')
+  return `/agent/office/local-file?${params.toString()}`
 }
 
 export function upsertRecentOfficeFile(

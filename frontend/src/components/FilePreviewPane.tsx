@@ -17,6 +17,7 @@ import {
   type PreviewFile,
   type PreviewTheme,
 } from '../filePreview.ts'
+import { convertedOfficeFilename, isLegacyOfficeFile, officeLocalFileUrl } from '../officeRecentFiles.ts'
 import { buildInlineCodeDiff, findSessionFileChange, type InlineDiffResult } from '../filePreviewDiff.ts'
 import { usePluginPagesSnapshot } from '../host/runtime.tsx'
 import { VirtualizedDiffView } from './VirtualizedDiffView.tsx'
@@ -517,20 +518,29 @@ function TextPreview({
   )
 }
 
+function convertedStudioTarget(file: PreviewFile): { url: string; name: string } {
+  if (!isLegacyOfficeFile(file.name)) return { url: file.url, name: file.name }
+  const convertedUrl = file.diskPath
+    ? officeLocalFileUrl(file.diskPath, true)
+    : `${file.url}${file.url.includes('?') ? '&' : '?'}convert=1`
+  return { url: convertedUrl, name: convertedOfficeFilename(file.name) }
+}
+
 function OfficeFrame({ file, owner, page, theme, revision }: {
   file: PreviewFile; owner: string; page: string; theme: PreviewTheme; revision: string
 }) {
   const frame = useRef<HTMLIFrameElement>(null)
-  const [src] = useState(() => studioUrl(owner, page, 'preview', file.url, file.name, theme))
+  const target = useMemo(() => convertedStudioTarget(file), [file])
+  const [src] = useState(() => studioUrl(owner, page, 'preview', target.url, target.name, theme))
   const loadedRevision = useRef(revision)
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
   const [unsupported, setUnsupported] = useState(false)
   useEffect(() => {
     if (ready) return
-    const timer = window.setTimeout(() => setUnsupported(true), 15_000)
+    const timer = window.setTimeout(() => setUnsupported(true), isLegacyOfficeFile(file.name) ? 60_000 : 15_000)
     return () => window.clearTimeout(timer)
-  }, [ready])
+  }, [ready, file.name])
   useEffect(() => {
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== frame.current?.contentWindow) return
@@ -546,8 +556,8 @@ function OfficeFrame({ file, owner, page, theme, revision }: {
   useEffect(() => {
     if (!ready || revision === loadedRevision.current) return
     loadedRevision.current = revision
-    frame.current?.contentWindow?.postMessage({ type: 'quickagent:reload-file', file: file.url, name: file.name }, location.origin)
-  }, [ready, revision, file.url, file.name])
+    frame.current?.contentWindow?.postMessage({ type: 'quickagent:reload-file', file: target.url, name: target.name }, location.origin)
+  }, [ready, revision, target.url, target.name])
   return <>
     {error ? <p className={css.notice} role="alert">{error}</p> : !ready && <p className={css.notice} role="status">{unsupported ? '此版本的办公插件未响应只读预览' : '正在加载文档预览…'}</p>}
     <iframe ref={frame} className={css.frame} title={file.name} src={src} sandbox="allow-scripts allow-same-origin"
@@ -741,7 +751,18 @@ export function FilePreviewPane({ taskId, files, active, hidden, theme, events, 
             <button type="button" aria-label="刷新文件" title="刷新文件" onClick={() => setRefresh(state => ({ ...state, [file.url]: (state[file.url] ?? 0) + 1 }))}>↻</button>
             <button type="button" aria-label="复制路径" title="复制路径" onClick={() => void writeClipboard(file.path).then(ok => setCopied(ok ? file.url : ''))}>{copied === file.url ? '✓' : '⧉'}</button>
             <a download={file.name} href={file.url} aria-label="下载文件" title="下载文件">↓</a>
-            {module && <button type="button" title="在办公创作台编辑" onClick={() => onEdit(module.slotId, file)}>工作台</button>}
+            {module && (
+              <button
+                type="button"
+                title={isLegacyOfficeFile(file.name) ? '无损转换为新版格式并在办公创作台编辑' : '在办公创作台编辑'}
+                onClick={() => {
+                  const converted = convertedStudioTarget(file)
+                  onEdit(module.slotId, { ...file, url: converted.url, name: converted.name })
+                }}
+              >
+                工作台
+              </button>
+            )}
           </div>
         </div>
         {kind === 'image' ? <ImagePreview key={revision} file={file} revision={revision} />

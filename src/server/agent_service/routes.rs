@@ -1172,6 +1172,8 @@ pub(crate) fn task_event_stream(
 #[derive(serde::Deserialize)]
 pub struct WorkspaceFileQuery {
     path: String,
+    #[serde(default)]
+    convert: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1306,7 +1308,25 @@ pub async fn workspace_file(
         let open_under = |root: &std::path::Path| -> anyhow::Result<_> {
             let path = file_stream::workspace_relative(root, &query.path)
                 .ok_or_else(|| anyhow::anyhow!("invalid workspace path"))?;
-            let media = mime_guess::from_path(&path).first_or_octet_stream();
+            let full = root.join(&path);
+            let want_convert = matches!(
+                query.convert.as_deref().map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            );
+            if want_convert && super::office_files::legacy_target_extension(&full).is_some() {
+                // Verify non-symlink regular workspace file first
+                drop(file_stream::open_regular(root, &path)?);
+                let (converted, target_ext) = super::office_files::convert_legacy_office_file(&full)
+                    .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+                let media = match target_ext {
+                    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    _ => "application/octet-stream",
+                };
+                return Ok((std::fs::File::open(converted)?, media.to_owned()));
+            }
+            let media = mime_guess::from_path(&path).first_or_octet_stream().to_string();
             Ok((file_stream::open_regular(root, &path)?, media))
         };
         match open_under(&primary_root) {
@@ -1316,8 +1336,8 @@ pub async fn workspace_file(
         }
     }).await;
     if let Ok(Ok((file, media))) = found {
-        let inline = media.type_() == "image";
-        if let Ok(response) = file_stream::respond(file, media.as_ref(), inline, method, &headers).await {
+        let inline = media.starts_with("image/");
+        if let Ok(response) = file_stream::respond(file, &media, inline, method, &headers).await {
             return response;
         }
     }

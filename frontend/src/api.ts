@@ -715,6 +715,24 @@ export const api = {
   getPlugins: () => request<PluginsSnapshot>('/agent/plugins'),
   files: (query: string) => request<{ files: readonly { path: string; kind: 'file' | 'dir' }[] }>(`/agent/workspace/files?q=${encodeURIComponent(query)}`),
   revealOfficeFolder: (path: string) => post<{ ok: boolean; dir: string }>('/agent/office/reveal-folder', { path }),
+  uploadAndPrepareOfficeFile: async (file: File): Promise<{
+    fileUrl: string
+    filename: string
+    targetExt: string
+    convertedFrom?: string | null
+  }> => {
+    const res = await fetch(`/agent/office/convert-upload?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      const msg = typeof body?.error === 'string' && body.error ? body.error : `转换失败（HTTP ${res.status}）`
+      throw new ApiError(msg, res.status, body)
+    }
+    return body
+  },
   recentOfficeDocs: (workspace?: string) =>
     request<{ items: readonly OfficeRecentDoc[] }>(
       `/agent/office/recent-docs${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''}`,
