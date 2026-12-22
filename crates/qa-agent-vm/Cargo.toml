@@ -26,4 +26,4 @@ swc_ecma_visit = "23.0.0"
 url = "2.5.8"
 
 [dev-dependencies]
-rusqlite = { version = "0.33.0", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }

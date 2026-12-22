@@ -126,10 +126,12 @@ impl server::Handler for MockSsh {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
     async fn pty_request(
         &mut self,

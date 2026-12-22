@@ -69,12 +69,12 @@ url = "2.5.8"
 
 futures = "0.3"
 toml = "0.8.23"
-rusqlite = { version = "0.33.0", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 base64 = "0.22.1"
 # Internal daily-report login envelope only (see the feature above).
 aes = { version = "0.9", optional = true }
 rand = { version = "0.10", optional = true }
-rsa = { version = "0.10.0-rc.18", optional = true }
+rsa = { version = "0.10", optional = true }
 sha2 = "0.10.9"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 jsonschema = { version = "0.60.2", default-features = false }
@@ -87,7 +87,21 @@ qa-plugin-ssh = { path = "crates/qa-plugin-ssh" }
 
 [dev-dependencies]
 rand = "0.10"
-russh = { version = "0.61", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 russh-sftp = "2"
 tokio-tungstenite = "0.29"
 tokio = { version = "1.52.3", features = ["test-util"] }

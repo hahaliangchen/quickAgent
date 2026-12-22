@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use russh::{
     client,
-    keys::{PrivateKeyWithHashAlg, PublicKey, agent::client::AgentClient},
+    keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, agent::client::AgentClient},
 };
 
 use super::{
@@ -21,7 +21,13 @@ pub struct VerifyKey {
 impl client::Handler for VerifyKey {
     type Error = anyhow::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool> {
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            *self.failure.lock().unwrap() = Some(anyhow::anyhow!(
+                "SSH host certificates are not supported; verify the server public key directly"
+            ));
+            return Ok(false);
+        };
         let (directory, id, key) = (self.directory.clone(), self.id.clone(), key.clone());
         let result = tokio::task::spawn_blocking(move || {
             let fingerprint = HostKeyFingerprint::of_key_blob(&key.to_bytes()?);
@@ -347,9 +353,11 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             _channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
             _session: &mut Session,
-        ) -> Result<bool> {
-            Ok(true)
+        ) -> Result<()> {
+            reply.accept().await;
+            Ok(())
         }
 
         async fn exec_request(
