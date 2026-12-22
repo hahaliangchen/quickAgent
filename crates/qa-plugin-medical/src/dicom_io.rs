@@ -10,6 +10,7 @@ use dicom_core::{DataElement, DataDictionary, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{StandardDataDictionary, tags};
 use dicom_object::{DefaultDicomObject, open_file};
 use dicom_pixeldata::{ConvertOptions, PixelDecoder, VoiLutOption};
+use rayon::prelude::*;
 
 use crate::model::{DicomTagEntry, SeriesSummary, StudySummary};
 
@@ -460,10 +461,18 @@ pub fn load_path(root: &Path) -> Result<LoadedCollection> {
         bail!("no DICOM files found under {}", clean_path_display(root));
     }
 
+    let decoded_results: Vec<(PathBuf, Result<Vec<DecodedSlice>>)> = files
+        .into_par_iter()
+        .map(|file| {
+            let res = decode_dicom_file(&file);
+            (file, res)
+        })
+        .collect();
+
     let mut by_series: BTreeMap<(String, i32, String), Vec<DecodedSlice>> = BTreeMap::new();
     let mut decode_errors = Vec::new();
-    for file in files {
-        match decode_dicom_file(&file) {
+    for (file, res) in decoded_results {
+        match res {
             Ok(slices) => {
                 for slice in slices {
                     let key = (

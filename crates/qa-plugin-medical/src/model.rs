@@ -156,6 +156,8 @@ pub enum AnnotationKind {
     Arrow,
     Text,
     Probe,
+    Freehand,
+    FreehandLoop,
 }
 
 impl AnnotationKind {
@@ -167,10 +169,12 @@ impl AnnotationKind {
             "cobb" | "cobb_angle" => Some(Self::Cobb),
             "roi_ellipse" | "ellipse" | "circle" => Some(Self::RoiEllipse),
             "roi_rect" | "rect" | "rectangle" => Some(Self::RoiRect),
-            "roi_polygon" | "polygon" | "freehand" => Some(Self::RoiPolygon),
+            "roi_polygon" | "polygon" => Some(Self::RoiPolygon),
             "arrow" => Some(Self::Arrow),
             "text" | "note" | "callout" => Some(Self::Text),
             "probe" | "point" => Some(Self::Probe),
+            "freehand" | "pen" | "brush" | "draw" | "line_draw" => Some(Self::Freehand),
+            "freehand_loop" | "circle_mark" | "lasso" | "loop" => Some(Self::FreehandLoop),
             _ => None,
         }
     }
@@ -191,6 +195,10 @@ pub struct Annotation {
     pub id: String,
     pub series_id: String,
     pub slice_index: usize,
+    #[serde(default)]
+    pub view_mode: ViewMode,
+    #[serde(default)]
+    pub normalized: bool,
     pub kind: AnnotationKind,
     pub label: String,
     pub points: Vec<[f64; 2]>,
@@ -314,6 +322,14 @@ impl Volume3dPreset {
     }
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewportState {
     pub index: usize,
@@ -334,6 +350,14 @@ pub struct ViewportState {
     pub window_preset: String,
     pub lut: LutKind,
     pub invert: bool,
+    #[serde(default = "default_one")]
+    pub contrast: f64,
+    #[serde(default = "default_one")]
+    pub gamma: f64,
+    #[serde(default)]
+    pub sharpen: f64,
+    #[serde(default = "default_true")]
+    pub black_bg_lock: bool,
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
@@ -373,6 +397,10 @@ impl ViewportState {
             window_preset: "default".into(),
             lut: LutKind::Grayscale,
             invert: false,
+            contrast: 1.0,
+            gamma: 1.0,
+            sharpen: 0.0,
+            black_bg_lock: true,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,

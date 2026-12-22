@@ -42,12 +42,226 @@ impl QuickAgentApp {
                 self.state.office_search = query;
                 Task::none()
             }
+            Message::OpenStudioHome(slot_id) => {
+                self.state.active_dock = ActiveDock::Office;
+                self.state.studio_home_slot = Some(slot_id.clone());
+                self.state.studio_home_search.clear();
+                self.state.pending_delete_office_path = None;
+                let mut tasks = vec![self.update(Message::LoadOfficeRecents)];
+                if slot_id == "design" {
+                    tasks.push(self.update_design(DesignMessage::RefreshFiles));
+                }
+                Task::batch(tasks)
+            }
+            Message::CloseStudioHome => {
+                self.state.studio_home_slot = None;
+                self.state.studio_home_search.clear();
+                self.state.pending_delete_office_path = None;
+                Task::none()
+            }
+            Message::SetStudioHomeSearch(query) => {
+                self.state.studio_home_search = query;
+                Task::none()
+            }
+            Message::StudioHomeCreateNew { slot_id, template_key } => {
+                if template_key == "pick_local" {
+                    return self.update(Message::PickLocalOfficeFile);
+                }
+                self.state.studio_home_slot = None;
+                self.state.pending_delete_office_path = None;
+                match (slot_id.as_str(), template_key.as_str()) {
+                    ("word", "tech_spec") => {
+                        let enter = self.update(Message::Word(WordMessage::Enter(None)));
+                        self.state.word_studio.load_document(
+                            None,
+                            template_document(WordTemplate::TechSpec, "技术方案文档"),
+                        );
+                        enter
+                    }
+                    ("word", "meeting") => {
+                        let enter = self.update(Message::Word(WordMessage::Enter(None)));
+                        self.state.word_studio.load_document(
+                            None,
+                            template_document(WordTemplate::MeetingNotes, "会议纪要"),
+                        );
+                        enter
+                    }
+                    ("word", _) => {
+                        let enter = self.update(Message::Word(WordMessage::Enter(None)));
+                        self.state.word_studio.load_document(
+                            None,
+                            template_document(WordTemplate::Blank, "未命名文档"),
+                        );
+                        enter
+                    }
+                    ("excel", "revenue") => {
+                        let enter = self.update(Message::Excel(ExcelMessage::Enter(None)));
+                        self.state
+                            .excel_studio
+                            .load_workbook(None, template_workbook(ExcelTemplate::RevenueReport));
+                        enter
+                    }
+                    ("excel", "tracker") => {
+                        let enter = self.update(Message::Excel(ExcelMessage::Enter(None)));
+                        self.state
+                            .excel_studio
+                            .load_workbook(None, template_workbook(ExcelTemplate::ProjectTracker));
+                        enter
+                    }
+                    ("excel", _) => {
+                        let enter = self.update(Message::Excel(ExcelMessage::Enter(None)));
+                        self.state
+                            .excel_studio
+                            .load_workbook(None, template_workbook(ExcelTemplate::Blank));
+                        enter
+                    }
+                    ("ppt", "quarterly") => {
+                        let t1 = self.update(Message::Ppt(PptMessage::Enter(None)));
+                        let t2 = self.update(Message::Ppt(PptMessage::CreateNew(
+                            PptTemplate::QuarterlyReview,
+                        )));
+                        Task::batch([t1, t2])
+                    }
+                    ("ppt", "launch") => {
+                        let t1 = self.update(Message::Ppt(PptMessage::Enter(None)));
+                        let t2 = self.update(Message::Ppt(PptMessage::CreateNew(
+                            PptTemplate::ProductLaunch,
+                        )));
+                        Task::batch([t1, t2])
+                    }
+                    ("ppt", _) => {
+                        let t1 = self.update(Message::Ppt(PptMessage::Enter(None)));
+                        let t2 =
+                            self.update(Message::Ppt(PptMessage::CreateNew(PptTemplate::Blank)));
+                        Task::batch([t1, t2])
+                    }
+                    ("design", "blank_1080") => {
+                        let t1 = self.update(Message::Design(DesignMessage::Enter(None)));
+                        let mut doc = rust_design::DesignDocument::from_template(
+                            rust_design::DesignTemplate::BlankSvg512,
+                        );
+                        doc.artboard.width = 1080.0;
+                        doc.artboard.height = 1080.0;
+                        self.state.design_studio.apply_document(None, doc);
+                        t1
+                    }
+                    ("design", "widescreen") => {
+                        let t1 = self.update(Message::Design(DesignMessage::Enter(None)));
+                        let mut doc = rust_design::DesignDocument::from_template(
+                            rust_design::DesignTemplate::BlankSvg512,
+                        );
+                        doc.artboard.width = 1920.0;
+                        doc.artboard.height = 1080.0;
+                        self.state.design_studio.apply_document(None, doc);
+                        t1
+                    }
+                    ("design", "ui_card") => {
+                        let t1 = self.update(Message::Design(DesignMessage::Enter(None)));
+                        let t2 = self.update(Message::Design(DesignMessage::LoadTemplate(
+                            rust_design::DesignTemplate::UiDashboardCard,
+                        )));
+                        Task::batch([t1, t2])
+                    }
+                    ("design", _) => {
+                        let t1 = self.update(Message::Design(DesignMessage::Enter(None)));
+                        let t2 = self.update(Message::Design(DesignMessage::LoadTemplate(
+                            rust_design::DesignTemplate::BlankSvg512,
+                        )));
+                        Task::batch([t1, t2])
+                    }
+                    ("markdown", _) => self.update(Message::Markdown(MarkdownMessage::Enter(None))),
+                    ("pdf", _) => self.update(Message::Pdf(PdfMessage::Enter(None))),
+                    ("database", _) => self.update(Message::Db(DbMessage::Enter(None))),
+                    ("medical", "demo") => {
+                        let t1 = self.update(Message::Medical(MedicalMessage::Enter(None)));
+                        let t2 = self.update(Message::Medical(MedicalMessage::LoadDemo));
+                        Task::batch([t1, t2])
+                    }
+                    ("medical", "pick_folder") => {
+                        let t1 = self.update(Message::Medical(MedicalMessage::Enter(None)));
+                        let t2 = self.update(Message::Medical(MedicalMessage::PickFolder));
+                        Task::batch([t1, t2])
+                    }
+                    ("medical", "pick_file") => {
+                        let t1 = self.update(Message::Medical(MedicalMessage::Enter(None)));
+                        let t2 = self.update(Message::Medical(MedicalMessage::PickFile));
+                        Task::batch([t1, t2])
+                    }
+                    ("medical", _) => self.update(Message::Medical(MedicalMessage::Enter(None))),
+                    _ => Task::none(),
+                }
+            }
+            Message::RequestDeleteOfficeFile(path) => {
+                self.state.pending_delete_office_path = Some(path);
+                Task::none()
+            }
+            Message::CancelDeleteOfficeFile => {
+                self.state.pending_delete_office_path = None;
+                Task::none()
+            }
+            Message::ConfirmDeleteOfficeFile(raw_path) => {
+                self.state.pending_delete_office_path = None;
+                let clean = strip_verbatim_prefix(&raw_path).replace('\\', "/");
+                let ws = self.state.active_session_workspace();
+                let abs_path = {
+                    let p_obj = Path::new(&clean);
+                    if p_obj.is_absolute() || ws.trim().is_empty() {
+                        clean.clone()
+                    } else {
+                        let in_ws = Path::new(&ws).join(&clean);
+                        let chosen = if in_ws.is_file() {
+                            in_ws
+                        } else {
+                            let in_chat = chat_assets_dir().join(&clean);
+                            if in_chat.is_file() { in_chat } else { in_ws }
+                        };
+                        strip_verbatim_prefix(&chosen.to_string_lossy()).replace('\\', "/")
+                    }
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let target = Path::new(&abs_path);
+                            if !target.exists() {
+                                return Err(format!("文件不存在或已被移除：{}", workspace_basename(&abs_path)));
+                            }
+                            if !target.is_file() {
+                                return Err("为保证安全，仅支持直接删除单个文件".to_owned());
+                            }
+                            std::fs::remove_file(target)
+                                .map_err(|e| format!("删除文件失败：{e}"))?;
+                            Ok(abs_path)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("删除线程异常：{e}")))
+                    },
+                    Message::OfficeFileDeleted,
+                )
+            }
+            Message::OfficeFileDeleted(Ok(deleted_path)) => {
+                let norm = strip_verbatim_prefix(&deleted_path).replace('\\', "/");
+                let fname = workspace_basename(&norm);
+                self.state.office_recents.retain(|d| {
+                    let dp = strip_verbatim_prefix(&d.path).replace('\\', "/");
+                    dp != norm && !norm.ends_with(&format!("/{dp}"))
+                });
+                self.state.design_studio.files.retain(|f| {
+                    let fp = strip_verbatim_prefix(&f.path).replace('\\', "/");
+                    fp != norm
+                });
+                let toast = self.notify_toast(format!("已删除文件：{fname}"), false);
+                let reload = self.update(Message::LoadOfficeRecents);
+                Task::batch([toast, reload])
+            }
+            Message::OfficeFileDeleted(Err(err)) => self.notify_toast(err, true),
             Message::OpenOfficePath(path) => {
                 let clean = strip_verbatim_prefix(&path);
                 let _ = open_path_in_os(Path::new(&clean));
                 self.notify_toast(format!("已调用系统应用打开 {}", workspace_basename(&clean)), false)
             }
             Message::OpenOfficeInWebEditor { path, slot_id } => {
+                self.state.studio_home_slot = None;
+                self.state.pending_delete_office_path = None;
                 let clean = strip_verbatim_prefix(&path).replace('\\', "/");
                 let fname = workspace_basename(&clean);
                 let ws = self.state.active_session_workspace();
@@ -96,6 +310,11 @@ impl QuickAgentApp {
                 }
                 if slot_id == "design" {
                     return self.update(Message::Design(DesignMessage::Enter(
+                        (!abs_path.trim().is_empty()).then_some(abs_path),
+                    )));
+                }
+                if slot_id == "medical" {
+                    return self.update(Message::Medical(MedicalMessage::Enter(
                         (!abs_path.trim().is_empty()).then_some(abs_path),
                     )));
                 }

@@ -409,6 +409,33 @@ impl QuickAgentApp {
                 self.state.window_height = h.max(480.0);
                 Task::none()
             }
+            Message::WindowMonitorDetected(Some(monitor)) => {
+                // Clamp initial window size cleanly inside the current monitor's logical
+                // work area (leaving space for taskbar/dock/titlebar on high-DPI laptops).
+                let max_w = (monitor.width - 36.0).min(monitor.width * 0.94).max(760.0);
+                let max_h = (monitor.height - 76.0).min(monitor.height * 0.90).max(540.0);
+                let cur_w = self.state.window_width.max(1.0);
+                let cur_h = self.state.window_height.max(1.0);
+                if cur_w > max_w || cur_h > max_h {
+                    let target_w = cur_w.min(max_w);
+                    let target_h = cur_h.min(max_h);
+                    self.state.window_width = target_w;
+                    self.state.window_height = target_h;
+                    let pos_x = ((monitor.width - target_w) * 0.5).max(0.0);
+                    let pos_y = ((monitor.height - target_h - 32.0) * 0.5).max(0.0);
+                    return iced::window::oldest().then(move |opt_id| {
+                        let Some(id) = opt_id else {
+                            return Task::none();
+                        };
+                        Task::batch([
+                            iced::window::resize(id, iced::Size::new(target_w, target_h)),
+                            iced::window::move_to(id, iced::Point::new(pos_x, pos_y)),
+                        ])
+                    });
+                }
+                Task::none()
+            }
+            Message::WindowMonitorDetected(None) => Task::none(),
             Message::HoverResizer(side) => {
                 self.state.hovered_resizer = side;
                 Task::none()
@@ -795,6 +822,10 @@ impl QuickAgentApp {
                 self.state.active_dock = dock;
                 if dock == ActiveDock::Home {
                     self.state.editor_overview = false;
+                }
+                if dock == ActiveDock::Office {
+                    self.state.studio_home_slot = None;
+                    self.state.pending_delete_office_path = None;
                 }
                 self.state.active_modal = None;
                 self.state.open_row_menu = None;

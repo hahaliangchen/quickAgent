@@ -631,7 +631,7 @@ impl QuickAgentApp {
                     self.state.design_studio.crop_rect_draft = None;
                     self.state.design_studio.tool = DesignTool::Select;
                 } else if !self.state.design_studio.pen_draft.is_empty() {
-                    self.state.design_studio.pen_draft.clear();
+                    return self.design_pen_cancel();
                 } else {
                     self.state.design_studio.set_single_selection(None);
                 }
@@ -740,25 +740,7 @@ impl QuickAgentApp {
                 Task::none()
             }
             DuplicateSelected => self.design_duplicate_selected_multi(),
-            DeleteSelected => {
-                if self.state.design_studio.tool == DesignTool::DirectSelect
-                    && let Some((id, idx)) = self.state.design_studio.selected_anchor.clone()
-                {
-                    let can_del_anchor = self
-                        .state
-                        .design_studio
-                        .doc
-                        .find_node(&id)
-                        .is_some_and(|n| {
-                            !n.locked
-                                && matches!(&n.kind, NodeKind::Path { points, .. } if points.len() > 2 && idx < points.len())
-                        });
-                    if can_del_anchor {
-                        return self.design_delete_bezier_point(id, idx);
-                    }
-                }
-                self.design_delete_selected_multi()
-            }
+            DeleteSelected => self.design_delete_smart(),
             MoveLayerUp(id) => {
                 if let Some(pos) = self
                     .state
@@ -1018,7 +1000,15 @@ impl QuickAgentApp {
                 handle,
                 pos,
                 break_tangent,
-            } => self.design_pen_update_draft_point(is_work_path, index, handle, pos, break_tangent),
+                commit_undo,
+            } => self.design_pen_update_draft_point(
+                is_work_path,
+                index,
+                handle,
+                pos,
+                break_tangent,
+                commit_undo,
+            ),
             PenPathToSelection => self.design_pen_path_to_selection(),
             SelectionCopyToNewLayer => self.design_selection_copy_to_new_layer(),
             PenStrokeWorkPath => self.design_pen_stroke_work_path(),
@@ -1812,16 +1802,8 @@ impl QuickAgentApp {
             }
 
             // History & status
-            Undo => {
-                self.state.design_studio.reveal_anim = None;
-                self.state.design_studio.undo();
-                Task::none()
-            }
-            Redo => {
-                self.state.design_studio.reveal_anim = None;
-                self.state.design_studio.redo();
-                Task::none()
-            }
+            Undo => self.design_undo_smart(),
+            Redo => self.design_redo_smart(),
             DismissNotice => {
                 self.state.design_studio.notice = None;
                 self.state.design_studio.error = None;

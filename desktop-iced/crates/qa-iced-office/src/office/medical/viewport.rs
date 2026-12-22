@@ -10,15 +10,40 @@ use iced::{Alignment, Border, Color, Element, Length, Padding, Point, Rectangle,
 use qa_iced_kernel::MedicalViewportState;
 use serde_json::json;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Orbit3d,
+    WindowLevel,
+    Pan,
+    Freehand { closed: bool },
+}
+
 #[derive(Default)]
 struct PointerState {
+    drag_kind: Option<DragKind>,
     drag_start: Option<Point>,
+    freehand_pts: Vec<Point>,
 }
 
 struct ViewportPointerLayer {
     viewport_index: usize,
     active_tool: MedicalToolMode,
+    markup_color: Color,
     is_3d: bool,
+}
+
+fn parse_markup_hex(hex: &str) -> Color {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        )
+    {
+        return Color::from_rgb8(r, g, b);
+    }
+    Color::from_rgb8(244, 63, 94)
 }
 
 impl canvas::Program<Message> for ViewportPointerLayer {
@@ -32,13 +57,51 @@ impl canvas::Program<Message> for ViewportPointerLayer {
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let pos = cursor.position_in(bounds)?;
-                if self.is_3d {
+                if !self.is_3d {
+                    state.drag_kind = Some(DragKind::WindowLevel);
                     state.drag_start = Some(pos);
                     return Some(Action::publish(Message::Medical(
                         MedicalMessage::SelectViewport(self.viewport_index),
                     )));
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
+                let pos = cursor.position_in(bounds)?;
+                state.drag_kind = Some(DragKind::Pan);
+                state.drag_start = Some(pos);
+                Some(Action::publish(Message::Medical(
+                    MedicalMessage::SelectViewport(self.viewport_index),
+                )))
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let pos = cursor.position_in(bounds)?;
+                if self.is_3d {
+                    state.drag_kind = Some(DragKind::Orbit3d);
+                    state.drag_start = Some(pos);
+                    return Some(Action::publish(Message::Medical(
+                        MedicalMessage::SelectViewport(self.viewport_index),
+                    )));
+                }
+                if self.active_tool == MedicalToolMode::WindowLevel {
+                    state.drag_kind = Some(DragKind::WindowLevel);
+                    state.drag_start = Some(pos);
+                    return Some(Action::publish(Message::Medical(
+                        MedicalMessage::SelectViewport(self.viewport_index),
+                    )));
+                }
+                if matches!(
+                    self.active_tool,
+                    MedicalToolMode::Freehand | MedicalToolMode::FreehandCircle
+                ) {
+                    let closed = self.active_tool == MedicalToolMode::FreehandCircle;
+                    state.drag_kind = Some(DragKind::Freehand { closed });
+                    state.drag_start = Some(pos);
+                    state.freehand_pts.clear();
+                    state.freehand_pts.push(pos);
+                    return Some(Action::request_redraw().and_capture());
                 }
                 let side = bounds.width.min(bounds.height).max(1.0);
                 let ox = (bounds.width - side) * 0.5;
@@ -53,21 +116,85 @@ impl canvas::Program<Message> for ViewportPointerLayer {
                     },
                 )))
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if let Some(start) = state.drag_start.take()
-                    && self.is_3d
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if matches!(state.drag_kind, Some(DragKind::Freehand { .. }))
+                    && let Some(pos) = cursor.position_in(bounds)
+                {
+                    let far_enough = state
+                        .freehand_pts
+                        .last()
+                        .is_none_or(|p| (p.x - pos.x).hypot(p.y - pos.y) >= 3.0);
+                    if far_enough {
+                        state.freehand_pts.push(pos);
+                    }
+                    return Some(Action::request_redraw().and_capture());
+                }
+                None
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
+            )) => {
+                let kind = state.drag_kind.take();
+                if let Some(DragKind::Freehand { closed }) = kind {
+                    let _ = state.drag_start.take();
+                    let raw = std::mem::take(&mut state.freehand_pts);
+                    let side = bounds.width.min(bounds.height).max(1.0);
+                    let ox = (bounds.width - side) * 0.5;
+                    let oy = (bounds.height - side) * 0.5;
+                    let norm_pts: Vec<[f64; 2]> = raw
+                        .into_iter()
+                        .map(|pt| {
+                            [
+                                ((pt.x - ox) / side).clamp(0.0, 1.0) as f64,
+                                ((pt.y - oy) / side).clamp(0.0, 1.0) as f64,
+                            ]
+                        })
+                        .collect();
+                    let min_pts = if closed { 3 } else { 2 };
+                    if norm_pts.len() >= min_pts {
+                        return Some(Action::publish(Message::Medical(
+                            MedicalMessage::ViewportCommitFreehand {
+                                viewport: self.viewport_index,
+                                points: norm_pts,
+                                closed,
+                            },
+                        )));
+                    }
+                    return Some(Action::request_redraw());
+                }
+                if let (Some(kind), Some(start)) = (kind, state.drag_start.take())
                     && let Some(end) = cursor.position_in(bounds)
                 {
                     let dx = (end.x - start.x) as f64;
                     let dy = (end.y - start.y) as f64;
-                    if dx.abs() > 4.0 || dy.abs() > 4.0 {
-                        return Some(Action::publish(Message::Medical(
-                            MedicalMessage::ViewportOrbit3d {
-                                viewport: self.viewport_index,
-                                delta_yaw: dx * 0.45,
-                                delta_pitch: dy * 0.35,
-                            },
-                        )));
+                    if dx.abs() > 3.0 || dy.abs() > 3.0 {
+                        return match kind {
+                            DragKind::Orbit3d => Some(Action::publish(Message::Medical(
+                                MedicalMessage::ViewportOrbit3d {
+                                    viewport: self.viewport_index,
+                                    delta_yaw: dx * 0.45,
+                                    delta_pitch: dy * 0.35,
+                                },
+                            ))),
+                            DragKind::WindowLevel => Some(Action::publish(Message::Medical(
+                                MedicalMessage::ViewportDragWindow {
+                                    viewport: self.viewport_index,
+                                    delta_width: dx * 3.0,
+                                    delta_center: dy * 2.0,
+                                },
+                            ))),
+                            DragKind::Pan => {
+                                let side = bounds.width.min(bounds.height).max(1.0) as f64;
+                                Some(Action::publish(Message::Medical(
+                                    MedicalMessage::ViewportDragPan {
+                                        viewport: self.viewport_index,
+                                        delta_pan_x: dx / side,
+                                        delta_pan_y: dy / side,
+                                    },
+                                )))
+                            }
+                            DragKind::Freehand { .. } => None,
+                        };
                     }
                 }
                 None
@@ -119,13 +246,35 @@ impl canvas::Program<Message> for ViewportPointerLayer {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
-        let frame = Frame::new(renderer, bounds.size());
+        let mut frame = Frame::new(renderer, bounds.size());
+        if state.freehand_pts.len() >= 2 {
+            let closed = matches!(state.drag_kind, Some(DragKind::Freehand { closed: true }));
+            let path = canvas::Path::new(|b| {
+                b.move_to(state.freehand_pts[0]);
+                for pt in &state.freehand_pts[1..] {
+                    b.line_to(*pt);
+                }
+                if closed {
+                    b.close();
+                }
+            });
+            frame.stroke(
+                &path,
+                canvas::Stroke {
+                    style: canvas::Style::Solid(self.markup_color),
+                    width: 2.6,
+                    line_cap: canvas::LineCap::Round,
+                    line_join: canvas::LineJoin::Round,
+                    ..Default::default()
+                },
+            );
+        }
         vec![frame.into_geometry()]
     }
 
@@ -222,6 +371,7 @@ pub fn view_viewport_cell<'a>(
     let pointer_layer: Element<'a, Message> = Canvas::new(ViewportPointerLayer {
         viewport_index: idx,
         active_tool: st.active_tool,
+        markup_color: parse_markup_hex(&st.markup_color),
         is_3d,
     })
     .width(Length::Fill)

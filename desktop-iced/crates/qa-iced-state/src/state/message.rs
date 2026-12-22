@@ -59,6 +59,7 @@ pub enum Message {
     // Display & Master Theme controls
     WindowRescaled(f32),
     WindowResized(f32, f32),
+    WindowMonitorDetected(Option<iced::Size>),
     HoverResizer(Option<ResizeSide>),
     StartResize(ResizeSide),
     ResizeDragMove(f32),
@@ -466,6 +467,17 @@ pub enum Message {
     // Office Studio & Skills (G12 cross-platform native + built-in Web editor)
     LoadOfficeRecents,
     OfficeRecentsLoaded(Vec<OfficeRecentDoc>),
+    OpenStudioHome(String),
+    CloseStudioHome,
+    SetStudioHomeSearch(String),
+    StudioHomeCreateNew {
+        slot_id: String,
+        template_key: String,
+    },
+    RequestDeleteOfficeFile(String),
+    ConfirmDeleteOfficeFile(String),
+    CancelDeleteOfficeFile,
+    OfficeFileDeleted(Result<String, String>),
     OpenOfficePath(String),
     OpenOfficeInWebEditor {
         path: String,

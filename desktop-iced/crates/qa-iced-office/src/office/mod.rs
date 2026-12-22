@@ -8,6 +8,7 @@ mod medical;
 pub(super) mod menu_icons;
 mod pdf;
 mod ppt;
+mod studio_home;
 mod word;
 
 pub use design::view_design_studio;

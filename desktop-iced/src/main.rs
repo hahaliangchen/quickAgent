@@ -87,7 +87,8 @@ fn main() -> iced::Result {
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut win_settings = window::Settings {
-        size: Size::new(1420.0, 880.0),
+        size: Size::new(1240.0, 760.0),
+        min_size: Some(Size::new(920.0, 600.0)),
         position: window::Position::Centered,
         icon: icons::app_window_icon(),
         ..Default::default()
@@ -138,7 +139,7 @@ impl QuickAgentApp {
 
     fn boot() -> (Self, Task<Message>) {
         let remote = kernel_url_override();
-        let mut app = Self::boot_inner(true, Size::new(1420.0, 880.0), 1.0);
+        let mut app = Self::boot_inner(true, Size::new(1240.0, 760.0), 1.0);
         if remote.is_none() {
             app.restore_sidebar_cache();
         }
@@ -150,6 +151,10 @@ impl QuickAgentApp {
         let sync_size = window::oldest()
             .and_then(window::size)
             .map(|s| Message::WindowResized(s.width, s.height));
+
+        let sync_monitor = window::oldest()
+            .and_then(window::monitor_size)
+            .map(Message::WindowMonitorDetected);
 
         #[cfg(windows)]
         let sync_win_icon = window::oldest()
@@ -164,7 +169,14 @@ impl QuickAgentApp {
         let weather = app.update_weather(weather::Action::Check);
         (
             app,
-            Task::batch([sync_dpi, sync_size, sync_win_icon, Self::connect_kernel(remote), weather]),
+            Task::batch([
+                sync_dpi,
+                sync_size,
+                sync_monitor,
+                sync_win_icon,
+                Self::connect_kernel(remote),
+                weather,
+            ]),
         )
     }
 
@@ -220,6 +232,9 @@ impl QuickAgentApp {
             office_recents: Vec::new(),
             office_filter: "all".into(),
             office_search: String::new(),
+            studio_home_slot: None,
+            studio_home_search: String::new(),
+            pending_delete_office_path: None,
             markdown_studio: MarkdownStudioState::default(),
             word_studio: WordStudioState::default(),
             excel_studio: ExcelStudioState::default(),

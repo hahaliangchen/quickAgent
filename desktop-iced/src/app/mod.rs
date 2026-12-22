@@ -246,6 +246,7 @@ impl QuickAgentApp {
                 | Message::ProjectsRefreshed(..)
                 | Message::WindowRescaled(..)
                 | Message::WindowResized(..)
+                | Message::WindowMonitorDetected(..)
                 | Message::HoverResizer(..)
                 | Message::StartResize(..)
                 | Message::ResizeDragMove(..)
@@ -598,6 +599,14 @@ impl QuickAgentApp {
             msg @ (
                 Message::LoadOfficeRecents
                 | Message::OfficeRecentsLoaded(..)
+                | Message::OpenStudioHome(..)
+                | Message::CloseStudioHome
+                | Message::SetStudioHomeSearch(..)
+                | Message::StudioHomeCreateNew { .. }
+                | Message::RequestDeleteOfficeFile(..)
+                | Message::ConfirmDeleteOfficeFile(..)
+                | Message::CancelDeleteOfficeFile
+                | Message::OfficeFileDeleted(..)
                 | Message::SetOfficeFilter(..)
                 | Message::SetOfficeSearch(..)
                 | Message::OpenOfficePath(..)

@@ -1,5 +1,6 @@
 //! State and messages for the native Medical Workbench (医学工作台).
 
+use std::collections::HashMap;
 use qa_iced_kernel::{MedicalSnapshot, MedicalTagEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -8,6 +9,8 @@ pub enum MedicalToolMode {
     Probe,
     Crosshair,
     WindowLevel,
+    Freehand,
+    FreehandCircle,
     Ruler,
     Recist,
     Angle,
@@ -22,6 +25,8 @@ impl MedicalToolMode {
             Self::Probe => "HU 探针",
             Self::Crosshair => "十字定位",
             Self::WindowLevel => "调窗",
+            Self::Freehand => "手绘划线",
+            Self::FreehandCircle => "圈选病灶",
             Self::Ruler => "测距",
             Self::Recist => "RECIST",
             Self::Angle => "角度",
@@ -34,7 +39,7 @@ impl MedicalToolMode {
     pub fn required_points(self) -> usize {
         match self {
             Self::Probe | Self::Crosshair => 1,
-            Self::WindowLevel => 0,
+            Self::WindowLevel | Self::Freehand | Self::FreehandCircle => 0,
             Self::Ruler | Self::RoiEllipse | Self::RoiRect | Self::Arrow => 2,
             Self::Angle => 3,
             Self::Recist => 4,
@@ -45,6 +50,8 @@ impl MedicalToolMode {
         match self {
             Self::Probe => Some("probe"),
             Self::Crosshair | Self::WindowLevel => None,
+            Self::Freehand => Some("freehand"),
+            Self::FreehandCircle => Some("freehand_loop"),
             Self::Ruler => Some("ruler"),
             Self::Recist => Some("recist"),
             Self::Angle => Some("angle"),
@@ -60,7 +67,9 @@ pub struct MedicalStudioState {
     pub snapshot: Option<MedicalSnapshot>,
     pub viewport_images: [Option<iced::widget::image::Handle>; 4],
     pub viewport_revs: [u64; 4],
+    pub series_thumbs: HashMap<String, iced::widget::image::Handle>,
     pub active_tool: MedicalToolMode,
+    pub markup_color: String,
     pub pending_viewport: Option<usize>,
     pub pending_points: Vec<[f64; 2]>,
     pub path_input: String,
@@ -82,7 +91,9 @@ impl Default for MedicalStudioState {
             snapshot: None,
             viewport_images: [None, None, None, None],
             viewport_revs: [0; 4],
+            series_thumbs: HashMap::new(),
             active_tool: MedicalToolMode::Probe,
+            markup_color: "#f43f5e".to_string(),
             pending_viewport: None,
             pending_points: Vec::new(),
             path_input: String::new(),
@@ -107,6 +118,7 @@ pub enum MedicalMessage {
     RefreshState,
     StateLoaded(Result<MedicalSnapshot, String>),
     ViewportImageLoaded(usize, u64, Result<Vec<u8>, String>),
+    SeriesThumbLoaded(String, Result<Vec<u8>, String>),
     LoadDemo,
     PathInputChanged(String),
     OpenPath,
@@ -135,7 +147,13 @@ pub enum MedicalMessage {
     ToggleCine,
     CineTick,
     SetTool(MedicalToolMode),
+    SetMarkupColor(String),
     ViewportClick { viewport: usize, norm_x: f64, norm_y: f64 },
+    ViewportDragWindow { viewport: usize, delta_width: f64, delta_center: f64 },
+    ViewportDragPan { viewport: usize, delta_pan_x: f64, delta_pan_y: f64 },
+    ViewportCommitFreehand { viewport: usize, points: Vec<[f64; 2]>, closed: bool },
+    SendToDesignStudio,
+    DesignHandoffReady(Result<(String, Vec<u8>), String>),
     RemoveAnnotation(String),
     ClearAnnotations,
     Undo,

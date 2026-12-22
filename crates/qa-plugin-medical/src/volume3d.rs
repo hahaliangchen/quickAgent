@@ -245,6 +245,7 @@ impl Volume3d {
         let max_n = (self.slice_count_for_mode(vp.view_mode).saturating_sub(1)) as i32;
         let s_lo = (center_slice - half_slab_vox).max(0);
         let s_hi = (center_slice + half_slab_vox).min(max_n);
+        let ext_mask = (vp.black_bg_lock && vp.invert).then(|| self.exterior_air_mask());
 
         let mut raw = vec![0u8; (out_w * out_h * 4) as usize];
         raw.par_chunks_mut((out_w * 4) as usize)
@@ -278,31 +279,54 @@ impl Volume3d {
                         continue;
                     }
 
-                    let hu = match vp.view_mode {
+                    let (hu, is_ext) = match vp.view_mode {
                         ViewMode::Axial => {
                             let fx = u_mm / self.spacing[0];
                             let fy = v_mm / self.spacing[1];
-                            self.sample_slab(fx, fy, s_lo, s_hi, 2, vp.slab_mode)
+                            let val = self.sample_slab(fx, fy, s_lo, s_hi, 2, vp.slab_mode);
+                            let ext = ext_mask.is_some_and(|m| {
+                                self.is_exterior_in(
+                                    m,
+                                    fx.max(0.0) as usize,
+                                    fy.max(0.0) as usize,
+                                    center_slice.max(0) as usize,
+                                )
+                            });
+                            (val, ext)
                         }
                         ViewMode::Coronal => {
                             let fx = u_mm / self.spacing[0];
                             // Superior (highest Z) at top of coronal view!
                             let fz = ((phys_v - v_mm) / self.spacing[2]).clamp(0.0, (self.nz - 1) as f32);
-                            self.sample_slab(fx, fz, s_lo, s_hi, 1, vp.slab_mode)
+                            let val = self.sample_slab(fx, fz, s_lo, s_hi, 1, vp.slab_mode);
+                            let ext = ext_mask.is_some_and(|m| {
+                                self.is_exterior_in(
+                                    m,
+                                    fx.max(0.0) as usize,
+                                    center_slice.max(0) as usize,
+                                    fz.max(0.0) as usize,
+                                )
+                            });
+                            (val, ext)
                         }
                         ViewMode::Sagittal => {
                             let fy = u_mm / self.spacing[1];
                             let fz = ((phys_v - v_mm) / self.spacing[2]).clamp(0.0, (self.nz - 1) as f32);
-                            self.sample_slab(fy, fz, s_lo, s_hi, 0, vp.slab_mode)
+                            let val = self.sample_slab(fy, fz, s_lo, s_hi, 0, vp.slab_mode);
+                            let ext = ext_mask.is_some_and(|m| {
+                                self.is_exterior_in(
+                                    m,
+                                    center_slice.max(0) as usize,
+                                    fy.max(0.0) as usize,
+                                    fz.max(0.0) as usize,
+                                )
+                            });
+                            (val, ext)
                         }
-                        ViewMode::Volume3d => -1000.0,
+                        ViewMode::Volume3d => (-1000.0, true),
                     };
 
-                    let mut t = ((hu - lo) * inv_ww).clamp(0.0, 1.0);
-                    if vp.invert {
-                        t = 1.0 - t;
-                    }
-                    let rgb = apply_lut(vp.lut, t);
+                    let rgb = crate::render::map_hu_to_rgb(hu, lo, inv_ww, vp, vp.invert, is_ext);
                     row_buf[off] = rgb[0];
                     row_buf[off + 1] = rgb[1];
                     row_buf[off + 2] = rgb[2];
@@ -311,6 +335,9 @@ impl Volume3d {
             });
 
         let mut img = RgbaImage::from_raw(out_w, out_h, raw).expect("rgba dimensions");
+        if vp.sharpen > 0.01 {
+            crate::render::apply_unsharp_mask(&mut img, vp.sharpen);
+        }
 
         if vp.show_crosshair {
             let (u_norm, v_norm, h_col, v_col) = match vp.view_mode {

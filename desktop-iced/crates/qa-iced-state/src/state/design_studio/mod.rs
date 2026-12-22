@@ -560,6 +560,7 @@ pub enum DesignMessage {
         handle: BezierHandleKind,
         pos: [f32; 2],
         break_tangent: bool,
+        commit_undo: bool,
     },
     PenPathToSelection,
     SelectionCopyToNewLayer,
@@ -840,6 +841,12 @@ pub struct CachedRasterTexture {
     pub handle: image::Handle,
 }
 
+#[derive(Debug, Clone)]
+pub struct PenPathSnapshot {
+    pub pen_draft: Vec<BezierPoint>,
+    pub work_path: Option<(Vec<BezierPoint>, bool)>,
+}
+
 pub struct DesignStudioState {
     pub doc: DesignDocument,
     pub current_path: Option<String>,
@@ -877,6 +884,10 @@ pub struct DesignStudioState {
     /// Non-pixel working path (`路径` mode): `(points, closed)` used for high-precision cutouts,
     /// `Ctrl+Enter` path-to-selection, stroke/fill path, or conversion to a vector shape layer.
     pub work_path: Option<(Vec<BezierPoint>, bool)>,
+    /// Fine-grained Photoshop-style undo/redo history for active pen drafts and working paths
+    /// so `Ctrl+Z` / `Ctrl+Alt+Z` rolls back a single anchor/handle edit instead of deleting the whole path.
+    pub pen_undo_stack: Vec<PenPathSnapshot>,
+    pub pen_redo_stack: Vec<PenPathSnapshot>,
     pub brush: BrushSettings,
     pub brush_color: Rgba8,
     pub brush_radius: f32,
@@ -1001,6 +1012,8 @@ impl Default for DesignStudioState {
             pen_rubber_band: true,
             pen_auto_add_delete: true,
             work_path: None,
+            pen_undo_stack: Vec::new(),
+            pen_redo_stack: Vec::new(),
             brush: BrushPresetId::InkPen.default_settings(),
             brush_color: Rgba8::rgb(0x1F, 0x1F, 0x1F),
             brush_radius: 4.5,
@@ -1125,6 +1138,50 @@ impl DesignStudioState {
         }
         self.redo_stack.clear();
         self.dirty = true;
+    }
+
+    pub fn push_pen_undo(&mut self) {
+        const MAX_PEN_HISTORY: usize = 64;
+        self.pen_undo_stack.push(PenPathSnapshot {
+            pen_draft: self.pen_draft.clone(),
+            work_path: self.work_path.clone(),
+        });
+        if self.pen_undo_stack.len() > MAX_PEN_HISTORY {
+            let excess = self.pen_undo_stack.len() - MAX_PEN_HISTORY;
+            self.pen_undo_stack.drain(0..excess);
+        }
+        self.pen_redo_stack.clear();
+    }
+
+    pub fn undo_pen(&mut self) -> bool {
+        let Some(prev) = self.pen_undo_stack.pop() else {
+            return false;
+        };
+        let cur = PenPathSnapshot {
+            pen_draft: std::mem::replace(&mut self.pen_draft, prev.pen_draft),
+            work_path: std::mem::replace(&mut self.work_path, prev.work_path),
+        };
+        self.pen_redo_stack.push(cur);
+        self.canvas_revision = self.canvas_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn redo_pen(&mut self) -> bool {
+        let Some(next) = self.pen_redo_stack.pop() else {
+            return false;
+        };
+        let cur = PenPathSnapshot {
+            pen_draft: std::mem::replace(&mut self.pen_draft, next.pen_draft),
+            work_path: std::mem::replace(&mut self.work_path, next.work_path),
+        };
+        self.pen_undo_stack.push(cur);
+        self.canvas_revision = self.canvas_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn clear_pen_history(&mut self) {
+        self.pen_undo_stack.clear();
+        self.pen_redo_stack.clear();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1335,6 +1392,9 @@ impl DesignStudioState {
         self.last_block_note = None;
         self.rebuild_step_textures();
         self.pen_draft.clear();
+        self.work_path = None;
+        self.pen_undo_stack.clear();
+        self.pen_redo_stack.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.selected_id = self.doc.layers.last().map(|n| n.id.clone());

@@ -59,6 +59,10 @@ pub struct MedicalAnnotation {
     pub id: String,
     pub series_id: String,
     pub slice_index: usize,
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    #[serde(default)]
+    pub normalized: bool,
     pub kind: String,
     pub label: String,
     pub points: Vec<[f64; 2]>,
@@ -112,6 +116,14 @@ pub struct MedicalViewportState {
     pub window_preset: String,
     pub lut: String,
     pub invert: bool,
+    #[serde(default = "default_one_f64")]
+    pub contrast: f64,
+    #[serde(default = "default_one_f64")]
+    pub gamma: f64,
+    #[serde(default)]
+    pub sharpen: f64,
+    #[serde(default = "default_true")]
+    pub black_bg_lock: bool,
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
@@ -155,6 +167,8 @@ fn default_slab_mm() -> f64 { 10.0 }
 fn default_vr_preset() -> String { "bone".into() }
 fn default_clip_axis() -> String { "y".into() }
 fn default_crosshair() -> [f64; 3] { [0.5, 0.5, 0.5] }
+fn default_one_f64() -> f64 { 1.0 }
+fn default_true() -> bool { true }
 
 impl MedicalSnapshot {
     pub fn visible_viewport_count(&self) -> usize {
@@ -191,6 +205,18 @@ impl KernelClient {
         if !status.is_success() {
             let body = resp.text().unwrap_or_default();
             bail!("medical viewport image HTTP {status}: {body}");
+        }
+        Ok(resp.bytes()?.to_vec())
+    }
+
+    pub fn medical_series_thumbnail(&self, series_id: &str) -> Result<Vec<u8>> {
+        let sid = urlencoding::encode(series_id);
+        let url = format!("{}/agent/medical/series/{sid}/thumbnail", self.base_url);
+        let resp = self.http()?.get(url).send()?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            bail!("medical series thumbnail HTTP {status}: {body}");
         }
         Ok(resp.bytes()?.to_vec())
     }

@@ -160,7 +160,117 @@ pub fn canvas_to_image(
     ((nx + 0.5) * cw, (ny + 0.5) * ch)
 }
 
-/// Render a DICOM slice into an RGBA image with WL/WW, LUT, transforms, annotations, and optional HUD.
+/// Unified clinical tone-mapping shared by 2D thin-slice (`render.rs`) and Orthogonal MPR/MIP (`volume3d.rs`):
+/// - `black_bg_lock`: keeps FOV padding (`hu <= -1500`) and inverted exterior background pure darkroom black `[6, 9, 13]`
+/// - `gamma`: non-linear mid-gray shaping (`> 1.0` deepens gray tones for clearer subtle lesions)
+/// - `contrast`: S-stretch around mid-gray (`> 1.0` separates subtle GGO / soft-tissue densities)
+#[inline]
+pub fn map_hu_to_rgb(
+    hu: f32,
+    lo: f32,
+    inv_ww: f32,
+    vp: &ViewportState,
+    invert_flag: bool,
+    is_exterior_bg: bool,
+) -> [u8; 3] {
+    if vp.black_bg_lock && (hu <= -1500.0 || (invert_flag && is_exterior_bg)) {
+        return [6, 9, 13];
+    }
+    let mut t = ((hu - lo) * inv_ww).clamp(0.0, 1.0);
+    let gamma = vp.gamma.clamp(0.4, 2.2) as f32;
+    if (gamma - 1.0).abs() > 1e-3 {
+        t = t.powf(gamma);
+    }
+    let contrast = vp.contrast.clamp(0.5, 2.5) as f32;
+    if (contrast - 1.0).abs() > 1e-3 {
+        t = ((t - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+    }
+    if invert_flag {
+        t = 1.0 - t;
+    }
+    apply_lut(vp.lut, t)
+}
+
+/// Fast 3x3 Unsharp Mask post-pass for subtle lesion/vessel edge enhancement (skips pure darkroom background).
+pub fn apply_unsharp_mask(img: &mut RgbaImage, amount: f64) {
+    let amt = amount.clamp(0.0, 1.5) as f32;
+    if amt <= 0.01 {
+        return;
+    }
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 3 || h < 3 {
+        return;
+    }
+    let src = img.as_raw().clone();
+    let dst = img.as_mut();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let off = (y * w + x) * 4;
+            if src[off] <= 8 && src[off + 1] <= 11 && src[off + 2] <= 15 {
+                continue;
+            }
+            for c in 0..3 {
+                let sum = src[((y - 1) * w + (x - 1)) * 4 + c] as f32
+                    + src[((y - 1) * w + x) * 4 + c] as f32
+                    + src[((y - 1) * w + (x + 1)) * 4 + c] as f32
+                    + src[(y * w + (x - 1)) * 4 + c] as f32
+                    + src[(y * w + x) * 4 + c] as f32
+                    + src[(y * w + (x + 1)) * 4 + c] as f32
+                    + src[((y + 1) * w + (x - 1)) * 4 + c] as f32
+                    + src[((y + 1) * w + x) * 4 + c] as f32
+                    + src[((y + 1) * w + (x + 1)) * 4 + c] as f32;
+                let blur = sum * (1.0 / 9.0);
+                let orig = src[off + c] as f32;
+                let out = (orig + amt * (orig - blur)).clamp(0.0, 255.0);
+                dst[off + c] = out.round() as u8;
+            }
+        }
+    }
+}
+
+/// Flood-fill exterior air (`< -450 HU`) from slice edges so inverted 2D views keep outside-body background pure black.
+fn slice_exterior_air_mask(pixels: &[f32], cols: u32, rows: u32) -> Vec<u8> {
+    let nx = cols as usize;
+    let ny = rows as usize;
+    let mut mask = vec![0u8; nx * ny];
+    if nx == 0 || ny == 0 || pixels.len() < nx * ny {
+        return mask;
+    }
+    let mut queue = std::collections::VecDeque::with_capacity((nx + ny) * 2);
+    let try_push = |x: usize, y: usize, mask: &mut [u8], q: &mut std::collections::VecDeque<(usize, usize)>| {
+        let idx = y * nx + x;
+        if mask[idx] == 0 && pixels[idx] < -450.0 {
+            mask[idx] = 1;
+            q.push_back((x, y));
+        }
+    };
+    for x in 0..nx {
+        try_push(x, 0, &mut mask, &mut queue);
+        try_push(x, ny - 1, &mut mask, &mut queue);
+    }
+    for y in 0..ny {
+        try_push(0, y, &mut mask, &mut queue);
+        try_push(nx - 1, y, &mut mask, &mut queue);
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        if x > 0 {
+            try_push(x - 1, y, &mut mask, &mut queue);
+        }
+        if x + 1 < nx {
+            try_push(x + 1, y, &mut mask, &mut queue);
+        }
+        if y > 0 {
+            try_push(x, y - 1, &mut mask, &mut queue);
+        }
+        if y + 1 < ny {
+            try_push(x, y + 1, &mut mask, &mut queue);
+        }
+    }
+    mask
+}
+
+/// Render a DICOM slice into an RGBA image with WL/WW, contrast/gamma/sharpen, LUT, transforms, annotations, and optional HUD.
 pub fn render_slice_rgba(
     slice: &DecodedSlice,
     vp: &ViewportState,
@@ -182,6 +292,11 @@ pub fn render_slice_rgba(
     let rows = slice.rows.max(1);
 
     let use_rgb = slice.rgb_pixels.is_some() && vp.lut == LutKind::Grayscale;
+    let ext_mask = if !use_rgb && vp.black_bg_lock && invert_flag {
+        Some(slice_exterior_air_mask(&slice.modality_pixels, cols, rows))
+    } else {
+        None
+    };
 
     for oy in 0..out_h {
         for ox in 0..out_w {
@@ -214,40 +329,67 @@ pub fn render_slice_rgba(
                 }
             } else {
                 let hu = sample_bilinear_f32(&slice.modality_pixels, cols, rows, ix as f32, iy as f32);
-                let mut t = ((hu - lo) * inv_ww).clamp(0.0, 1.0);
-                if invert_flag {
-                    t = 1.0 - t;
-                }
-                let rgb = apply_lut(vp.lut, t);
+                let is_ext = ext_mask.as_ref().is_some_and(|m| {
+                    let px = (ix.floor() as u32).min(cols - 1) as usize;
+                    let py = (iy.floor() as u32).min(rows - 1) as usize;
+                    m[py * cols as usize + px] != 0
+                });
+                let rgb = map_hu_to_rgb(hu, lo, inv_ww, vp, invert_flag, is_ext);
                 img.put_pixel(ox, oy, Rgba([rgb[0], rgb[1], rgb[2], 255]));
             }
         }
     }
 
+    if vp.sharpen > 0.01 {
+        apply_unsharp_mask(&mut img, vp.sharpen);
+    }
+
     if vp.show_annotations {
-        for ann in annotations {
-            draw_annotation(&mut img, ann, cols, rows, vp);
-        }
+        draw_annotations_overlay(&mut img, annotations, cols, rows, vp);
     }
 
     if burn_hud && vp.show_overlay {
-        let top_left = format!("{} | {}", vp.modality, vp.series_description);
-        let top_right = format!("S {}/{}", vp.slice_index + 1, vp.slice_count.max(1));
-        let bot_left = format!("W:{:.0} L:{:.0} ({})", vp.window_width, vp.window_center, vp.window_preset);
-        let bot_right = vp
-            .current_slice_z_mm
-            .map(|z| format!("Z:{z:.1}mm"))
-            .unwrap_or_else(|| format!("{}x{}", cols, rows));
-        draw_text_5x7(&mut img, 8, 8, &top_left, Rgba([167, 243, 208, 235]));
-        let tr_x = out_w.saturating_sub((top_right.len() as u32) * 6 + 10);
-        draw_text_5x7(&mut img, tr_x, 8, &top_right, Rgba([226, 232, 240, 235]));
-        let by = out_h.saturating_sub(16);
-        draw_text_5x7(&mut img, 8, by, &bot_left, Rgba([253, 224, 71, 235]));
-        let br_x = out_w.saturating_sub((bot_right.len() as u32) * 6 + 10);
-        draw_text_5x7(&mut img, br_x, by, &bot_right, Rgba([148, 163, 184, 235]));
+        draw_hud_overlay(&mut img, vp, cols, rows);
     }
 
     img
+}
+
+/// Overlay vector measurements & clinical annotations onto any rendered Axial RGBA buffer
+/// (shared across 2D thin-slice, MIP/MinIP/AVG slab, and crosshair-enabled Axial views).
+pub fn draw_annotations_overlay(
+    img: &mut RgbaImage,
+    annotations: &[Annotation],
+    cols: u32,
+    rows: u32,
+    vp: &ViewportState,
+) {
+    for ann in annotations {
+        draw_annotation(img, ann, cols, rows, vp);
+    }
+}
+
+/// Burn crisp 4-corner radiological HUD labels onto an RGBA buffer (used for AI visual captures).
+pub fn draw_hud_overlay(img: &mut RgbaImage, vp: &ViewportState, cols: u32, rows: u32) {
+    let out_w = img.width();
+    let out_h = img.height();
+    let top_left = format!("{} | {}", vp.modality, vp.series_description);
+    let top_right = format!("S {}/{}", vp.slice_index + 1, vp.slice_count.max(1));
+    let bot_left = format!(
+        "W:{:.0} L:{:.0} ({})",
+        vp.window_width, vp.window_center, vp.window_preset
+    );
+    let bot_right = vp
+        .current_slice_z_mm
+        .map(|z| format!("Z:{z:.1}mm"))
+        .unwrap_or_else(|| format!("{}x{}", cols, rows));
+    draw_text_5x7(img, 8, 8, &top_left, Rgba([167, 243, 208, 235]));
+    let tr_x = out_w.saturating_sub((top_right.len() as u32) * 6 + 10);
+    draw_text_5x7(img, tr_x, 8, &top_right, Rgba([226, 232, 240, 235]));
+    let by = out_h.saturating_sub(16);
+    draw_text_5x7(img, 8, by, &bot_left, Rgba([253, 224, 71, 235]));
+    let br_x = out_w.saturating_sub((bot_right.len() as u32) * 6 + 10);
+    draw_text_5x7(img, br_x, by, &bot_right, Rgba([148, 163, 184, 235]));
 }
 
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
@@ -336,11 +478,17 @@ fn draw_annotation(
     let color = parse_hex_color(&ann.color);
     let out_w = img.width();
     let out_h = img.height();
-    let pts: Vec<(f64, f64)> = ann
-        .points
-        .iter()
-        .map(|p| image_to_canvas(p[0], p[1], cols, rows, vp, out_w, out_h))
-        .collect();
+    let pts: Vec<(f64, f64)> = if ann.normalized {
+        ann.points
+            .iter()
+            .map(|p| (p[0] * out_w as f64, p[1] * out_h as f64))
+            .collect()
+    } else {
+        ann.points
+            .iter()
+            .map(|p| image_to_canvas(p[0], p[1], cols, rows, vp, out_w, out_h))
+            .collect()
+    };
     if pts.is_empty() {
         return;
     }
@@ -546,7 +694,44 @@ fn draw_annotation(
                 );
             }
         }
+        AnnotationKind::Freehand => {
+            for win in pts.windows(2) {
+                draw_thick_line(img, win[0], win[1], color);
+            }
+            if !ann.label.is_empty() {
+                draw_text_5x7(
+                    img,
+                    (pts[0].0 as i32 + 6).max(2) as u32,
+                    (pts[0].1 as i32 - 12).max(2) as u32,
+                    &ann.label,
+                    color,
+                );
+            }
+        }
+        AnnotationKind::FreehandLoop => {
+            if pts.len() >= 2 {
+                for i in 0..pts.len() {
+                    let next = pts[(i + 1) % pts.len()];
+                    draw_thick_line(img, pts[i], next, color);
+                }
+                if !ann.label.is_empty() {
+                    draw_text_5x7(
+                        img,
+                        (pts[0].0 as i32 + 6).max(2) as u32,
+                        (pts[0].1 as i32 - 12).max(2) as u32,
+                        &ann.label,
+                        color,
+                    );
+                }
+            }
+        }
     }
+}
+
+fn draw_thick_line(img: &mut RgbaImage, a: (f64, f64), b: (f64, f64), color: Rgba<u8>) {
+    draw_line(img, a, b, color);
+    draw_line(img, (a.0 + 1.0, a.1), (b.0 + 1.0, b.1), color);
+    draw_line(img, (a.0, a.1 + 1.0), (b.0, b.1 + 1.0), color);
 }
 
 fn draw_handle(img: &mut RgbaImage, p: (f64, f64), color: Rgba<u8>) {

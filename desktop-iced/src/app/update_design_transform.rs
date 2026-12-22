@@ -450,9 +450,17 @@ impl QuickAgentApp {
     }
 
     pub(super) fn design_pen_cut_last_handle_out(&mut self) -> Task<Message> {
-        if let Some(last) = self.state.design_studio.pen_draft.last_mut()
-            && last.handle_out.take().is_some()
-        {
+        let has_handle_out = self
+            .state
+            .design_studio
+            .pen_draft
+            .last()
+            .is_some_and(|last| last.handle_out.is_some());
+        if has_handle_out {
+            self.state.design_studio.push_pen_undo();
+            if let Some(last) = self.state.design_studio.pen_draft.last_mut() {
+                last.handle_out = None;
+            }
             self.state.design_studio.canvas_revision =
                 self.state.design_studio.canvas_revision.wrapping_add(1);
             self.state.design_studio.notice =

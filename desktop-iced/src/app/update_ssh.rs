@@ -136,6 +136,9 @@ impl QuickAgentApp {
             }
             Message::SshCloseTermTab(tab_key) => {
                 self.state.ssh.close_term_tab(&tab_key);
+                if self.state.ssh.active_term_tab.is_none() {
+                    return self.notify_toast("已断开 SSH 会话，点击「新建终端」或「连接」可重新打开", false);
+                }
                 Task::none()
             }
             Message::SelectSshServer(id) => {
@@ -485,6 +488,14 @@ impl QuickAgentApp {
                 let cmd = self.state.ssh.term_input.trim().to_string();
                 if cmd.is_empty() || self.state.ssh.term_running {
                     return Task::none();
+                }
+                if cmd.eq_ignore_ascii_case("exit") || cmd.eq_ignore_ascii_case("logout") {
+                    self.state.ssh.term_input.clear();
+                    self.state.ssh.term_history_idx = None;
+                    if let Some(active_key) = self.state.ssh.active_term_tab.clone() {
+                        self.state.ssh.close_term_tab(&active_key);
+                    }
+                    return self.notify_toast("已退出当前 SSH 会话", false);
                 }
                 // If user is on an AI read-only tab or no human tab exists, open a human tab for the selected server!
                 if self.state.ssh.active_human_tab().is_none() {
@@ -843,5 +854,81 @@ impl QuickAgentApp {
             }
         }
         tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_server() -> SshServerItem {
+        SshServerItem {
+            id: "srv-1".into(),
+            name: "prod-node".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth_type: "agent".into(),
+            key_path: None,
+            env_tier: "dev".into(),
+            default_dir: Some("~".into()),
+            require_approval: false,
+            host_key_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn closing_last_ssh_tab_does_not_auto_reconnect_on_refresh_poll() {
+        let mut app = crate::QuickAgentApp::boot_headless(iced::Size::new(1240.0, 760.0), 1.0);
+        let srv = sample_server();
+        let _ = app.update(Message::SshLoaded(vec![srv.clone()], vec![]));
+        assert_eq!(app.state.ssh.human_tabs.len(), 1);
+        let tab_key = app.state.ssh.active_term_tab.clone().unwrap();
+
+        let _ = app.update(Message::SshCloseTermTab(tab_key));
+        assert!(app.state.ssh.human_tabs.is_empty());
+        assert!(app.state.ssh.active_term_tab.is_none());
+        assert!(app.state.ssh.user_closed_tabs);
+
+        // Background RefreshTick -> SshLoaded must NOT reopen or reconnect the closed tab!
+        let _ = app.update(Message::SshLoaded(vec![srv.clone()], vec![]));
+        assert!(app.state.ssh.human_tabs.is_empty());
+        assert!(app.state.ssh.active_term_tab.is_none());
+
+        // Explicit user reconnect reopens cleanly
+        let _ = app.update(Message::SshNewHumanTab(srv.id));
+        assert_eq!(app.state.ssh.human_tabs.len(), 1);
+        assert!(!app.state.ssh.user_closed_tabs);
+    }
+
+    #[test]
+    fn typing_exit_closes_active_ssh_tab_without_reconnect() {
+        let mut app = crate::QuickAgentApp::boot_headless(iced::Size::new(1240.0, 760.0), 1.0);
+        let srv = sample_server();
+        let _ = app.update(Message::SshLoaded(vec![srv], vec![]));
+        app.state.ssh.term_input = "exit".into();
+        let _ = app.update(Message::SshTermRun);
+        assert!(app.state.ssh.human_tabs.is_empty());
+        assert!(app.state.ssh.active_term_tab.is_none());
+        assert!(app.state.ssh.user_closed_tabs);
+    }
+
+    #[test]
+    fn startup_monitor_clamp_prevents_window_overflow_on_high_dpi_laptop() {
+        let mut app = crate::QuickAgentApp::boot_headless(iced::Size::new(1240.0, 760.0), 1.5);
+        // Simulate 1920x1080 laptop at 150% DPI -> logical monitor size is 1280x720
+        let _ = app.update(Message::WindowMonitorDetected(Some(iced::Size::new(
+            1280.0, 720.0,
+        ))));
+        assert!(
+            app.state.window_width <= 1280.0 - 36.0,
+            "width {} overflowed 1280 logical monitor",
+            app.state.window_width
+        );
+        assert!(
+            app.state.window_height <= 720.0 - 76.0,
+            "height {} overflowed 720 logical monitor",
+            app.state.window_height
+        );
     }
 }

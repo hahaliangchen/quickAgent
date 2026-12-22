@@ -14,7 +14,7 @@ chrono = "0.4.42"
 dicom-core = "0.10.1"
 dicom-dictionary-std = "0.10.1"
 dicom-object = "0.10.1"
-dicom-pixeldata = "0.10.1"
+dicom-pixeldata = { version = "0.10.1", features = ["openjp2"] }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 rayon = "1.10"
 serde = { version = "1.0.228", features = ["derive"] }

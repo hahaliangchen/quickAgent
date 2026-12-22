@@ -20,7 +20,8 @@ use std::{
 };
 
 const ALLOWED_OFFICE_EXTS: &[&str] = &[
-    "md", "markdown", "docx", "xlsx", "pptx", "pdf", "svg", "qdesign",
+    "md", "markdown", "docx", "xlsx", "csv", "pptx", "pdf", "svg", "qdesign", "db", "sqlite",
+    "sqlite3", "dcm",
 ];
 const SKIP_SCAN_DIRS: &[&str] = &[
     ".git",
@@ -35,7 +36,7 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "venv",
 ];
 const MAX_SCAN_DEPTH: usize = 3;
-const MAX_RECENT_DOCS: usize = 20;
+const MAX_RECENT_DOCS: usize = 80;
 
 #[derive(Deserialize)]
 pub struct OfficeLocalFileQuery {

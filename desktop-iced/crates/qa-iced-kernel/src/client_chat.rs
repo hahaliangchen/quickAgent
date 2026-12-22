@@ -1595,12 +1595,13 @@ impl KernelClient {
                             .unwrap_or_else(|| {
                                 match it["ext"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
                                     "docx" => "word",
-                                    "xlsx" => "excel",
+                                    "xlsx" | "csv" => "excel",
                                     "pptx" => "ppt",
                                     "pdf" => "pdf",
                                     "md" | "markdown" => "markdown",
                                     "db" | "sqlite" | "sqlite3" => "database",
                                     "svg" | "qdesign" => "design",
+                                    "dcm" => "medical",
                                     _ => "",
                                 }
                                 .to_owned()

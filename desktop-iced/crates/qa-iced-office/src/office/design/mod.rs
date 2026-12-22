@@ -1305,7 +1305,7 @@ pub fn view_design_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Me
                 Message::Design(DesignMessage::PenWorkPathToShape),
             ))
             .push(top_btn(
-                "清路径",
+                "删除路径",
                 false,
                 p,
                 Message::Design(DesignMessage::ClearWorkPath),

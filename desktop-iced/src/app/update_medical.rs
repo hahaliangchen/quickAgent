@@ -57,11 +57,47 @@ impl QuickAgentApp {
                             })
                             .collect();
                         let show_tags = self.state.medical_studio.show_tags_drawer;
+                        let series_ids: Vec<String> = snap
+                            .studies
+                            .iter()
+                            .flat_map(|st| st.series.iter().map(|s| s.series_id.clone()))
+                            .collect();
+                        let root_changed = self
+                            .state
+                            .medical_studio
+                            .snapshot
+                            .as_ref()
+                            .and_then(|old| old.loaded_root.as_deref())
+                            != snap.loaded_root.as_deref();
+                        if root_changed {
+                            self.state.medical_studio.series_thumbs.clear();
+                        }
                         self.state.medical_studio.snapshot = Some(snap);
                         self.state.medical_studio.error = None;
 
                         let mut tasks = Vec::new();
                         if let Some(client) = self.state.client.clone() {
+                            for sid in series_ids {
+                                if !self.state.medical_studio.series_thumbs.contains_key(&sid) {
+                                    let c = client.clone();
+                                    let sid_req = sid.clone();
+                                    tasks.push(Task::perform(
+                                        async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                c.medical_series_thumbnail(&sid_req)
+                                                    .map_err(|e| e.to_string())
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.to_string()))
+                                        },
+                                        move |res| {
+                                            Message::Medical(MedicalMessage::SeriesThumbLoaded(
+                                                sid, res,
+                                            ))
+                                        },
+                                    ));
+                                }
+                            }
                             for idx in loaded_indices {
                                 if self.state.medical_studio.viewport_revs[idx] != rev
                                     || self.state.medical_studio.viewport_images[idx].is_none()
@@ -103,6 +139,15 @@ impl QuickAgentApp {
                             Some(iced::widget::image::Handle::from_bytes(png_bytes));
                         self.state.medical_studio.viewport_revs[idx] = rev;
                     }
+                }
+                Task::none()
+            }
+            MedicalMessage::SeriesThumbLoaded(series_id, res) => {
+                if let Ok(png_bytes) = res {
+                    self.state.medical_studio.series_thumbs.insert(
+                        series_id,
+                        iced::widget::image::Handle::from_bytes(png_bytes),
+                    );
                 }
                 Task::none()
             }
@@ -331,6 +376,10 @@ impl QuickAgentApp {
                 self.state.medical_studio.pending_viewport = None;
                 Task::none()
             }
+            MedicalMessage::SetMarkupColor(hex) => {
+                self.state.medical_studio.markup_color = hex;
+                Task::none()
+            }
             MedicalMessage::ViewportClick {
                 viewport,
                 norm_x,
@@ -411,6 +460,144 @@ impl QuickAgentApp {
                     }));
                 }
                 Task::none()
+            }
+            MedicalMessage::ViewportDragWindow {
+                viewport,
+                delta_width,
+                delta_center,
+            } => self.run_medical_action(json!({
+                "action": "set_window",
+                "viewport": viewport,
+                "delta_width": delta_width,
+                "delta_center": delta_center
+            })),
+            MedicalMessage::ViewportDragPan {
+                viewport,
+                delta_pan_x,
+                delta_pan_y,
+            } => self.run_medical_action(json!({
+                "action": "set_transform",
+                "viewport": viewport,
+                "delta_pan_x": delta_pan_x,
+                "delta_pan_y": delta_pan_y
+            })),
+            MedicalMessage::ViewportCommitFreehand {
+                viewport,
+                points,
+                closed,
+            } => {
+                let kind = if closed { "freehand_loop" } else { "freehand" };
+                let label = if closed { "圈选病灶" } else { "手绘标注" };
+                let color = self.state.medical_studio.markup_color.clone();
+                self.run_medical_action(json!({
+                    "action": "annotate",
+                    "viewport": viewport,
+                    "kind": kind,
+                    "normalized": true,
+                    "points": points,
+                    "color": color,
+                    "label": label,
+                    "created_by": "user"
+                }))
+            }
+            MedicalMessage::SendToDesignStudio => {
+                let Some(client) = self.state.client.clone() else {
+                    return self.notify_toast("本地内核尚未连接，无法发送至绘图工作台", true);
+                };
+                let (vp_idx, title) = self
+                    .state
+                    .medical_studio
+                    .snapshot
+                    .as_ref()
+                    .map(|s| {
+                        let idx = s.active_viewport;
+                        let vp_lbl = s
+                            .viewports
+                            .get(idx)
+                            .map(|v| format!("{} S{}", v.view_mode, v.slice_index + 1))
+                            .unwrap_or_else(|| format!("VP{}", idx + 1));
+                        (idx, format!("医学影像底图 ({vp_lbl})"))
+                    })
+                    .unwrap_or((0, "医学影像底图".into()));
+                self.state.medical_studio.status = Some("正在将当前阅片视图送入 PS 精修工作台…".into());
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let png = client
+                                .medical_viewport_image(vp_idx, 768, 768)
+                                .map_err(|e| e.to_string())?;
+                            Ok((title, png))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    |res| Message::Medical(MedicalMessage::DesignHandoffReady(res)),
+                )
+            }
+            MedicalMessage::DesignHandoffReady(Ok((layer_title, png_bytes))) => {
+                let Ok(dyn_img) = image::load_from_memory(&png_bytes) else {
+                    return self.notify_toast("无法解析当前医学影像帧", true);
+                };
+                let rgba = dyn_img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let mut bitmap = rust_design::TiledBitmap::new();
+                for y in 0..h {
+                    let ty = (y as i32).div_euclid(rust_design::TILE_SIZE);
+                    let ly = (y as i32).rem_euclid(rust_design::TILE_SIZE) as usize;
+                    for x in 0..w {
+                        let px = rgba.get_pixel(x, y).0;
+                        if px[3] == 0 {
+                            continue;
+                        }
+                        let tx = (x as i32).div_euclid(rust_design::TILE_SIZE);
+                        let lx = (x as i32).rem_euclid(rust_design::TILE_SIZE) as usize;
+                        let tile = bitmap.tile_or_insert_mut(tx, ty);
+                        let off = (ly * rust_design::TILE_SIZE as usize + lx) * 4;
+                        tile[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+
+                let mut doc = rust_design::DesignDocument::from_template(
+                    rust_design::DesignTemplate::BlankSvg512,
+                );
+                doc.artboard.width = w as f32;
+                doc.artboard.height = h as f32;
+                doc.artboard.background = rust_design::Rgba8::rgb(6, 9, 13);
+                doc.layers.clear();
+
+                let mut base_layer = rust_design::DesignNode::new(
+                    layer_title,
+                    rust_design::NodeKind::Raster { bitmap },
+                );
+                base_layer.locked = true;
+                doc.layers.push(base_layer);
+
+                let markup_layer = rust_design::DesignNode::new(
+                    "病灶圈选标注层",
+                    rust_design::NodeKind::Raster {
+                        bitmap: rust_design::TiledBitmap::new(),
+                    },
+                );
+                let markup_id = markup_layer.id.clone();
+                doc.layers.push(markup_layer);
+
+                self.state.medical_studio.cine_playing = false;
+                self.state.active_dock = ActiveDock::Design;
+                self.state.design_studio.apply_document(None, doc);
+                self.state.design_studio.set_single_selection(Some(markup_id));
+                self.state.design_studio.tool = crate::state::DesignTool::Brush;
+                self.state.design_studio.brush_color = rust_design::Rgba8::rgb(244, 63, 94);
+                self.state.design_studio.active_fill = rust_design::Rgba8::rgb(244, 63, 94);
+                self.state.design_studio.brush_radius = 4.0;
+                self.state.design_studio.notice = Some(
+                    "已从医学工作台导入影像底图（已锁定），可直接使用画笔/钢笔/文字标注并导出 PNG"
+                        .into(),
+                );
+                self.notify_toast("已进入 PS 精修标注模式（医学底图已锁定保护）", false)
+            }
+            MedicalMessage::DesignHandoffReady(Err(err)) => {
+                self.state.medical_studio.error = Some(err.clone());
+                self.notify_toast(format!("发送到 PS 失败：{err}"), true)
             }
             MedicalMessage::RemoveAnnotation(id) => self.run_medical_action(json!({
                 "action": "remove_annotation",

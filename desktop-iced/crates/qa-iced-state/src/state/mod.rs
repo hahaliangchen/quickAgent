@@ -210,6 +210,12 @@ pub struct AppRuntime {
     pub office_recents: Vec<OfficeRecentDoc>,
     pub office_filter: String,
     pub office_search: String,
+    /// When `Some(slot_id)` (e.g. `"design"`, `"word"`), `ActiveDock::Office` renders that
+    /// application's dedicated Recent Files + Create New start screen instead of the 8-app Hub.
+    pub studio_home_slot: Option<String>,
+    pub studio_home_search: String,
+    /// Inline two-step delete confirmation target path on a Studio Start Page.
+    pub pending_delete_office_path: Option<String>,
     pub markdown_studio: MarkdownStudioState,
     pub word_studio: WordStudioState,
     pub excel_studio: ExcelStudioState,

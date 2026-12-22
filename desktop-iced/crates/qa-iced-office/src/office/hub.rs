@@ -1,19 +1,13 @@
-//! Redesigned 3x2 Pure-Paper Office Hub — in-window first, zero Web/browser popouts.
+//! Pure-Paper Office & Creative Studio Hub — clean 3-column grid of studio apps.
+//! Clicking any app enters its dedicated "Recent Files & Create New" start screen (`studio_home`).
 
-use crate::icons::{DockIcon, UiIcon, dock_icon, material_file_icon, material_studio_icon, ui_icon};
-use crate::state::{
-    ActiveDock, AppRuntime, DbMessage, DesignMessage, ExcelMessage, MarkdownMessage,
-    MedicalMessage, Message, PdfMessage, PptMessage, WordMessage,
-};
-use crate::theme::{
-    Palette, borderless_input, capsule_cut_radius, flat_button, flat_surface, ghost_button,
-    leaf_stamp_radius, paper_scroll, rgba,
-};
+use crate::icons::{DockIcon, dock_icon, material_studio_icon};
+use crate::state::{ActiveDock, AppRuntime, Message};
+use crate::theme::{Palette, capsule_cut_radius, flat_button, paper_scroll, rgba};
 use crate::views::typography::{self as typo, TitleLevel};
-use crate::views::ui::truncate_display_units;
-use crate::views::{bold_font, leaf_primary_btn, mono_font, semibold_font, ui_font};
-use iced::widget::{button, column, container, row, space, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use crate::views::{bold_font, mono_font, semibold_font, ui_font};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 struct HubModuleSpec {
     slot_id: &'static str,
@@ -68,52 +62,45 @@ const HUB_MODULES: [HubModuleSpec; 8] = [
     HubModuleSpec {
         slot_id: "medical",
         title: "医学工作台",
-        subtitle: "纯 Rust DICOM 16-bit HU 阅片、多窗位多视口同步、毫米测距/ROI 与隐私脱敏",
+        subtitle: "纯 Rust DICOM 16-bit HU 阅片、MPR/MIP/3D 容积、毫米测距与隐私脱敏",
         formats: ".dcm / DICOM",
     },
 ];
-
-fn module_press_message(app: &AppRuntime, slot_id: &str) -> Message {
-    match slot_id {
-        "database" => Message::Db(DbMessage::Enter(None)),
-        "markdown" => Message::Markdown(MarkdownMessage::Enter(None)),
-        "word" => Message::Word(WordMessage::Enter(None)),
-        "excel" => Message::Excel(ExcelMessage::Enter(None)),
-        "pdf" => Message::Pdf(PdfMessage::Enter(None)),
-        "ppt" => Message::Ppt(PptMessage::Enter(None)),
-        "design" => Message::Design(DesignMessage::Enter(None)),
-        "medical" => Message::Medical(MedicalMessage::Enter(None)),
-        other => {
-            if let Some(card) = app
-                .studio_catalog
-                .iter()
-                .find(|c| c.slot_id == other && c.ready)
-                && let Some(owner) = card.owner.clone()
-                && let Some(native_page) = card.native_page.clone()
-            {
-                return Message::OpenPluginNativeUi {
-                    owner,
-                    page: native_page,
-                    file: None,
-                };
-            }
-            Message::OpenOfficeInWebEditor {
-                path: String::new(),
-                slot_id: other.to_owned(),
-            }
-        }
-    }
-}
 
 fn render_module_card<'a>(
     app: &'a AppRuntime,
     spec: &'static HubModuleSpec,
     p: Palette,
 ) -> Element<'a, Message> {
+    let is_dark = app.tone.is_dark();
     let ink1 = rgba(p.ink_1);
     let ink2 = rgba(p.ink_2);
     let ink3 = rgba(p.ink_3);
     let brand_deep = rgba(p.brand_deep);
+
+    let recent_count = app
+        .office_recents
+        .iter()
+        .filter(|d| d.slot_id == spec.slot_id)
+        .count();
+
+    let count_badge: Element<'a, Message> = if recent_count > 0 {
+        text(format!("{recent_count} 个最近文件"))
+            .size(10.8)
+            .font(ui_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(brand_deep.scale_alpha(0.85))
+            .into()
+    } else {
+        text("最近文件 · 新建")
+            .size(10.8)
+            .font(ui_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(ink3)
+            .into()
+    };
 
     let title_row = row![
         text(spec.title)
@@ -122,16 +109,12 @@ fn render_module_card<'a>(
             .wrapping(text::Wrapping::None)
             .shaping(text::Shaping::Advanced)
             .color(ink1),
+        space::horizontal(),
         text(spec.formats)
-            .size(11.5)
+            .size(10.8)
             .font(mono_font())
             .wrapping(text::Wrapping::None)
-            .color(ink3),
-        space::horizontal(),
-        text("→")
-            .size(13.0)
-            .font(semibold_font())
-            .color(brand_deep.scale_alpha(0.75)),
+            .color(ink3.scale_alpha(0.85)),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -140,56 +123,68 @@ fn render_module_card<'a>(
     let desc = text(spec.subtitle)
         .size(12.2)
         .font(ui_font())
-        .line_height(1.45)
+        .line_height(1.48)
         .shaping(text::Shaping::Advanced)
         .color(ink2);
 
+    let footer_row = row![count_badge]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
     let content = row![
-        container(material_studio_icon(spec.slot_id, 28.0))
-            .width(Length::Fixed(36.0))
-            .height(Length::Fixed(36.0))
+        container(material_studio_icon(spec.slot_id, 34.0))
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
-        column![title_row, desc]
+        column![title_row, desc, space::vertical(), footer_row]
             .spacing(6)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .height(Length::Fill),
     ]
-    .spacing(12)
+    .spacing(14)
     .align_y(Alignment::Start)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     button(content)
         .width(Length::Fill)
-        .height(Length::Fixed(92.0))
-        .padding(Padding::from([12, 14]))
+        .height(Length::Fixed(118.0))
+        .padding(Padding::from([16, 18]))
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let shadow_alpha = if is_dark {
+                if hovered { 0.34 } else { 0.22 }
+            } else if hovered {
+                0.10
+            } else {
+                0.055
+            };
             button::Style {
-                background: Some(
-                    if hovered {
-                        p.brand_mist
-                    } else {
-                        Color::TRANSPARENT
-                    }
-                    .into(),
-                ),
+                background: Some(if hovered { p.brand_mist } else { p.bg_paper }.into()),
                 text_color: ink1,
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 0.0,
-                    radius: 12.0.into(),
+                    radius: 16.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.05, 0.09, 0.14, shadow_alpha),
+                    offset: Vector::new(0.0, if hovered { 5.0 } else { 2.0 }),
+                    blur_radius: if hovered { 18.0 } else { 10.0 },
                 },
                 ..button::Style::default()
             }
         })
-        .on_press(module_press_message(app, spec.slot_id))
+        .on_press(Message::OpenStudioHome(spec.slot_id.to_owned()))
         .into()
 }
 
 pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
-    let ink1 = rgba(p.ink_1);
-    let ink2 = rgba(p.ink_2);
-    let ink3 = rgba(p.ink_3);
+    if let Some(slot_id) = app.studio_home_slot.as_deref() {
+        return super::studio_home::view_studio_home(app, slot_id, p);
+    }
+
     let brand = rgba(p.brand);
     let brand_deep = rgba(p.brand_deep);
 
@@ -197,7 +192,7 @@ pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         row![
             dock_icon(DockIcon::Office, 19.0, brand),
             typo::title("Office 创作台", TitleLevel::H3, p),
-            typo::caption("本窗口一站式文档与数据工作台 · 直接打开本地与工作区文档", p),
+            typo::caption("选择创作软件进入专属最近文件与新建首页", p),
             space::horizontal(),
             button(
                 text("+ 打开本地文档")
@@ -207,7 +202,7 @@ pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                     .shaping(text::Shaping::Advanced)
                     .color(brand_deep),
             )
-            .padding([6, 13])
+            .padding([6, 14])
             .style(flat_button(
                 p.brand_soft,
                 p.bg_tint_hover,
@@ -215,21 +210,20 @@ pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                 capsule_cut_radius(),
             ))
             .on_press(Message::PickLocalOfficeFile),
-            leaf_primary_btn("刷新文档", p, Message::LoadOfficeRecents),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
-    .height(Length::Fixed(54.0))
+    .height(Length::Fixed(60.0))
     .width(Length::Fill)
-    .padding(Padding::from([0, 22]))
+    .padding(Padding::from([0, 26]))
     .align_y(Alignment::Center);
 
-    // Strictly 3 cards per row; pad incomplete trailing row so every card keeps exact 1/3 width.
-    let mut grid = column![].spacing(14).width(Length::Fill);
+    // Strictly 3 spacious pure-paper cards per row; pad trailing row for crisp alignment.
+    let mut grid = column![].spacing(18).width(Length::Fill);
     for chunk in HUB_MODULES.chunks(3) {
-        let mut r = row![].spacing(14).width(Length::Fill);
+        let mut r = row![].spacing(18).width(Length::Fill);
         for spec in chunk {
             r = r.push(render_module_card(app, spec, p));
         }
@@ -239,239 +233,16 @@ pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         grid = grid.push(r);
     }
 
-    // Filter pills + search bar for workspace recent documents
-    let active_filter = app.office_filter.as_str();
-    let needle = app.office_search.trim().to_lowercase();
-    let filtered_docs: Vec<_> = app
-        .office_recents
-        .iter()
-        .filter(|doc| {
-            let slot_match = active_filter.is_empty()
-                || active_filter == "all"
-                || doc.slot_id == active_filter;
-            let text_match = needle.is_empty()
-                || doc.name.to_lowercase().contains(&needle)
-                || doc.path.to_lowercase().contains(&needle);
-            slot_match && text_match
-        })
-        .collect();
-
-    let mut filter_pills = row![].spacing(5).align_y(Alignment::Center);
-    for (key, label) in [
-        ("all", "全部"),
-        ("word", "Word"),
-        ("excel", "Excel"),
-        ("ppt", "PPT"),
-        ("pdf", "PDF"),
-        ("markdown", "Markdown"),
-        ("database", "数据库"),
-        ("design", "绘图"),
-    ] {
-        let is_cur = (active_filter.is_empty() && key == "all") || active_filter == key;
-        filter_pills = filter_pills.push(
-            button(
-                text(label)
-                    .size(11.0)
-                    .font(if is_cur { semibold_font() } else { ui_font() })
-                    .wrapping(text::Wrapping::None)
-                    .shaping(text::Shaping::Advanced)
-                    .color(if is_cur { brand_deep } else { ink2 }),
-            )
-            .padding([4, 10])
-            .style(flat_button(
-                if is_cur { p.brand_soft } else { p.bg_tint_solid },
-                p.bg_tint_hover,
-                if is_cur { brand_deep } else { ink1 },
-                999.0.into(),
-            ))
-            .on_press(Message::SetOfficeFilter(key.to_owned())),
-        );
-    }
-
-    let search_box = container(
-        row![
-            ui_icon(UiIcon::Search, 13.0, ink3),
-            text_input("筛选文件名或路径…", &app.office_search)
-                .style(borderless_input(p))
-                .size(12.0)
-                .padding([4, 2])
-                .width(Length::Fixed(190.0))
-                .on_input(Message::SetOfficeSearch),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([2, 10])
-    .style(move |_| {
-        flat_surface(p.bg_paper, 999.0.into()).border(Border {
-            color: rgba(p.ink_4).scale_alpha(0.28),
-            width: 1.0,
-            radius: 999.0.into(),
-        })
-    });
-
-    let recents_header = row![
-        typo::title(
-            format!("工作区最近文档 ({})", filtered_docs.len()),
-            TitleLevel::H4,
-            p,
-        ),
-        filter_pills,
-        space::horizontal(),
-        search_box,
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    let mut recents_col = column![recents_header].spacing(10).width(Length::Fill);
-
-    if filtered_docs.is_empty() {
-        let empty_msg = if app.office_recents.is_empty() {
-            "当前工作区暂未扫描到 Office / Markdown / SQLite 文档"
-        } else {
-            "没有匹配当前筛选条件的文档"
-        };
-        recents_col = recents_col.push(
-            container(
-                column![
-                    ui_icon(UiIcon::Doc, 24.0, ink3),
-                    typo::secondary(empty_msg, p),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
-            )
-            .padding(36)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .style(move |_| {
-                flat_surface(p.bg_paper, 14.0.into()).border(Border {
-                    color: rgba(p.ink_4).scale_alpha(0.24),
-                    width: 1.0,
-                    radius: 14.0.into(),
-                })
-            }),
-        );
-    } else {
-        for doc in filtered_docs.iter().take(30) {
-            recents_col = recents_col.push(
-                container(
-                    row![
-                        button(
-                            row![
-                                container(if !doc.slot_id.is_empty() {
-                                    material_studio_icon(&doc.slot_id, 22.0)
-                                } else {
-                                    material_file_icon(&doc.name, 20.0)
-                                })
-                                .width(Length::Fixed(34.0))
-                                .height(Length::Fixed(34.0))
-                                .align_x(Alignment::Center)
-                                .align_y(Alignment::Center)
-                                .style(move |_| flat_surface(p.bg_paper, leaf_stamp_radius())),
-                                column![
-                                    container(
-                                        text(truncate_display_units(&doc.name, 56))
-                                            .size(13.0)
-                                            .font(semibold_font())
-                                            .wrapping(text::Wrapping::None)
-                                            .shaping(text::Shaping::Advanced)
-                                            .color(ink1),
-                                    )
-                                    .width(Length::Fill)
-                                    .clip(true),
-                                    container(
-                                        text(truncate_display_units(&doc.path, 90))
-                                            .size(11.0)
-                                            .font(mono_font())
-                                            .wrapping(text::Wrapping::None)
-                                            .color(ink3),
-                                    )
-                                    .width(Length::Fill)
-                                    .clip(true),
-                                ]
-                                .spacing(2)
-                                .width(Length::Fill),
-                            ]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
-                        )
-                        .width(Length::Fill)
-                        .padding(0)
-                        .style(ghost_button(ink1, brand_deep))
-                        .on_press(Message::OpenOfficeInWebEditor {
-                            path: doc.path.clone(),
-                            slot_id: doc.slot_id.clone(),
-                        }),
-                        button(
-                            text("打开")
-                                .size(11.5)
-                                .font(semibold_font())
-                                .wrapping(text::Wrapping::None)
-                                .shaping(text::Shaping::Advanced)
-                                .color(brand_deep),
-                        )
-                        .padding([4, 9])
-                        .style(flat_button(
-                            Color::TRANSPARENT,
-                            p.brand_soft,
-                            brand_deep,
-                            7.0.into(),
-                        ))
-                        .on_press(Message::OpenOfficeInWebEditor {
-                            path: doc.path.clone(),
-                            slot_id: doc.slot_id.clone(),
-                        }),
-                        button(
-                            text("定位目录")
-                                .size(11.5)
-                                .wrapping(text::Wrapping::None)
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink3),
-                        )
-                        .padding([4, 8])
-                        .style(flat_button(
-                            Color::TRANSPARENT,
-                            p.bg_tint_hover,
-                            ink1,
-                            7.0.into(),
-                        ))
-                        .on_press(Message::RevealOfficeFolder(doc.path.clone())),
-                        button(
-                            text("系统打开")
-                                .size(11.5)
-                                .wrapping(text::Wrapping::None)
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink3),
-                        )
-                        .padding([4, 8])
-                        .style(flat_button(
-                            Color::TRANSPARENT,
-                            p.bg_tint_hover,
-                            ink1,
-                            7.0.into(),
-                        ))
-                        .on_press(Message::OpenOfficePath(doc.path.clone())),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([8, 8])),
-            );
-        }
-    }
-
     let _ = ActiveDock::Office;
     column![
         top_header,
         paper_scroll(
-            column![grid, recents_col]
-                .spacing(20)
+            container(grid)
                 .padding(Padding {
-                    top: 6.0,
-                    right: 22.0,
-                    bottom: 24.0,
-                    left: 22.0,
+                    top: 12.0,
+                    right: 26.0,
+                    bottom: 32.0,
+                    left: 26.0,
                 })
                 .width(Length::Fill),
             p,

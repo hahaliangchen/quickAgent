@@ -20,6 +20,7 @@ impl QuickAgentApp {
         handle_in: Option<[f32; 2]>,
         handle_out: Option<[f32; 2]>,
     ) -> Task<Message> {
+        self.state.design_studio.push_pen_undo();
         let resolved_in = handle_in.or_else(|| {
             handle_out.map(|ho| [2.0 * anchor[0] - ho[0], 2.0 * anchor[1] - ho[1]])
         });
@@ -39,24 +40,30 @@ impl QuickAgentApp {
         {
             return self.design_apply_crop_draft();
         }
-        let points = std::mem::take(&mut self.state.design_studio.pen_draft);
-        if points.len() < 2 {
+        if self.state.design_studio.pen_draft.len() < 2 {
+            self.state.design_studio.pen_draft.clear();
             return Task::none();
         }
         match self.state.design_studio.pen_mode {
             PenMode::Shape => {
+                let points = std::mem::take(&mut self.state.design_studio.pen_draft);
+                self.state.design_studio.clear_pen_history();
                 self.commit_bezier_as_shape_layer(points, closed);
             }
             PenMode::Path => {
+                self.state.design_studio.push_pen_undo();
+                let points = std::mem::take(&mut self.state.design_studio.pen_draft);
                 self.state.design_studio.work_path = Some((points, closed));
                 self.state.design_studio.canvas_revision =
                     self.state.design_studio.canvas_revision.wrapping_add(1);
                 self.state.design_studio.notice = Some(
-                    "已创建工作路径 · 按 Ctrl/Cmd+Enter 转为选区，或点击「描边 / 填充 / 转形状」"
+                    "已创建工作路径 · Ctrl/Cmd+Z 可逐步撤销，Delete/Backspace 删除路径，Ctrl/Cmd+Enter 转选区"
                         .into(),
                 );
             }
             PenMode::Pixels => {
+                let points = std::mem::take(&mut self.state.design_studio.pen_draft);
+                self.state.design_studio.clear_pen_history();
                 self.rasterize_bezier_pixels(&points, closed);
             }
         }
@@ -64,9 +71,13 @@ impl QuickAgentApp {
     }
 
     pub(super) fn design_pen_cancel(&mut self) -> Task<Message> {
-        self.state.design_studio.pen_draft.clear();
-        self.state.design_studio.canvas_revision =
-            self.state.design_studio.canvas_revision.wrapping_add(1);
+        if !self.state.design_studio.pen_draft.is_empty() {
+            self.state.design_studio.push_pen_undo();
+            self.state.design_studio.pen_draft.clear();
+            self.state.design_studio.canvas_revision =
+                self.state.design_studio.canvas_revision.wrapping_add(1);
+            self.state.design_studio.notice = Some("已取消正在绘制的钢笔路径（可 Ctrl/Cmd+Z 恢复）".into());
+        }
         Task::none()
     }
 
@@ -77,7 +88,11 @@ impl QuickAgentApp {
         handle: BezierHandleKind,
         pos: [f32; 2],
         break_tangent: bool,
+        commit_undo: bool,
     ) -> Task<Message> {
+        if commit_undo {
+            self.state.design_studio.push_pen_undo();
+        }
         let target: Option<&mut Vec<BezierPoint>> = if is_work_path {
             self.state
                 .design_studio
@@ -268,10 +283,91 @@ impl QuickAgentApp {
     }
 
     pub(super) fn design_clear_work_path(&mut self) -> Task<Message> {
-        self.state.design_studio.work_path = None;
-        self.state.design_studio.canvas_revision =
-            self.state.design_studio.canvas_revision.wrapping_add(1);
+        if self.state.design_studio.work_path.is_some() {
+            self.state.design_studio.push_pen_undo();
+            self.state.design_studio.work_path = None;
+            self.state.design_studio.canvas_revision =
+                self.state.design_studio.canvas_revision.wrapping_add(1);
+            self.state.design_studio.notice = Some("已删除当前工作路径（可 Ctrl/Cmd+Z 撤销）".into());
+        }
         Task::none()
+    }
+
+    /// Context-aware `Ctrl/Cmd+Z` (and `Ctrl+Alt+Z` / `Cmd+Option+Z`):
+    /// Undoes the last pen anchor/handle/path edit step-by-step when editing a pen path,
+    /// without deleting the entire path; falls back to document-level undo when pen history is empty.
+    pub(super) fn design_undo_smart(&mut self) -> Task<Message> {
+        self.state.design_studio.reveal_anim = None;
+        let prefer_pen = !self.state.design_studio.pen_undo_stack.is_empty()
+            && (matches!(
+                self.state.design_studio.tool,
+                DesignTool::Pen | DesignTool::DirectSelect
+            ) || !self.state.design_studio.pen_draft.is_empty()
+                || self.state.design_studio.work_path.is_some());
+        if prefer_pen && self.state.design_studio.undo_pen() {
+            let pts_left = self.state.design_studio.pen_draft.len();
+            self.state.design_studio.notice = Some(if pts_left > 0 {
+                format!("已撤销钢笔路径一步（当前 {pts_left} 个锚点）")
+            } else if self.state.design_studio.work_path.is_some() {
+                "已撤销工作路径的上一步编辑".into()
+            } else {
+                "已撤销钢笔路径一步".into()
+            });
+            return Task::none();
+        }
+        self.state.design_studio.undo();
+        Task::none()
+    }
+
+    /// Context-aware `Ctrl/Cmd+Shift+Z` / `Ctrl+Y`: redoes pen path step first if applicable.
+    pub(super) fn design_redo_smart(&mut self) -> Task<Message> {
+        self.state.design_studio.reveal_anim = None;
+        let prefer_pen = !self.state.design_studio.pen_redo_stack.is_empty()
+            && (matches!(
+                self.state.design_studio.tool,
+                DesignTool::Pen | DesignTool::DirectSelect
+            ) || !self.state.design_studio.pen_draft.is_empty()
+                || self.state.design_studio.work_path.is_some());
+        if prefer_pen && self.state.design_studio.redo_pen() {
+            self.state.design_studio.notice = Some("已重做钢笔路径一步".into());
+            return Task::none();
+        }
+        self.state.design_studio.redo();
+        Task::none()
+    }
+
+    /// Context-aware `Delete` / `Backspace`:
+    /// - Pen tool (or DirectSelect without a layer-level selected anchor) with active work path -> deletes work path.
+    /// - Pen tool with active draft -> clears draft path (Esc also cancels draft).
+    /// - DirectSelect with selected anchor on a Path layer -> deletes that single anchor.
+    /// - Otherwise -> deletes selected layer(s).
+    pub(super) fn design_delete_smart(&mut self) -> Task<Message> {
+        let tool = self.state.design_studio.tool;
+        if tool == DesignTool::DirectSelect
+            && let Some((id, idx)) = self.state.design_studio.selected_anchor.clone()
+        {
+            let can_del_anchor = self
+                .state
+                .design_studio
+                .doc
+                .find_node(&id)
+                .is_some_and(|n| {
+                    !n.locked
+                        && matches!(&n.kind, NodeKind::Path { points, .. } if points.len() > 2 && idx < points.len())
+                });
+            if can_del_anchor {
+                return self.design_delete_bezier_point(id, idx);
+            }
+        }
+        if matches!(tool, DesignTool::Pen | DesignTool::DirectSelect) {
+            if self.state.design_studio.work_path.is_some() {
+                return self.design_clear_work_path();
+            }
+            if !self.state.design_studio.pen_draft.is_empty() {
+                return self.design_pen_cancel();
+            }
+        }
+        self.design_delete_selected_multi()
     }
 
     fn commit_bezier_as_shape_layer(&mut self, points: Vec<BezierPoint>, closed: bool) {
@@ -432,5 +528,48 @@ mod tests {
         let sampled = sample_bezier_polyline(&curve, false, 16);
         assert_eq!(sampled.len(), 17);
         assert!(sampled[8][1] > 20.0, "curve midpoint should arc upward");
+    }
+
+    #[test]
+    fn pen_undo_redo_steps_granularity_and_delete_esc_semantics() {
+        let mut app = crate::QuickAgentApp::boot_headless(iced::Size::new(1240.0, 760.0), 1.0);
+        app.state.design_studio.tool = DesignTool::Pen;
+        app.state.design_studio.pen_mode = PenMode::Path;
+
+        // 1. Add 3 anchors -> Ctrl+Z removes only the 3rd anchor, NOT the whole path!
+        let _ = app.design_pen_add_point([10.0, 10.0], None, None);
+        let _ = app.design_pen_add_point([60.0, 10.0], None, Some([80.0, 20.0]));
+        let _ = app.design_pen_add_point([60.0, 60.0], None, None);
+        assert_eq!(app.state.design_studio.pen_draft.len(), 3);
+
+        let _ = app.design_undo_smart();
+        assert_eq!(app.state.design_studio.pen_draft.len(), 2, "Ctrl+Z must undo only the last anchor");
+        let _ = app.design_redo_smart();
+        assert_eq!(app.state.design_studio.pen_draft.len(), 3, "Ctrl+Shift+Z must redo the anchor");
+
+        // 2. Drag handle with 1st frame commit_undo=true + 2nd frame commit_undo=false -> Ctrl+Z reverts the whole handle drag in 1 step
+        let orig_ho = app.state.design_studio.pen_draft[1].handle_out;
+        let _ = app.design_pen_update_draft_point(false, 1, BezierHandleKind::Out, [95.0, 35.0], false, true);
+        let _ = app.design_pen_update_draft_point(false, 1, BezierHandleKind::Out, [110.0, 45.0], false, false);
+        assert_eq!(app.state.design_studio.pen_draft[1].handle_out, Some([110.0, 45.0]));
+        let _ = app.design_undo_smart();
+        assert_eq!(app.state.design_studio.pen_draft[1].handle_out, orig_ho, "Ctrl+Z must undo handle adjustment without deleting path");
+
+        // 3. Finish working path, then DirectSelect moves an anchor -> Ctrl+Z undoes only the anchor edit (keeps finished path!)
+        let _ = app.design_pen_finish(true);
+        assert!(app.state.design_studio.work_path.is_some());
+        app.state.design_studio.tool = DesignTool::DirectSelect;
+        let orig_anchor = app.state.design_studio.work_path.as_ref().unwrap().0[0].anchor;
+        let _ = app.design_pen_update_draft_point(true, 0, BezierHandleKind::Anchor, [25.0, 30.0], false, true);
+        assert_eq!(app.state.design_studio.work_path.as_ref().unwrap().0[0].anchor, [25.0, 30.0]);
+        let _ = app.design_undo_smart();
+        assert!(app.state.design_studio.work_path.is_some(), "Ctrl+Z on finished path must not delete whole path");
+        assert_eq!(app.state.design_studio.work_path.as_ref().unwrap().0[0].anchor, orig_anchor);
+
+        // 4. Delete/Backspace deletes the working path (and Ctrl+Z can still recover it)
+        let _ = app.design_delete_smart();
+        assert!(app.state.design_studio.work_path.is_none(), "Delete/Backspace must remove active work path");
+        let _ = app.design_undo_smart();
+        assert!(app.state.design_studio.work_path.is_some(), "Ctrl+Z can recover accidentally deleted work path");
     }
 }

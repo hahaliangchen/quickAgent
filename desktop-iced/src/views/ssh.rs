@@ -734,10 +734,36 @@ pub fn view_ssh<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         space().into()
     };
 
+    let disconnect_btn: Element<'a, Message> = if let Some(active_key) = active_tab_key {
+        button(
+            text("断开会话")
+                .size(11.0)
+                .font(semibold_font())
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(coral),
+        )
+        .padding([4, 9])
+        .style(flat_button(
+            coral.scale_alpha(0.10),
+            coral.scale_alpha(0.18),
+            coral,
+            7.0.into(),
+        ))
+        .on_press(Message::SshCloseTermTab(active_key.to_owned()))
+        .into()
+    } else {
+        space().into()
+    };
+
     let tabbar = container(
-        row![paper_scroll_x(tabs_row, p).width(Length::Fill), new_term_btn]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        row![
+            paper_scroll_x(tabs_row, p).width(Length::Fill),
+            disconnect_btn,
+            new_term_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .padding([6, 10])
@@ -917,6 +943,74 @@ pub fn view_ssh<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| flat_surface(tp.background, 0.0.into()))
+            .into(),
+            None,
+        )
+    } else if active_human.is_none() {
+        let disconnected_tools = container(
+            row![
+                container(
+                    text("会话已断开")
+                        .size(11.0)
+                        .font(bold_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink3),
+                )
+                .padding([2, 8])
+                .style(move |_| flat_surface(p.bg_tint_solid, 6.0.into())),
+                space::horizontal(),
+                web_pty_btn,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 12])
+        .style(move |_| flat_surface(p.bg_paper, 0.0.into()));
+
+        let reconnect_action: Element<'a, Message> = if let Some(srv) = active_srv {
+            button(
+                text(format!("重新连接 {}", srv.name))
+                    .size(12.0)
+                    .font(semibold_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(brand_deep),
+            )
+            .padding([7, 16])
+            .style(flat_button(p.brand_soft, p.bg_tint_hover, brand_deep, 999.0.into()))
+            .on_press(Message::SshNewHumanTab(srv.id.clone()))
+            .into()
+        } else {
+            text("请在左侧选择一台 SSH 服务器开始连接")
+                .size(12.0)
+                .shaping(text::Shaping::Advanced)
+                .color(ink3)
+                .into()
+        };
+
+        (
+            disconnected_tools.into(),
+            container(
+                column![
+                    text("当前没有活动的 SSH 终端会话")
+                        .size(14.0)
+                        .font(semibold_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink1),
+                    text("关闭或退出会话后不会自动重连，随时可按需新建终端。")
+                        .size(12.0)
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink3),
+                    reconnect_action,
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| flat_surface(p.bg_paper, 0.0.into()))
             .into(),
             None,
         )

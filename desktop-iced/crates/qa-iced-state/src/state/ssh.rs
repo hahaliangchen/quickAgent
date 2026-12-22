@@ -128,6 +128,9 @@ pub struct SshUiState {
     pub ai_stream_tails: std::collections::HashMap<(String, String), Vec<String>>,
     pub server_modal: Option<SshServerModalState>,
     pub loading: bool,
+    /// Set when the user explicitly closes/disconnects all SSH terminal tabs so
+    /// background `SshLoaded` refreshes never silently auto-reconnect or reopen a tab.
+    pub user_closed_tabs: bool,
 }
 
 impl Default for SshUiState {
@@ -166,6 +169,7 @@ impl Default for SshUiState {
             ai_stream_tails: std::collections::HashMap::new(),
             server_modal: None,
             loading: false,
+            user_closed_tabs: false,
         }
     }
 }
@@ -234,10 +238,14 @@ impl SshUiState {
         });
         self.active_term_tab = Some(tab_key.clone());
         self.selected_id = Some(server_id.to_owned());
+        self.user_closed_tabs = false;
         tab_key
     }
 
     pub fn ensure_default_tab_for_server(&mut self, server_id: &str) {
+        if self.user_closed_tabs {
+            return;
+        }
         if self.active_term_tab.is_none()
             && self.human_tabs.is_empty()
             && self.ai_tab_order.is_empty()
@@ -279,6 +287,10 @@ impl SshUiState {
             if let Some(next_key) = self.active_term_tab.clone() {
                 let _ = self.select_term_tab(&next_key);
             }
+        }
+        if self.human_tabs.is_empty() && self.ai_tab_order.is_empty() {
+            self.user_closed_tabs = true;
+            self.term_running = false;
         }
     }
 

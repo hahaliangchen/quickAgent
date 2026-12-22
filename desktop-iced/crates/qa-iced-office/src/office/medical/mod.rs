@@ -88,6 +88,11 @@ fn view_top_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     let active_vp = snap.and_then(|s| s.viewports.get(s.active_viewport));
     let active_preset = active_vp.map(|v| v.window_preset.as_str()).unwrap_or("");
     let active_lut = active_vp.map(|v| v.lut.as_str()).unwrap_or("grayscale");
+    let active_contrast = active_vp.map(|v| v.contrast).unwrap_or(1.0);
+    let active_gamma = active_vp.map(|v| v.gamma).unwrap_or(1.0);
+    let active_sharpen = active_vp.map(|v| v.sharpen).unwrap_or(0.0);
+    let black_bg_on = active_vp.map(|v| v.black_bg_lock).unwrap_or(true);
+    let enhance_on = active_contrast > 1.05 || active_gamma > 1.05 || active_sharpen > 0.1;
     let sync_on = snap.map(|s| s.sync_scroll).unwrap_or(true);
     let mask_on = snap.map(|s| s.mask_identity).unwrap_or(false);
 
@@ -170,7 +175,37 @@ fn view_top_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             p,
             Message::Medical(MedicalMessage::SetLut(next_lut.into())),
         ),
+        pill_btn(
+            "病灶增强",
+            enhance_on,
+            p,
+            Message::Medical(MedicalMessage::TransformAction(json!({"toggle_lesion_enhance": true}))),
+        ),
+        pill_btn(
+            "对比-",
+            false,
+            p,
+            Message::Medical(MedicalMessage::TransformAction(json!({"delta_contrast": -0.15}))),
+        ),
+        pill_btn(
+            format!("对比 {:.0}%", active_contrast * 100.0),
+            (active_contrast - 1.0).abs() > 0.05,
+            p,
+            Message::Medical(MedicalMessage::TransformAction(json!({"delta_contrast": 0.15}))),
+        ),
+        pill_btn(
+            "黑底锁定",
+            black_bg_on,
+            p,
+            Message::Medical(MedicalMessage::TransformAction(json!({"toggle_black_bg_lock": true}))),
+        ),
         space::horizontal(),
+        pill_btn(
+            "PS 精修标注",
+            false,
+            p,
+            Message::Medical(MedicalMessage::SendToDesignStudio),
+        ),
         pill_btn("撤销", false, p, Message::Medical(MedicalMessage::Undo)),
         pill_btn("重做", false, p, Message::Medical(MedicalMessage::Redo)),
     ]
@@ -302,53 +337,81 @@ fn view_left_rail<'a>(
         for series in &study.series {
             let selected = active_sid == Some(series.series_id.as_str());
             let bg = if selected { p.brand_soft } else { p.bg_tint_solid };
+            let thumb: Element<'a, Message> = if let Some(handle) =
+                st.series_thumbs.get(&series.series_id)
+            {
+                container(
+                    iced::widget::image(handle.clone())
+                        .width(Length::Fixed(42.0))
+                        .height(Length::Fixed(42.0))
+                        .content_fit(iced::ContentFit::Cover),
+                )
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_| flat_surface(Color::from_rgb8(6, 9, 13), 6.0.into()))
+                .into()
+            } else {
+                container(
+                    text(series.modality.clone())
+                        .size(10.5)
+                        .font(bold_font())
+                        .color(Color::from_rgb8(167, 243, 208)),
+                )
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_| flat_surface(Color::from_rgb8(13, 18, 26), 6.0.into()))
+                .into()
+            };
+            let info_col = column![
+                row![
+                    container(
+                        text(series.modality.clone())
+                            .size(9.8)
+                            .font(bold_font())
+                            .color(brand_deep),
+                    )
+                    .padding([1, 5])
+                    .style(move |_| flat_surface(p.brand_soft, 4.0.into())),
+                    text(series.series_id.clone())
+                        .size(10.8)
+                        .font(mono_font())
+                        .color(ink1),
+                    space::horizontal(),
+                    text(format!("{} 层", series.slice_count))
+                        .size(10.2)
+                        .font(mono_font())
+                        .color(ink3),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                text(series.description.clone())
+                    .size(10.8)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink2),
+                text(format!(
+                    "{}×{} · {:.2}mm",
+                    series.cols, series.rows, series.pixel_spacing[0],
+                ))
+                .size(9.8)
+                .font(mono_font())
+                .color(ink3),
+            ]
+            .spacing(2)
+            .width(Length::Fill);
+
             let card = button(
-                column![
-                    row![
-                        container(
-                            text(series.modality.clone())
-                                .size(10.0)
-                                .font(bold_font())
-                                .color(brand_deep),
-                        )
-                        .padding([1, 5])
-                        .style(move |_| flat_surface(p.brand_soft, 4.0.into())),
-                        text(series.series_id.clone())
-                            .size(11.0)
-                            .font(mono_font())
-                            .color(ink1),
-                        space::horizontal(),
-                        text(format!("{} 层", series.slice_count))
-                            .size(10.5)
-                            .font(mono_font())
-                            .color(ink3),
-                    ]
-                    .spacing(6)
+                row![thumb, info_col]
+                    .spacing(8)
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
-                    text(series.description.clone())
-                        .size(11.2)
-                        .shaping(text::Shaping::Advanced)
-                        .color(ink2),
-                    text(format!(
-                        "{}×{} · {:.2}mm{}",
-                        series.cols,
-                        series.rows,
-                        series.pixel_spacing[0],
-                        series
-                            .slice_thickness
-                            .map(|t| format!(" · 层厚 {t:.2}mm"))
-                            .unwrap_or_default()
-                    ))
-                    .size(10.0)
-                    .font(mono_font())
-                    .color(ink3),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
             )
             .width(Length::Fill)
-            .padding(Padding::from([7, 8]))
+            .padding(Padding::from([6, 7]))
             .style(flat_button(bg, p.bg_tint_hover, ink1, 8.0.into()))
             .on_press(Message::Medical(MedicalMessage::LoadSeries {
                 viewport: snap.active_viewport,
@@ -588,6 +651,9 @@ fn view_radiology_stage<'a>(
         .into()
     } else {
         let tools = [
+            MedicalToolMode::WindowLevel,
+            MedicalToolMode::Freehand,
+            MedicalToolMode::FreehandCircle,
             MedicalToolMode::Probe,
             MedicalToolMode::Crosshair,
             MedicalToolMode::Ruler,
@@ -605,6 +671,25 @@ fn view_radiology_stage<'a>(
                 p,
                 Message::Medical(MedicalMessage::SetTool(t)),
             ));
+        }
+        if matches!(
+            st.active_tool,
+            MedicalToolMode::Freehand | MedicalToolMode::FreehandCircle
+        ) {
+            r = r.push(text("|").size(11.0).color(ink3));
+            for (hex, lbl) in [
+                ("#f43f5e", "红"),
+                ("#facc15", "黄"),
+                ("#34d399", "绿"),
+                ("#38bdf8", "青"),
+            ] {
+                r = r.push(pill_btn(
+                    lbl,
+                    st.markup_color.eq_ignore_ascii_case(hex),
+                    p,
+                    Message::Medical(MedicalMessage::SetMarkupColor(hex.to_string())),
+                ));
+            }
         }
         r.push(text("|").size(11.0).color(ink3))
             .push(pill_btn("旋转90°", false, p, Message::Medical(MedicalMessage::TransformAction(json!({"rotate_delta": 90})))))
@@ -671,7 +756,7 @@ fn view_radiology_stage<'a>(
                 pr.x, pr.y, pr.hu, pr.unit, pr.physical_mm[0], pr.physical_mm[1], pr.physical_mm[2]
             )
         })
-        .unwrap_or_else(|| "滚轮切层 · 点击图像测量 HU / 标尺 / ROI".to_string());
+        .unwrap_or_else(|| "滚轮切层 · 右键拖拽调窗宽窗位 · 中键平移 · 点击测量 HU/标尺/ROI".to_string());
 
     let status_bar = container(
         row![

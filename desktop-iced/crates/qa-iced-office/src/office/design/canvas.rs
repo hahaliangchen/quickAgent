@@ -99,6 +99,7 @@ enum DragMode {
         is_work_path: bool,
         index: usize,
         handle: BezierHandleKind,
+        moved: bool,
     },
     SegmentBend {
         id: String,
@@ -456,6 +457,39 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         Some(canvas::Action::capture())
                     }
                     DesignTool::DirectSelect => {
+                        // Direct Select (white arrow) also edits anchors/handles on active pen_draft or work_path!
+                        if !self.state.pen_draft.is_empty()
+                            && let Some((idx, handle)) = hit_bezier_points_screen(
+                                &self.state.pen_draft,
+                                pos,
+                                |p| self.doc_to_screen(p, ab, scale),
+                                true,
+                            )
+                        {
+                            interaction.drag = Some(DragMode::PenDraftDrag {
+                                is_work_path: false,
+                                index: idx,
+                                handle,
+                                moved: false,
+                            });
+                            return Some(canvas::Action::capture());
+                        }
+                        if let Some((wpts, _)) = &self.state.work_path
+                            && let Some((idx, handle)) = hit_bezier_points_screen(
+                                wpts,
+                                pos,
+                                |p| self.doc_to_screen(p, ab, scale),
+                                true,
+                            )
+                        {
+                            interaction.drag = Some(DragMode::PenDraftDrag {
+                                is_work_path: true,
+                                index: idx,
+                                handle,
+                                moved: false,
+                            });
+                            return Some(canvas::Action::capture());
+                        }
                         if let Some(sel) = self.state.selected_node()
                             && !sel.locked
                         {
@@ -556,6 +590,7 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                                     is_work_path: false,
                                     index: idx,
                                     handle,
+                                    moved: false,
                                 });
                                 return Some(canvas::Action::capture());
                             }
@@ -571,6 +606,7 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                                     is_work_path: true,
                                     index: idx,
                                     handle,
+                                    moved: false,
                                 });
                                 return Some(canvas::Action::capture());
                             }
@@ -1105,7 +1141,9 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         *cur_doc = constrain_shape_end(*tool, *start_doc, doc_pt, interaction.shift_held);
                         Some(canvas::Action::request_redraw().and_capture())
                     }
-                    DragMode::PenDraftDrag { is_work_path, index, handle } => {
+                    DragMode::PenDraftDrag { is_work_path, index, handle, moved } => {
+                        let first_move = !*moved;
+                        *moved = true;
                         let target_pos = if interaction.shift_held && *handle != BezierHandleKind::Anchor {
                             let anchor = if *is_work_path {
                                 self.state.work_path.as_ref().and_then(|(p, _)| p.get(*index)).map(|pt| pt.anchor)
@@ -1124,6 +1162,7 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                                     handle: *handle,
                                     pos: target_pos,
                                     break_tangent: interaction.alt_held,
+                                    commit_undo: first_move,
                                 },
                             ))
                             .and_capture(),
