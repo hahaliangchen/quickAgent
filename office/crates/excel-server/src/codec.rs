@@ -1,6 +1,6 @@
 use crate::{
-    formula::{recalculate, refresh_display},
-    model::{Cell, Sheet, Style, Value, Workbook},
+    formula::{recalculate, refresh_display, shift_shared},
+    model::{Cell, Coord, Sheet, Style, Value, Workbook},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,10 +20,25 @@ const MAX_EXPANDED: u64 = 192 * 1024 * 1024;
 
 fn open(bytes: &[u8]) -> Result<x::Spreadsheet> {
     ensure!(bytes.len() <= MAX_FILE, "workbook exceeds 32 MiB");
-    let archive = ZipArchive::new(Cursor::new(bytes)).context("not a valid .xlsx ZIP")?;
-    let expanded = archive.decompressed_size().context("missing ZIP sizes")?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("not a valid .xlsx ZIP")?;
+    ensure!(archive.len() <= 4096, "workbook expands beyond allowed size");
+    let expanded = match archive.decompressed_size() {
+        Some(n) => n,
+        None => {
+            let mut sum = 0u128;
+            for i in 0..archive.len() {
+                let entry = archive.by_index_raw(i).context("invalid ZIP entry")?;
+                sum = sum.saturating_add(u128::from(entry.size()));
+                ensure!(
+                    sum <= u128::from(MAX_EXPANDED),
+                    "workbook expands beyond allowed size"
+                );
+            }
+            sum
+        }
+    };
     ensure!(
-        archive.len() <= 4096 && expanded <= u128::from(MAX_EXPANDED),
+        expanded <= u128::from(MAX_EXPANDED),
         "workbook expands beyond allowed size"
     );
     std::panic::catch_unwind(|| x::reader::xlsx::read_reader(Cursor::new(bytes), true))
@@ -408,22 +423,67 @@ fn repair_ooxml_values(bytes: &[u8], sheets: &mut [Sheet]) -> Result<()> {
     for (path, sheet) in sheet_paths(bytes)?.into_iter().zip(sheets) {
         let xml = xml_part(&mut archive, &path)?;
         let mut r = Reader::from_reader(xml.as_slice());
-        let mut pending = None;
+        let mut current_addr: Option<String> = None;
+        let mut cell_type: Option<String> = None;
+        let mut shared_masters: BTreeMap<String, (Coord, String)> = BTreeMap::new();
         loop {
             match r.read_event()? {
                 Event::Start(e) if e.local_name().as_ref() == b"c" => {
-                    pending = attr(&e, b"r")
-                        .zip(attr(&e, b"t"))
-                        .filter(|(_, t)| matches!(t.as_str(), "e" | "inlineStr"));
+                    current_addr = attr(&e, b"r");
+                    cell_type = attr(&e, b"t");
+                }
+                Event::Start(e)
+                    if e.local_name().as_ref() == b"f"
+                        && attr(&e, b"t").as_deref() == Some("shared") =>
+                {
+                    let si = attr(&e, b"si");
+                    let raw_body = r.read_text(e.name())?;
+                    let body = quick_xml::escape::unescape(&raw_body)?.into_owned();
+                    if let (Some(si_key), Some(addr)) = (si, current_addr.as_deref())
+                        && let Ok(coord) = Coord::parse(addr)
+                    {
+                        if !body.is_empty() {
+                            shared_masters.insert(si_key, (coord, body));
+                        } else if let Some((base, master)) = shared_masters.get(&si_key) {
+                            let shifted = shift_shared(
+                                master,
+                                i64::from(coord.row) - i64::from(base.row),
+                                i64::from(coord.col) - i64::from(base.col),
+                            );
+                            if let Some(c) = sheet.cells.get_mut(addr) {
+                                c.formula = Some(shifted.clone());
+                                c.raw = format!("={shifted}");
+                            }
+                        }
+                    }
+                }
+                Event::Empty(e)
+                    if e.local_name().as_ref() == b"f"
+                        && attr(&e, b"t").as_deref() == Some("shared") =>
+                {
+                    if let (Some(si_key), Some(addr)) = (attr(&e, b"si"), current_addr.as_deref())
+                        && let Ok(coord) = Coord::parse(addr)
+                        && let Some((base, master)) = shared_masters.get(&si_key)
+                    {
+                        let shifted = shift_shared(
+                            master,
+                            i64::from(coord.row) - i64::from(base.row),
+                            i64::from(coord.col) - i64::from(base.col),
+                        );
+                        if let Some(c) = sheet.cells.get_mut(addr) {
+                            c.formula = Some(shifted.clone());
+                            c.raw = format!("={shifted}");
+                        }
+                    }
                 }
                 Event::Start(e)
                     if e.local_name().as_ref() == b"v"
-                        && pending.as_ref().is_some_and(|(_, t)| t == "e") =>
+                        && cell_type.as_deref() == Some("e") =>
                 {
                     let raw = r.read_text(e.name())?;
                     let value = quick_xml::escape::unescape(&raw)?.into_owned();
-                    if let Some((a, _)) = pending.take()
-                        && let Some(c) = sheet.cells.get_mut(&a)
+                    if let Some(a) = current_addr.as_deref()
+                        && let Some(c) = sheet.cells.get_mut(a)
                     {
                         c.error = true;
                         if c.formula.is_none() {
@@ -435,7 +495,7 @@ fn repair_ooxml_values(bytes: &[u8], sheets: &mut [Sheet]) -> Result<()> {
                 }
                 Event::Start(e)
                     if e.local_name().as_ref() == b"is"
-                        && pending.as_ref().is_some_and(|(_, t)| t == "inlineStr") =>
+                        && cell_type.as_deref() == Some("inlineStr") =>
                 {
                     let end = e.name();
                     let mut text = String::new();
@@ -453,8 +513,8 @@ fn repair_ooxml_values(bytes: &[u8], sheets: &mut [Sheet]) -> Result<()> {
                             _ => {}
                         }
                     }
-                    if let Some((a, _)) = pending.take()
-                        && let Some(c) = sheet.cells.get_mut(&a)
+                    if let Some(a) = current_addr.as_deref()
+                        && let Some(c) = sheet.cells.get_mut(a)
                     {
                         c.error = false;
                         c.raw = text.clone();
@@ -462,7 +522,10 @@ fn repair_ooxml_values(bytes: &[u8], sheets: &mut [Sheet]) -> Result<()> {
                         refresh_display(c);
                     }
                 }
-                Event::End(e) if e.local_name().as_ref() == b"c" => pending = None,
+                Event::End(e) if e.local_name().as_ref() == b"c" => {
+                    current_addr = None;
+                    cell_type = None;
+                }
                 Event::Eof => break,
                 _ => {}
             }

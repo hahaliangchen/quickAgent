@@ -435,7 +435,15 @@ fn call(name: &str, root: &str, mut args: Value) -> Result<Value> {
                             .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>();
-                json!({"sheet":s.name,"rows":rows,"columns":cols,"merges":s.merges.len(),"formulas":s.cells.values().filter(|c|c.formula.is_some()).count(),"preview":preview})
+                json!({
+                    "sheet": s.name,
+                    "rows": rows,
+                    "columns": cols,
+                    "merges": s.merges.len(),
+                    "merge_ranges": s.merges,
+                    "formulas": s.cells.values().filter(|c| c.formula.is_some()).count(),
+                    "preview": preview
+                })
             })
         }
         "excel__read_range" => {
@@ -443,14 +451,21 @@ fn call(name: &str, root: &str, mut args: Value) -> Result<Value> {
             let r = Range::parse(&a.range)?;
             let s = &wb.sheets[wb.sheet_index(&a.sheet)?];
             let width = u64::from(r.end.col - r.start.col + 1);
-            page(a.page, r.size(), |i| {
+            let overlapping_merges: Vec<&String> = s
+                .merges
+                .iter()
+                .filter(|m| Range::parse(m).is_ok_and(|mr| mr.overlaps(r)))
+                .collect();
+            let mut res = page(a.page, r.size(), |i| {
                 let pos = Coord {
                     row: r.start.row + (i / width) as u32,
                     col: r.start.col + (i % width) as u32,
                 }
                 .a1();
                 cell_json(&pos, s.cells.get(&pos))
-            })
+            })?;
+            res["merges"] = json!(overlapping_merges);
+            Ok(res)
         }
         "excel__search" => {
             let a: Search = parse(args)?;

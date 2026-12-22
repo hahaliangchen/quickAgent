@@ -117,6 +117,10 @@ fn page_operations_preserve_content_and_inherited_resources() {
     }
     let merged = saved(transform::merge(vec![doc(&bytes), doc(&bytes)]).unwrap());
     assert_eq!(merged.get_pages().len(), 6);
+    assert!(
+        inspect::inspect(&merged).outline.len() >= 2,
+        "merged PDF should keep outlines from all source documents"
+    );
     for p in 1..=6 {
         assert_eq!(text(&merged, p), text(&original, (p - 1) % 3 + 1));
     }
@@ -1033,4 +1037,55 @@ mod http {
         assert_eq!(focus["ok"], true);
         assert_eq!(focus["page"], 2);
     }
+}
+
+#[test]
+fn chinese_text_stamp_and_a0_auto_downsample() {
+    let mut pdf = doc(&sample());
+    annotate::add(
+        &mut pdf,
+        &[Annotation {
+            page: 1,
+            mark: Mark::Text {
+                at: [72.0, 680.0],
+                text: "工程复核通过：断面尺寸核对无误".into(),
+                size: 16.0,
+                color: None,
+            },
+        }],
+    )
+    .expect("Chinese text stamp should succeed");
+    let annotated = rust_pdf::save(pdf).unwrap();
+    let rendered = render::pages(&annotated, &[1], 72).unwrap();
+    assert!(rendered[0].1.starts_with(render::PNG_HEADER));
+
+    // Create an A0 engineering sheet (3370 x 2384 pt) and request 250 DPI -> should auto-downsample cleanly.
+    let mut a0 = lopdf::Document::with_version("1.5");
+    let pages_id = a0.new_object_id();
+    let content_id = a0.add_object(lopdf::Stream::new(lopdf::dictionary! {}, Vec::new()));
+    let page_id = a0.add_object(lopdf::dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 3370.into(), 2384.into()],
+        "Contents" => content_id,
+    });
+    a0.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(lopdf::dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let cat_id = a0.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    a0.trailer.set("Root", cat_id);
+    let a0_bytes = rust_pdf::save(a0).unwrap();
+    let mut tmp = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut tmp, &a0_bytes).unwrap();
+    std::io::Seek::rewind(&mut tmp).unwrap();
+    let pages = render::pages_from_file_detailed(&tmp, &[1], 250).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].dpi < 250 && pages[0].dpi >= 72);
+    assert_eq!(pages[0].downsampled_from, Some(250));
+    assert!(pages[0].png.starts_with(render::PNG_HEADER));
 }

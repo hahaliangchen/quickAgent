@@ -507,4 +507,102 @@ fn extended_excel_tools_fill_down_sort_search_replace_and_autofit() {
     // Auto-fit columns
     let fit = ok(rpc(ws.path(), "excel__auto_fit_columns", json!({"path": path, "sheet": "Sales"})));
     assert!(fit["columns_updated"].as_u64().unwrap() >= 4);
+
+}
+
+#[test]
+fn engineering_formulas_cached_preservation_and_merge_ranges_exposed() {
+    let mut w = Workbook::blank();
+    set(&mut w, 0, "A1", "类别");
+    set(&mut w, 0, "B1", "数量");
+    set(&mut w, 0, "C1", "单价");
+    set(&mut w, 0, "A2", "爆破");
+    set(&mut w, 0, "B2", "10");
+    set(&mut w, 0, "C2", "12.5");
+    set(&mut w, 0, "A3", "支护");
+    set(&mut w, 0, "B3", "20");
+    set(&mut w, 0, "C3", "100");
+    set(&mut w, 0, "D1", "=SUMPRODUCT(B2:B3,C2:C3)");
+    set(&mut w, 0, "D2", "=SUMIFS(C2:C3,A2:A3,\"爆破\")");
+    set(&mut w, 0, "D3", "=SUBTOTAL(9,B2:B3)");
+    set(&mut w, 0, "D4", "=ROUND(PI()*2,4)");
+    set(&mut w, 0, "D5", "=XLOOKUP(\"支护\",A2:A3,C2:C3,\"无\")");
+    set(&mut w, 0, "D6", "=IFNA(MATCH(\"缺\",A2:A3,0),99)");
+    // Simulate a workbook cell loaded from disk with an unsupported formula that already has a valid cache.
+    let mut exotic = Cell::from_raw("=EXOTIC_CUSTOM_FN(B2:B3)".into());
+    exotic.value = Value::Number(777.25);
+    exotic.display = "777.25".into();
+    exotic.error = false;
+    w.sheets[0].cells.insert("D7".into(), exotic);
+    w.sheets[0].merges.push("A1:C1".into());
+
+    recalculate(&mut w);
+    assert_eq!(text(&w, 0, "D1"), "2125");
+    assert_eq!(text(&w, 0, "D2"), "12.5");
+    assert_eq!(text(&w, 0, "D3"), "30");
+    assert_eq!(text(&w, 0, "D4"), "6.2832");
+    assert_eq!(text(&w, 0, "D5"), "100");
+    assert_eq!(text(&w, 0, "D6"), "99");
+    assert_eq!(text(&w, 0, "D7"), "777.25");
+    assert!(!w.sheets[0].cells["D7"].error);
+
+    let ws = tempfile::tempdir().unwrap();
+    let bytes = codec::encode(&w).unwrap();
+    std::fs::write(ws.path().join("eng.xlsx"), bytes).unwrap();
+    let inspected = ok(rpc(ws.path(), "excel__inspect", json!({"path":"eng.xlsx"})));
+    assert_eq!(inspected["items"][0]["merge_ranges"], json!(["A1:C1"]));
+    let range = ok(rpc(
+        ws.path(),
+        "excel__read_range",
+        json!({"path":"eng.xlsx","sheet":"Sheet1","range":"A1:C3"}),
+    ));
+    assert_eq!(range["merges"], json!(["A1:C1"]));
+
+    // Verify OOXML shared formula reference shifting & unary '+' referencing a text cell
+    let mut shared_wb = Workbook::blank();
+    shared_wb.sheets.push(Sheet {
+        name: "物探工程".into(),
+        ..Default::default()
+    });
+    set(&mut shared_wb, 1, "E2", "物探检测工程");
+    set(&mut shared_wb, 0, "A5", "2");
+    set(&mut shared_wb, 0, "A6", "=A5+1");
+    set(&mut shared_wb, 0, "A7", "=A6+1");
+    set(&mut shared_wb, 0, "A8", "=A7+1");
+    set(&mut shared_wb, 0, "B20", "=+物探工程!E2");
+    let raw_bytes = codec::encode(&shared_wb).unwrap();
+    // Rewrite sheet1.xml so A6..A8 use OOXML <f t="shared" ...> tags
+    let mut cursor = std::io::Cursor::new(raw_bytes);
+    let mut zin = zip::ZipArchive::new(&mut cursor).unwrap();
+    let mut buf = Vec::new();
+    {
+        let mut zout = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        for i in 0..zin.len() {
+            let mut f = zin.by_index(i).unwrap();
+            let name = f.name().to_owned();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut data).unwrap();
+            if name == "xl/worksheets/sheet1.xml" {
+                let s = String::from_utf8(data).unwrap()
+                    .replace("<f>A5+1</f>", "<f t=\"shared\" ref=\"A6:A8\" si=\"0\">A5+1</f>")
+                    .replace("<f>A6+1</f>", "<f t=\"shared\" si=\"0\"/>")
+                    .replace("<f>A7+1</f>", "<f t=\"shared\" si=\"0\"/>");
+                data = s.into_bytes();
+            }
+            zout.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zout, &data).unwrap();
+        }
+        zout.finish().unwrap();
+    }
+    let decoded = codec::decode(&buf).unwrap();
+    assert_eq!(decoded.sheets[0].cells["A7"].formula.as_deref(), Some("A6+1"));
+    assert_eq!(decoded.sheets[0].cells["A8"].formula.as_deref(), Some("A7+1"));
+    let re_encoded = codec::decode(&codec::encode(&decoded).unwrap()).unwrap();
+    assert_eq!(re_encoded.sheets[0].cells["A7"].value, Value::Number(4.0));
+    assert_eq!(re_encoded.sheets[0].cells["A8"].value, Value::Number(5.0));
+    assert_eq!(
+        re_encoded.sheets[0].cells["B20"].value,
+        Value::Text("物探检测工程".into())
+    );
+    assert!(!re_encoded.sheets[0].cells["B20"].error);
 }

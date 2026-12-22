@@ -8,6 +8,7 @@ const DIV: &str = "#DIV/0!";
 const NUM: &str = "#NUM!";
 const NA: &str = "#N/A";
 const CIRC: &str = "#CIRC!";
+const UNSUPPORTED_FN: &str = "__UNSUPPORTED_FN__";
 const ERRORS: &[&str] = &[
     REF, VALUE, NAME, DIV, NUM, NA, CIRC, "#NULL!", "#SPILL!", "#CALC!",
 ];
@@ -304,6 +305,69 @@ fn parse(s: &str) -> Expr {
         Ok(result)
     })();
     result.unwrap_or_else(Expr::Error)
+}
+
+/// Shift relative cell references in a master shared formula by `(d_row, d_col)` offsets.
+/// Preserves `$` row/col anchors and skips function calls and sheet qualifiers.
+pub(crate) fn shift_shared(formula: &str, d_row: i64, d_col: i64) -> String {
+    if d_row == 0 && d_col == 0 {
+        return formula.to_owned();
+    }
+    let Ok(tokens) = lex(formula) else {
+        return formula.to_owned();
+    };
+    let mut patches = Vec::new();
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let explicit = matches!(tokens[i].token, Token::Word(_) | Token::Quoted(_))
+            && tokens[i + 1].token == Token::Op("!");
+        if explicit {
+            i += 2;
+        }
+        let Some(tok) = tokens.get(i) else {
+            break;
+        };
+        let Token::Word(raw) = &tok.token else {
+            i += 1;
+            continue;
+        };
+        if tokens
+            .get(i + 1)
+            .is_some_and(|t| t.token == Token::Op("("))
+        {
+            i += 1;
+            continue;
+        }
+        if let Ok(mut coord) = Coord::parse(raw) {
+            let dollar_col = raw.starts_with('$');
+            let dollar_row = raw.trim_start_matches('$').contains('$');
+            let new_col = if dollar_col {
+                i64::from(coord.col)
+            } else {
+                i64::from(coord.col) + d_col
+            };
+            let new_row = if dollar_row {
+                i64::from(coord.row)
+            } else {
+                i64::from(coord.row) + d_row
+            };
+            if (1..=i64::from(crate::model::COLS)).contains(&new_col)
+                && (1..=i64::from(crate::model::ROWS)).contains(&new_row)
+            {
+                coord.col = new_col as u32;
+                coord.row = new_row as u32;
+                patches.push((tok.start, tok.end, ref_text(raw, coord)));
+            } else {
+                patches.push((tok.start, tok.end, REF.into()));
+            }
+        }
+        i += 1;
+    }
+    let mut out = formula.to_owned();
+    for (a, b, v) in patches.into_iter().rev() {
+        out.replace_range(a..b, &v);
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -658,13 +722,19 @@ fn evaluate(x: &Expr, cx: &Context, s: usize) -> Calc<Arg> {
         Expr::Literal(v) => v.clone(),
         Expr::Error(e) => return Err(e),
         Expr::Ref(sheet, r) => return Ok(Arg::Area(cx.sheet(s, sheet)?, *r)),
-        Expr::Unary(op, x) => {
-            let x = num(&cell(x)?)?;
-            finite(match *op {
-                "-" => -x,
-                "%" => x / 100.,
-                _ => x,
-            })?
+        Expr::Unary(op, inner) => {
+            let val = cell(inner)?;
+            if *op == "+" && matches!(val, Value::Text(_)) && matches!(inner.as_ref(), Expr::Ref(..))
+            {
+                val
+            } else {
+                let x = num(&val)?;
+                finite(match *op {
+                    "-" => -x,
+                    "%" => x / 100.,
+                    _ => x,
+                })?
+            }
         }
         Expr::Binary(op, a, b) => {
             let (a, b) = (cell(a)?, cell(b)?);
@@ -721,6 +791,13 @@ fn call(name: &str, args: &[Expr], cx: &Context, s: usize) -> Calc<Value> {
         "IFERROR" => {
             len(2, 2)?;
             val(0).or_else(|_| val(1))
+        }
+        "IFNA" => {
+            len(2, 2)?;
+            match val(0) {
+                Err(NA) => val(1),
+                other => other,
+            }
         }
         "NOT" => {
             len(1, 1)?;
@@ -808,12 +885,13 @@ fn call(name: &str, args: &[Expr], cx: &Context, s: usize) -> Calc<Value> {
                 }
             })
         }
-        "COUNTIF" | "SUMIF" => {
+        "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
             len(2, if name == "COUNTIF" { 2 } else { 3 })?;
             let a = eval(0)?;
             let needle = val(1)?;
             let sum = if args.len() == 3 { eval(2)? } else { a.clone() };
             let mut result = 0.;
+            let mut matched = 0_u64;
             if let Arg::Area(sheet, range) = a {
                 if name == "COUNTIF" {
                     let mut represented = 0_u64;
@@ -838,24 +916,172 @@ fn call(name: &str, args: &[Expr], cx: &Context, s: usize) -> Calc<Value> {
                             && let Value::Number(n) = v?
                         {
                             result += n;
+                            matched += 1;
                         }
                     }
                 } else if a.get(cx, 0, 0).is_ok_and(|v| criterion(&v, &needle))
                     && let Value::Number(n) = sum.scalar(cx)?
                 {
                     result += n;
+                    matched += 1;
                 }
             } else if criterion(&a.scalar(cx)?, &needle) {
-                result = if name == "COUNTIF" {
-                    1.
-                } else {
-                    match sum.scalar(cx)? {
-                        Value::Number(n) => n,
-                        _ => 0.,
-                    }
-                };
+                if name == "COUNTIF" {
+                    result = 1.;
+                } else if let Value::Number(n) = sum.scalar(cx)? {
+                    result = n;
+                    matched = 1;
+                }
             }
-            finite(result)
+            if name == "AVERAGEIF" {
+                if matched == 0 {
+                    return Err(DIV);
+                }
+                finite(result / matched as f64)
+            } else {
+                finite(result)
+            }
+        }
+        "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" => {
+            let has_target = name != "COUNTIFS";
+            let min_args = if has_target { 3 } else { 2 };
+            if args.len() < min_args || (args.len() - usize::from(has_target)) % 2 != 0 {
+                return Err(VALUE);
+            }
+            let target = if has_target { Some(eval(0)?) } else { None };
+            let start = usize::from(has_target);
+            let mut pairs = Vec::new();
+            for i in (start..args.len()).step_by(2) {
+                pairs.push((eval(i)?, val(i + 1)?));
+            }
+            let dims = target
+                .as_ref()
+                .unwrap_or(&pairs[0].0)
+                .dimensions();
+            for (r, _) in &pairs {
+                if r.dimensions() != dims {
+                    return Err(VALUE);
+                }
+            }
+            let (rows, cols) = dims;
+            if u64::from(rows) * u64::from(cols) > crate::model::MAX_SELECTION {
+                return Err(VALUE);
+            }
+            let mut sum = 0.0;
+            let mut matched = 0_u64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut ok = true;
+                    for (area, needle) in &pairs {
+                        let v = area.get(cx, r, c)?;
+                        if !criterion(&v, needle) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(t_area) = &target {
+                            if let Value::Number(n) = t_area.get(cx, r, c)? {
+                                sum += n;
+                                matched += 1;
+                            }
+                        } else {
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            match name {
+                "COUNTIFS" => finite(matched as f64),
+                "SUMIFS" => finite(sum),
+                _ => {
+                    if matched == 0 {
+                        return Err(DIV);
+                    }
+                    finite(sum / matched as f64)
+                }
+            }
+        }
+        "SUMPRODUCT" => {
+            if args.is_empty() {
+                return Err(VALUE);
+            }
+            let mut areas = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                areas.push(eval(i)?);
+            }
+            let dims = areas[0].dimensions();
+            if areas.iter().any(|a| a.dimensions() != dims) {
+                return Err(VALUE);
+            }
+            let (rows, cols) = dims;
+            if u64::from(rows) * u64::from(cols) > crate::model::MAX_SELECTION {
+                return Err(VALUE);
+            }
+            let mut total = 0.0;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut prod = 1.0;
+                    for a in &areas {
+                        let v = a.get(cx, r, c)?;
+                        let factor = match v {
+                            Value::Number(x) => x,
+                            Value::Bool(b) => f64::from(u8::from(b)),
+                            Value::Blank | Value::Text(_) => 0.0,
+                        };
+                        prod *= factor;
+                    }
+                    total += prod;
+                }
+            }
+            finite(total)
+        }
+        "PRODUCT" => {
+            let mut prod = 1.0;
+            let mut any = false;
+            for i in 0..args.len() {
+                let a = eval(i)?;
+                for v in a.values(cx) {
+                    let v = v?;
+                    match v {
+                        Value::Number(x) => {
+                            prod *= x;
+                            any = true;
+                        }
+                        Value::Blank => {}
+                        _ if matches!(a, Arg::Scalar(_)) => {
+                            if let Ok(x) = num(&v) {
+                                prod *= x;
+                                any = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            finite(if any { prod } else { 0.0 })
+        }
+        "SUBTOTAL" => {
+            if args.len() < 2 {
+                return Err(VALUE);
+            }
+            let code = n(0)?.trunc() as i64;
+            let normalized = if (101..=111).contains(&code) {
+                code - 100
+            } else {
+                code
+            };
+            let target_fn = match normalized {
+                1 => "AVERAGE",
+                2 => "COUNT",
+                3 => "COUNTA",
+                4 => "MAX",
+                5 => "MIN",
+                6 => "PRODUCT",
+                9 => "SUM",
+                _ => return Err(UNSUPPORTED_FN),
+            };
+            call(target_fn, &args[1..], cx, s)
         }
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
             len(2, 2)?;
@@ -870,13 +1096,61 @@ fn call(name: &str, args: &[Expr], cx: &Context, s: usize) -> Calc<Value> {
                 } / f,
             )
         }
-        "ABS" | "INT" | "SQRT" => {
+        "ABS" | "INT" | "SQRT" | "SIN" | "COS" | "TAN" | "RADIANS" | "DEGREES" | "LN"
+        | "LOG10" | "EXP" => {
             len(1, 1)?;
             let a = n(0)?;
             finite(match name {
                 "ABS" => a.abs(),
                 "INT" => a.floor(),
-                _ => a.sqrt(),
+                "SQRT" => a.sqrt(),
+                "SIN" => a.sin(),
+                "COS" => a.cos(),
+                "TAN" => a.tan(),
+                "RADIANS" => a.to_radians(),
+                "DEGREES" => a.to_degrees(),
+                "LN" => {
+                    if a <= 0. {
+                        return Err(NUM);
+                    }
+                    a.ln()
+                }
+                "LOG10" => {
+                    if a <= 0. {
+                        return Err(NUM);
+                    }
+                    a.log10()
+                }
+                _ => a.exp(),
+            })
+        }
+        "PI" => {
+            len(0, 0)?;
+            Ok(Value::Number(std::f64::consts::PI))
+        }
+        "LOG" => {
+            len(1, 2)?;
+            let a = n(0)?;
+            let base = if args.len() == 2 { n(1)? } else { 10.0 };
+            if a <= 0. || base <= 0. || (base - 1.0).abs() < f64::EPSILON {
+                return Err(NUM);
+            }
+            finite(a.log(base))
+        }
+        "CEILING" | "FLOOR" => {
+            len(2, 2)?;
+            let (x, sig) = (n(0)?, n(1)?);
+            if sig == 0.0 {
+                return Ok(Value::Number(0.0));
+            }
+            if (x > 0.0 && sig < 0.0) || (x < 0.0 && sig > 0.0) {
+                return Err(NUM);
+            }
+            let q = x / sig;
+            finite(if name == "CEILING" {
+                q.ceil() * sig
+            } else {
+                q.floor() * sig
             })
         }
         "MOD" | "POWER" => {
@@ -1020,7 +1294,129 @@ fn call(name: &str, args: &[Expr], cx: &Context, s: usize) -> Calc<Value> {
                 a.get(cx, i, column)
             }
         }
-        _ => Err(NAME),
+        "HLOOKUP" => {
+            len(3, 4)?;
+            let needle = val(0)?;
+            let a = eval(1)?;
+            let (h, w) = a.dimensions();
+            let row_idx = idx(n(2)?)?;
+            if row_idx >= h {
+                return Err(REF);
+            }
+            let exact = args.len() == 4 && !truth(&val(3)?)?;
+            let mut best: Option<(u32, Value)> = None;
+            for col in 0..w {
+                let Ok(v) = a.get(cx, 0, col) else { continue };
+                if exact {
+                    if cmp(&v, &needle).is_eq()
+                        || matches!((&needle,&v),(Value::Text(p),Value::Text(t)) if p.contains(['*','?','~']) && matches_pattern(p,t))
+                    {
+                        best = Some((col, v));
+                        break;
+                    }
+                } else if !cmp(&v, &needle).is_gt()
+                    && best.as_ref().is_none_or(|(_, old)| !cmp(&v, old).is_lt())
+                {
+                    best = Some((col, v));
+                }
+            }
+            let (col, _) = best.ok_or(NA)?;
+            a.get(cx, row_idx, col)
+        }
+        "XLOOKUP" => {
+            len(3, 6)?;
+            let needle = val(0)?;
+            let lookup = eval(1)?;
+            let ret = eval(2)?;
+            let (lh, lw) = lookup.dimensions();
+            let (rh, rw) = ret.dimensions();
+            if lh > 1 && lw > 1 {
+                return Err(VALUE);
+            }
+            let horizontal = lh == 1 && lw > 1;
+            let count = if horizontal { lw } else { lh };
+            if (horizontal && rw != count) || (!horizontal && rh != count) {
+                return Err(VALUE);
+            }
+            let match_mode = if args.len() >= 5 && !matches!(val(4), Ok(Value::Blank)) {
+                n(4)?.trunc() as i32
+            } else {
+                0
+            };
+            let search_mode = if args.len() >= 6 && !matches!(val(5), Ok(Value::Blank)) {
+                n(5)?.trunc() as i32
+            } else {
+                1
+            };
+            let indices: Vec<u32> = if search_mode < 0 {
+                (0..count).rev().collect()
+            } else {
+                (0..count).collect()
+            };
+            let mut found: Option<u32> = None;
+            let mut best_val: Option<(u32, Value)> = None;
+            for i in indices {
+                let Ok(v) = (if horizontal {
+                    lookup.get(cx, 0, i)
+                } else {
+                    lookup.get(cx, i, 0)
+                }) else {
+                    continue;
+                };
+                match match_mode {
+                    0 => {
+                        if cmp(&v, &needle).is_eq() {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                    2 => {
+                        if cmp(&v, &needle).is_eq()
+                            || matches!((&needle, &v), (Value::Text(p), Value::Text(t)) if matches_pattern(p, t))
+                        {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                    -1 => {
+                        if cmp(&v, &needle).is_eq() {
+                            found = Some(i);
+                            break;
+                        }
+                        if cmp(&v, &needle).is_lt()
+                            && best_val.as_ref().is_none_or(|(_, old)| cmp(&v, old).is_gt())
+                        {
+                            best_val = Some((i, v));
+                        }
+                    }
+                    1 => {
+                        if cmp(&v, &needle).is_eq() {
+                            found = Some(i);
+                            break;
+                        }
+                        if cmp(&v, &needle).is_gt()
+                            && best_val.as_ref().is_none_or(|(_, old)| cmp(&v, old).is_lt())
+                        {
+                            best_val = Some((i, v));
+                        }
+                    }
+                    _ => return Err(VALUE),
+                }
+            }
+            let idx_found = found.or_else(|| best_val.map(|(i, _)| i));
+            if let Some(i) = idx_found {
+                if horizontal {
+                    ret.get(cx, 0, i)
+                } else {
+                    ret.get(cx, i, 0)
+                }
+            } else if args.len() >= 4 && !matches!(args[3], Expr::Literal(Value::Blank)) {
+                val(3)
+            } else {
+                Err(NA)
+            }
+        }
+        _ => Err(UNSUPPORTED_FN),
     }
 }
 
@@ -1046,8 +1442,8 @@ fn collect_refs(x: &Expr, out: &mut Vec<(Option<String>, Range)>) {
             for a in args {
                 collect_refs(a, out);
             }
-            // SUMIF uses the criteria area's shape from the top-left of sum_range.
-            if name == "SUMIF"
+            // SUMIF/AVERAGEIF uses the criteria area's shape from the top-left of sum_range.
+            if matches!(name.as_str(), "SUMIF" | "AVERAGEIF")
                 && let [Expr::Ref(_, criteria), _, Expr::Ref(sheet, sum)] = args.as_slice()
             {
                 out.push((sheet.clone(), sumif_extent(*criteria, sum.start)));
@@ -1176,8 +1572,23 @@ pub fn recalculate(wb: &mut Workbook) {
         }
     }
     while let Some(i) = queue.pop_front() {
-        let (key, _, exp) = &nodes[i];
-        let value = evaluate(exp, &cx, key.0).and_then(|v| v.scalar(&cx));
+        let (key, addr, exp) = &nodes[i];
+        let evaluated = evaluate(exp, &cx, key.0).and_then(|v| v.scalar(&cx));
+        let value = match evaluated {
+            Err(UNSUPPORTED_FN) => {
+                // Preserve existing valid cached values from disk for formulas using unsupported functions
+                // rather than clobbering them to #NAME? on unrelated edits.
+                if let Some(orig) = wb.sheets[key.0].cells.get(addr)
+                    && !orig.error
+                    && orig.value != Value::Blank
+                {
+                    Ok(orig.value.clone())
+                } else {
+                    Err(NAME)
+                }
+            }
+            other => other,
+        };
         cx.set(*key, value);
         for &n in &reverse[i] {
             if !cycle[n] {

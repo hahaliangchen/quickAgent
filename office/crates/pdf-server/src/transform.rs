@@ -113,6 +113,36 @@ pub fn split(doc: &mut Document, ranges: &str) -> Result<()> {
     modify(doc, &ops)
 }
 
+fn collect_top_outlines(doc: &Document) -> Vec<ObjectId> {
+    let mut items = Vec::new();
+    let outlines_dict = match doc
+        .catalog()
+        .ok()
+        .and_then(|cat| cat.get_deref(b"Outlines", doc).ok())
+        .and_then(|v| v.as_dict().ok())
+    {
+        Some(d) => d,
+        None => return items,
+    };
+    let mut link = outlines_dict
+        .get(b"First")
+        .ok()
+        .and_then(|v| v.as_reference().ok());
+    let mut seen = HashSet::new();
+    while let Some(id) = link {
+        if !seen.insert(id) {
+            break;
+        }
+        items.push(id);
+        link = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|d| d.get(b"Next").ok())
+            .and_then(|v| v.as_reference().ok());
+    }
+    items
+}
+
 pub fn merge(mut docs: Vec<Document>) -> Result<Document> {
     ensure!(docs.len() >= 2, "provide at least two PDFs to merge");
     let mut base = docs.remove(0);
@@ -120,17 +150,53 @@ pub fn merge(mut docs: Vec<Document>) -> Result<Document> {
     for &id in &ids {
         materialize(&mut base, id)?;
     }
+    let mut outline_items = collect_top_outlines(&base);
+    let mut appended_outlines = false;
     for mut doc in docs {
         if doc.version > base.version {
             base.version.clone_from(&doc.version);
         }
         doc.renumber_objects_with(base.max_id.checked_add(1).context("object ID overflow")?);
+        let extra_outlines = collect_top_outlines(&doc);
+        if !extra_outlines.is_empty() {
+            appended_outlines = true;
+            outline_items.extend(extra_outlines);
+        }
         for id in doc.get_pages().into_values() {
             materialize(&mut doc, id)?;
             ids.push(id);
         }
         base.max_id = doc.max_id;
         base.objects.extend(doc.objects);
+    }
+    if appended_outlines && !outline_items.is_empty() {
+        let outlines_root = base.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => Object::Reference(outline_items[0]),
+            "Last" => Object::Reference(*outline_items.last().unwrap()),
+            "Count" => outline_items.len() as i64,
+        });
+        for i in 0..outline_items.len() {
+            let id = outline_items[i];
+            if let Ok(dict) = base.get_dictionary_mut(id) {
+                dict.set("Parent", Object::Reference(outlines_root));
+                if i > 0 {
+                    dict.set("Prev", Object::Reference(outline_items[i - 1]));
+                } else {
+                    dict.remove(b"Prev");
+                }
+                if i + 1 < outline_items.len() {
+                    dict.set("Next", Object::Reference(outline_items[i + 1]));
+                } else {
+                    dict.remove(b"Next");
+                }
+            }
+        }
+        if let Ok(catalog_ref) = base.trailer.get(b"Root").and_then(Object::as_reference) {
+            if let Ok(cat) = base.get_dictionary_mut(catalog_ref) {
+                cat.set("Outlines", Object::Reference(outlines_root));
+            }
+        }
     }
     set_pages(&mut base, &ids)?;
     Ok(base)

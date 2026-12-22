@@ -8,11 +8,13 @@ name = "pdf-server"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 cap-fs-ext = "4"
 cap-std = "4"
+fontdb.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 libc = "0.2"

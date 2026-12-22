@@ -63,7 +63,25 @@ pub fn pages(pdf: &[u8], selected: &[u32], dpi: u32) -> Result<Vec<(u32, Vec<u8>
     pages_from_file(&file, selected, dpi)
 }
 
+pub struct RenderedPage {
+    pub page: u32,
+    pub png: Vec<u8>,
+    pub dpi: u32,
+    pub downsampled_from: Option<u32>,
+}
+
 pub fn pages_from_file(file: &File, selected: &[u32], dpi: u32) -> Result<Vec<(u32, Vec<u8>)>> {
+    Ok(pages_from_file_detailed(file, selected, dpi)?
+        .into_iter()
+        .map(|p| (p.page, p.png))
+        .collect())
+}
+
+pub fn pages_from_file_detailed(
+    file: &File,
+    selected: &[u32],
+    dpi: u32,
+) -> Result<Vec<RenderedPage>> {
     ensure!(
         (1..=6).contains(&selected.len()),
         "render requires 1–6 pages"
@@ -89,6 +107,10 @@ pub fn pages_from_file(file: &File, selected: &[u32], dpi: u32) -> Result<Vec<(u
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut result = Vec::new();
     let mut total_pixels = 0.0;
+    const MAX_DIM: f64 = 12_000.0;
+    const MAX_PAGE_PIXELS: f64 = 30_000_000.0;
+    const MAX_TOTAL_PIXELS: f64 = 60_000_000.0;
+
     for &n in selected {
         let page = n.to_string();
         let bounds = ["-f", &page, "-l", &page];
@@ -110,11 +132,10 @@ pub fn pages_from_file(file: &File, selected: &[u32], dpi: u32) -> Result<Vec<(u
             let mut fields = line.split_whitespace();
             (fields.next()? == "Page" && fields.next()? == page).then_some(())
         };
-        let crop = data
-            .lines()
-            .find_map(|line| {
+        let parse_box = |label: &str| {
+            data.lines().find_map(|line| {
                 target(line)?;
-                let (_, coords) = line.split_once("CropBox:")?;
+                let (_, coords) = line.split_once(label)?;
                 let mut v = coords.split_whitespace().map(str::parse::<f64>);
                 Some((
                     v.next()?.ok()?,
@@ -123,25 +144,63 @@ pub fn pages_from_file(file: &File, selected: &[u32], dpi: u32) -> Result<Vec<(u
                     v.next()?.ok()?,
                 ))
             })
+        };
+        let crop = parse_box("CropBox:")
+            .or_else(|| parse_box("MediaBox:"))
             .context("cannot determine PDF page bounds")?;
-        let scale = f64::from(dpi) / 72.0;
-        let w = ((crop.2 - crop.0).abs() * scale).ceil();
-        let h = ((crop.3 - crop.1).abs() * scale).ceil();
+        let w_pt = (crop.2 - crop.0).abs();
+        let h_pt = (crop.3 - crop.1).abs();
+        ensure!(w_pt > 0.0 && h_pt > 0.0, "invalid PDF page bounds");
+
+        let remaining_budget = (MAX_TOTAL_PIXELS - total_pixels).max(0.0);
+        let page_pixel_budget = MAX_PAGE_PIXELS.min(remaining_budget);
+        ensure!(
+            page_pixel_budget >= 10_000.0,
+            "rendered pages exceed total pixel budget"
+        );
+
+        let scale_req = f64::from(dpi) / 72.0;
+        let w_req = (w_pt * scale_req).ceil();
+        let h_req = (h_pt * scale_req).ceil();
+        let (effective_dpi, downsampled_from) = if w_req <= MAX_DIM
+            && h_req <= MAX_DIM
+            && w_req * h_req <= page_pixel_budget
+        {
+            (dpi, None)
+        } else {
+            let dpi_by_w = (MAX_DIM - 4.0) * 72.0 / w_pt;
+            let dpi_by_h = (MAX_DIM - 4.0) * 72.0 / h_pt;
+            let dpi_by_area = ((page_pixel_budget * 0.96) / (w_pt * h_pt)).sqrt() * 72.0;
+            let safe_dpi = f64::from(dpi)
+                .min(dpi_by_w)
+                .min(dpi_by_h)
+                .min(dpi_by_area)
+                .floor() as u32;
+            ensure!(
+                safe_dpi >= 18,
+                "page is too large to render even after downsampling"
+            );
+            (safe_dpi, Some(dpi))
+        };
+
+        let scale = f64::from(effective_dpi) / 72.0;
+        let w = (w_pt * scale).ceil();
+        let h = (h_pt * scale).ceil();
         total_pixels += w * h;
         ensure!(
             w > 0.0
                 && h > 0.0
-                && w <= 12_000.0
-                && h <= 12_000.0
-                && w * h <= 30_000_000.0
-                && total_pixels <= 60_000_000.0,
+                && w <= MAX_DIM
+                && h <= MAX_DIM
+                && w * h <= MAX_PAGE_PIXELS
+                && total_pixels <= MAX_TOTAL_PIXELS,
             "page is too large to render at this dpi"
         );
         let prefix = private.path().join("page");
         let mut cmd = Command::new("pdftoppm");
         cmd.args(["-png", "-cropbox", "-singlefile"])
             .args(bounds)
-            .args(["-r", &dpi.to_string()])
+            .args(["-r", &effective_dpi.to_string()])
             .stdout(Stdio::null());
         input(&mut cmd, file, &copy)?;
         cmd.arg(&prefix);
@@ -157,7 +216,12 @@ pub fn pages_from_file(file: &File, selected: &[u32], dpi: u32) -> Result<Vec<(u
             png.starts_with(PNG_HEADER),
             "pdftoppm did not produce a PNG"
         );
-        result.push((n, png));
+        result.push(RenderedPage {
+            page: n,
+            png,
+            dpi: effective_dpi,
+            downsampled_from,
+        });
     }
     Ok(result)
 }
