@@ -16,7 +16,7 @@ struct HubModuleSpec {
     formats: &'static str,
 }
 
-const HUB_MODULES: [HubModuleSpec; 8] = [
+const HUB_MODULES: [HubModuleSpec; 9] = [
     HubModuleSpec {
         slot_id: "word",
         title: "Word 文档",
@@ -64,6 +64,12 @@ const HUB_MODULES: [HubModuleSpec; 8] = [
         title: "医学工作台",
         subtitle: "纯 Rust DICOM 16-bit HU 阅片、MPR/MIP/3D 容积、毫米测距与隐私脱敏",
         formats: ".dcm / DICOM",
+    },
+    HubModuleSpec {
+        slot_id: "nes",
+        title: "红白机游戏机",
+        subtitle: "纯 Rust 60 FPS 复古主机、8-bit 音效、即时存档与手机 2P 联机手柄",
+        formats: ".nes / .zip",
     },
 ];
 

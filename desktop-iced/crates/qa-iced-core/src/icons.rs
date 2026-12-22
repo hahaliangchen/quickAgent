@@ -173,6 +173,7 @@ static STUDIO_PDF_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/pdf.
 static STUDIO_DATABASE_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/database.png");
 static STUDIO_DESIGN_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/design.png");
 static STUDIO_MEDICAL_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/medical.png");
+static STUDIO_NES_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/nes.png");
 
 /// Decode an embedded HD RGBA PNG, area-downsample in premultiplied space to `dst_px`,
 /// restore straight RGBA, and bleed transparent neighbor RGB so GPU bilinear sampling has zero fringe.
@@ -1661,6 +1662,8 @@ fn studio_png_bytes(slot_id: &str) -> Option<&'static [u8]> {
         Some(STUDIO_DESIGN_PNG)
     } else if lower == "medical" || lower == "dicom" || lower == "dcm" {
         Some(STUDIO_MEDICAL_PNG)
+    } else if lower == "nes" || lower == "fc" || lower == "famicom" || lower == "retro" {
+        Some(STUDIO_NES_PNG)
     } else {
         None
     }

@@ -117,6 +117,8 @@ pub enum MedicalMessage {
     Exit,
     RefreshState,
     StateLoaded(Result<MedicalSnapshot, String>),
+    ActionLoaded(Result<MedicalSnapshot, String>),
+    ClearError,
     ViewportImageLoaded(usize, u64, Result<Vec<u8>, String>),
     SeriesThumbLoaded(String, Result<Vec<u8>, String>),
     LoadDemo,

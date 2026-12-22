@@ -51,6 +51,7 @@ pub enum Message {
     Ppt(PptMessage),
     Design(DesignMessage),
     Medical(MedicalMessage),
+    Nes(NesMessage),
     SetOfficeFilter(String),
     SetOfficeSearch(String),
     TasksRefreshed(Vec<TaskItem>),

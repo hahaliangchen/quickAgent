@@ -7,6 +7,7 @@ pub(crate) mod desktop;
 pub mod git;
 pub(crate) mod headless_ui;
 pub(crate) mod medical;
+pub(crate) mod nes;
 #[cfg(feature = "experimental-smart-search")]
 pub mod smart_search;
 pub(crate) mod ssh;
@@ -44,7 +45,7 @@ pub(crate) async fn scoped_plugin<F: Future>(task: String, approved: bool, actio
 
 #[allow(unused_mut)]
 pub fn packages() -> anyhow::Result<Vec<crate::server::skill_packages::Package>> {
-    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?, medical::package()?];
+    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?, medical::package()?, nes::package()?];
     if let Some(hooks) = crate::plugin_host::design_plugin_hooks() {
         roster.push((hooks.package)()?);
     }

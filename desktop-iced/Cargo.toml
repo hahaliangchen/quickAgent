@@ -105,6 +105,12 @@ opt-level = 2
 [profile.dev.package.qa-plugin-medical]
 opt-level = 3
 
+[profile.dev.package.qa-plugin-nes]
+opt-level = 3
+
+[profile.dev.package.tetanes-core]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

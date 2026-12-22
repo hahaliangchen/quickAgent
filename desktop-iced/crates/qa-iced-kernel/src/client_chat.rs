@@ -1602,6 +1602,7 @@ impl KernelClient {
                                     "db" | "sqlite" | "sqlite3" => "database",
                                     "svg" | "qdesign" => "design",
                                     "dcm" => "medical",
+                                    "nes" => "nes",
                                     _ => "",
                                 }
                                 .to_owned()

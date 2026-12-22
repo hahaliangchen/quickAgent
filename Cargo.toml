@@ -12,6 +12,7 @@ members = [
     "crates/qa-code-index",
     "crates/qa-plugin-design",
     "crates/qa-plugin-medical",
+    "crates/qa-plugin-nes",
     "crates/qa-plugin-ssh",
 ]
 exclude = ["desktop-iced"]
@@ -21,6 +22,12 @@ resolver = "3"
 debug = "line-tables-only"
 
 [profile.dev.package.qa-plugin-medical]
+opt-level = 3
+
+[profile.dev.package.qa-plugin-nes]
+opt-level = 3
+
+[profile.dev.package.tetanes-core]
 opt-level = 3
 
 [features]
@@ -83,6 +90,7 @@ tempfile = "3"
 qa-agent-vm = { path = "crates/qa-agent-vm" }
 qa-code-index = { path = "crates/qa-code-index" }
 qa-plugin-medical = { path = "crates/qa-plugin-medical" }
+qa-plugin-nes = { path = "crates/qa-plugin-nes" }
 qa-plugin-ssh = { path = "crates/qa-plugin-ssh" }
 
 [dev-dependencies]

@@ -932,6 +932,7 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         ActiveDock::Markdown => markdown_context(&app.markdown_studio),
         ActiveDock::Design => design_context(&app.design_studio),
         ActiveDock::Medical => medical_context(&app.medical_studio),
+        ActiveDock::Nes => nes_context(&app.nes_studio),
         _ => return None,
     };
 
@@ -939,6 +940,31 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         None
     } else {
         Some(ctx)
+    }
+}
+
+fn nes_context(st: &crate::state::NesStudioState) -> StudioContextTag {
+    let snap = &st.snapshot;
+    if !snap.loaded {
+        return StudioContextTag {
+            id: "nes:empty".into(),
+            badge: "红白机游戏机".into(),
+            detail: "未插入卡带".into(),
+            prompt_text: "当前处于纯 Rust 红白机游戏机（尚未插入卡带）。可调用 `nes__load_demo` 载入内置自制 2P 演示卡带，或 `nes__load_rom` 载入用户本地 .nes 卡带。".into(),
+        };
+    }
+    StudioContextTag {
+        id: format!("nes:{}:{}", snap.rom_name, snap.paused),
+        badge: "红白机游戏机".into(),
+        detail: format!(
+            "{} · {}",
+            snap.rom_name,
+            if snap.paused { "已暂停" } else { "运行中" }
+        ),
+        prompt_text: format!(
+            "当前红白机正在运行「{}」（帧数 {}，滤镜 {}，2P远程 {}）。可调用 `nes__press` 作为 2P 协玩按键，或 `nes__save_state` / `nes__set_options` 控制主机。",
+            snap.rom_name, snap.frame_count, snap.filter, snap.remote_p2_count
+        ),
     }
 }
 

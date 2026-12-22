@@ -2,8 +2,8 @@
 
 use crate::QuickAgentApp;
 use crate::kernel::{
-    MedicalSnapshot, pick_local_file_dialog_with_filter, pick_local_folder_dialog_with_title,
-    strip_verbatim_prefix,
+    MedicalSnapshot, clean_http_error_message, pick_local_file_dialog_with_filter,
+    pick_local_folder_dialog_with_title, sanitize_user_input_path, strip_verbatim_prefix,
 };
 use crate::state::{ActiveDock, MedicalMessage, MedicalToolMode, Message};
 use iced::Task;
@@ -43,94 +43,14 @@ impl QuickAgentApp {
                 )
             }
             MedicalMessage::StateLoaded(res) => {
-                self.state.medical_studio.loading = false;
-                match res {
-                    Ok(snap) => {
-                        let rev = snap.revision;
-                        let visible = snap.visible_viewport_count();
-                        let loaded_indices: Vec<usize> = (0..visible)
-                            .filter(|&i| {
-                                snap.viewports
-                                    .get(i)
-                                    .and_then(|v| v.series_id.as_ref())
-                                    .is_some()
-                            })
-                            .collect();
-                        let show_tags = self.state.medical_studio.show_tags_drawer;
-                        let series_ids: Vec<String> = snap
-                            .studies
-                            .iter()
-                            .flat_map(|st| st.series.iter().map(|s| s.series_id.clone()))
-                            .collect();
-                        let root_changed = self
-                            .state
-                            .medical_studio
-                            .snapshot
-                            .as_ref()
-                            .and_then(|old| old.loaded_root.as_deref())
-                            != snap.loaded_root.as_deref();
-                        if root_changed {
-                            self.state.medical_studio.series_thumbs.clear();
-                        }
-                        self.state.medical_studio.snapshot = Some(snap);
-                        self.state.medical_studio.error = None;
-
-                        let mut tasks = Vec::new();
-                        if let Some(client) = self.state.client.clone() {
-                            for sid in series_ids {
-                                if !self.state.medical_studio.series_thumbs.contains_key(&sid) {
-                                    let c = client.clone();
-                                    let sid_req = sid.clone();
-                                    tasks.push(Task::perform(
-                                        async move {
-                                            tokio::task::spawn_blocking(move || {
-                                                c.medical_series_thumbnail(&sid_req)
-                                                    .map_err(|e| e.to_string())
-                                            })
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()))
-                                        },
-                                        move |res| {
-                                            Message::Medical(MedicalMessage::SeriesThumbLoaded(
-                                                sid, res,
-                                            ))
-                                        },
-                                    ));
-                                }
-                            }
-                            for idx in loaded_indices {
-                                if self.state.medical_studio.viewport_revs[idx] != rev
-                                    || self.state.medical_studio.viewport_images[idx].is_none()
-                                {
-                                    let c = client.clone();
-                                    tasks.push(Task::perform(
-                                        async move {
-                                            tokio::task::spawn_blocking(move || {
-                                                c.medical_viewport_image(idx, 512, 512)
-                                                    .map_err(|e| e.to_string())
-                                            })
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()))
-                                        },
-                                        move |img_res| {
-                                            Message::Medical(MedicalMessage::ViewportImageLoaded(
-                                                idx, rev, img_res,
-                                            ))
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        if show_tags {
-                            tasks.push(self.fetch_medical_tags());
-                        }
-                        Task::batch(tasks)
-                    }
-                    Err(err) => {
-                        self.state.medical_studio.error = Some(err);
-                        Task::none()
-                    }
-                }
+                self.handle_medical_state_loaded(res, false)
+            }
+            MedicalMessage::ActionLoaded(res) => {
+                self.handle_medical_state_loaded(res, true)
+            }
+            MedicalMessage::ClearError => {
+                self.state.medical_studio.error = None;
+                Task::none()
             }
             MedicalMessage::ViewportImageLoaded(idx, rev, res) => {
                 if idx < 4 {
@@ -158,17 +78,22 @@ impl QuickAgentApp {
             }
             MedicalMessage::PathInputChanged(val) => {
                 self.state.medical_studio.path_input = val;
+                self.state.medical_studio.error = None;
                 Task::none()
             }
             MedicalMessage::OpenPath => {
-                let raw = self.state.medical_studio.path_input.trim().to_string();
-                if raw.is_empty() {
-                    self.state.medical_studio.error = Some("请先输入或选择 DICOM 文件/目录路径".into());
-                    return Task::none();
+                let cleaned = sanitize_user_input_path(&self.state.medical_studio.path_input);
+                if cleaned.is_empty() {
+                    let msg = "请先输入或选择 DICOM 文件、.zip 影像压缩包或病例目录路径".to_string();
+                    self.state.medical_studio.error = Some(msg.clone());
+                    return self.notify_toast(msg, true);
                 }
-                let cleaned = strip_verbatim_prefix(&raw);
+                if cleaned != self.state.medical_studio.path_input {
+                    self.state.medical_studio.path_input = cleaned.clone();
+                }
                 self.state.medical_studio.pending_points.clear();
-                self.state.medical_studio.status = Some("正在解析 DICOM 影像…".into());
+                self.state.medical_studio.error = None;
+                self.state.medical_studio.status = Some(format!("正在解析并载入：{cleaned} …"));
                 self.run_medical_action(json!({ "action": "open_study", "path": cleaned }))
             }
             MedicalMessage::PickFolder => Task::perform(
@@ -715,10 +640,118 @@ impl QuickAgentApp {
         }
     }
 
+    fn handle_medical_state_loaded(
+        &mut self,
+        res: Result<MedicalSnapshot, String>,
+        from_user_action: bool,
+    ) -> Task<Message> {
+        self.state.medical_studio.loading = false;
+        self.state.medical_studio.status = None;
+        match res {
+            Ok(snap) => {
+                let rev = snap.revision;
+                let has_studies = !snap.studies.is_empty();
+                let visible = snap.visible_viewport_count();
+                let loaded_indices: Vec<usize> = (0..visible)
+                    .filter(|&i| {
+                        snap.viewports
+                            .get(i)
+                            .and_then(|v| v.series_id.as_ref())
+                            .is_some()
+                    })
+                    .collect();
+                let show_tags = self.state.medical_studio.show_tags_drawer;
+                let series_ids: Vec<String> = snap
+                    .studies
+                    .iter()
+                    .flat_map(|st| st.series.iter().map(|s| s.series_id.clone()))
+                    .collect();
+                let root_changed = self
+                    .state
+                    .medical_studio
+                    .snapshot
+                    .as_ref()
+                    .and_then(|old| old.loaded_root.as_deref())
+                    != snap.loaded_root.as_deref();
+                if root_changed {
+                    self.state.medical_studio.series_thumbs.clear();
+                }
+                self.state.medical_studio.snapshot = Some(snap);
+                if from_user_action || has_studies {
+                    self.state.medical_studio.error = None;
+                }
+
+                let mut tasks = Vec::new();
+                if let Some(client) = self.state.client.clone() {
+                    for sid in series_ids {
+                        if !self.state.medical_studio.series_thumbs.contains_key(&sid) {
+                            let c = client.clone();
+                            let sid_req = sid.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        c.medical_series_thumbnail(&sid_req)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()))
+                                },
+                                move |res| {
+                                    Message::Medical(MedicalMessage::SeriesThumbLoaded(sid, res))
+                                },
+                            ));
+                        }
+                    }
+                    for idx in loaded_indices {
+                        if self.state.medical_studio.viewport_revs[idx] != rev
+                            || self.state.medical_studio.viewport_images[idx].is_none()
+                        {
+                            let c = client.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        c.medical_viewport_image(idx, 512, 512)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()))
+                                },
+                                move |img_res| {
+                                    Message::Medical(MedicalMessage::ViewportImageLoaded(
+                                        idx, rev, img_res,
+                                    ))
+                                },
+                            ));
+                        }
+                    }
+                }
+                if show_tags {
+                    tasks.push(self.fetch_medical_tags());
+                }
+                Task::batch(tasks)
+            }
+            Err(err) => {
+                let clean = clean_http_error_message(&err);
+                self.state.medical_studio.error = Some(clean.clone());
+                if from_user_action {
+                    self.notify_toast(format!("打开或操作失败：{clean}"), true)
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
     fn run_medical_action(&mut self, payload: Value) -> Task<Message> {
         let Some(client) = self.state.client.clone() else {
-            return Task::none();
+            let msg = "本地内核尚未连接完成，请稍候 1~2 秒后再点击打开".to_string();
+            self.state.medical_studio.loading = false;
+            self.state.medical_studio.status = None;
+            self.state.medical_studio.error = Some(msg.clone());
+            return self.notify_toast(msg, true);
         };
+        self.state.medical_studio.loading = true;
+        self.state.medical_studio.error = None;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || -> Result<MedicalSnapshot, String> {
@@ -728,7 +761,7 @@ impl QuickAgentApp {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))
             },
-            |res| Message::Medical(MedicalMessage::StateLoaded(res)),
+            |res| Message::Medical(MedicalMessage::ActionLoaded(res)),
         )
     }
 

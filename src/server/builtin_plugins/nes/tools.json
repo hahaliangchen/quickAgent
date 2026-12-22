@@ -1,0 +1,77 @@
+[
+  {
+    "name": "nes__status",
+    "description": "Get the current state of the built-in NES/Famicom console (loaded ROM, running/paused, filter, speed, save slots, connected 1P/2P peers).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nes__load_demo",
+    "description": "Insert and boot the built-in original 6502 2-player interactive NES demo cartridge.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nes__load_rom",
+    "description": "Insert and boot a local user-provided .nes or .zip NES cartridge file.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "Local path to a .nes or .zip cartridge file" }
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nes__press",
+    "description": "Press and hold one or more NES controller buttons for Player 1 or Player 2 for N frames (great for AI co-op play).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "player": { "type": "integer", "enum": [1, 2], "default": 2 },
+        "buttons": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["a", "b", "select", "start", "up", "down", "left", "right", "turbo_a", "turbo_b"] }
+        },
+        "frames": { "type": "integer", "minimum": 1, "maximum": 240, "default": 12 }
+      },
+      "required": ["buttons"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nes__save_state",
+    "description": "Save or load an instant NES emulator save-state slot (0..3).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "op": { "type": "string", "enum": ["save", "load"] },
+        "slot": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 }
+      },
+      "required": ["op"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nes__set_options",
+    "description": "Control pause/reset/mute/NTSC CRT filter/emulation speed on the built-in NES console.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paused": { "type": "boolean" },
+        "reset": { "type": "boolean" },
+        "muted": { "type": "boolean" },
+        "filter": { "type": "string", "enum": ["pixellate", "ntsc"] },
+        "speed": { "type": "number", "minimum": 0.5, "maximum": 2.0 }
+      },
+      "additionalProperties": false
+    }
+  }
+]

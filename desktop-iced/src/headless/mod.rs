@@ -470,7 +470,8 @@ pub(super) fn parse_dock(raw: &str) -> Result<ActiveDock> {
         "ppt" | "pptx" => Ok(ActiveDock::Ppt),
         "design" | "svg" | "vector" => Ok(ActiveDock::Design),
         "medical" | "dicom" | "dcm" => Ok(ActiveDock::Medical),
-        other => bail!("unknown dock `{other}` (expected home|workbench|git|ssh|office|plugins|design|medical)"),
+        "nes" | "fc" | "famicom" => Ok(ActiveDock::Nes),
+        other => bail!("unknown dock `{other}` (expected home|workbench|git|ssh|office|plugins|design|medical|nes)"),
     }
 }
 

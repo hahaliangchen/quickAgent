@@ -25,6 +25,7 @@ use self::viewport::{lut_cn, view_viewport_cell};
 pub fn view_medical_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     let st = &app.medical_studio;
     let top_bar = view_top_bar(app, p);
+    let has_study = st.snapshot.as_ref().is_some_and(|s| !s.studies.is_empty());
     let body: Element<'a, Message> = match st.snapshot.as_ref().filter(|s| !s.studies.is_empty()) {
         Some(snap) => {
             let left = view_left_rail(app, snap, p);
@@ -38,16 +39,90 @@ pub fn view_medical_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, M
         None => view_empty_welcome(app, p),
     };
 
+    let mut root_col = column![top_bar].spacing(8).width(Length::Fill).height(Length::Fill);
+    if has_study {
+        if let Some(err) = st.error.as_deref() {
+            root_col = root_col.push(view_error_banner(err, p));
+        } else if st.loading {
+            let note = st.status.as_deref().unwrap_or("正在解析 DICOM 影像，请稍候…");
+            root_col = root_col.push(view_loading_banner(note, p));
+        }
+    }
+    root_col = root_col.push(body);
+
+    container(root_col)
+        .padding(Padding::from([10, 14]))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| flat_surface(p.bg_paper, 0.0.into()))
+        .into()
+}
+
+fn view_error_banner<'a>(err: &'a str, p: Palette) -> Element<'a, Message> {
+    let red = Color::from_rgb8(220, 38, 38);
+    let bg = Color::from_rgba8(239, 68, 68, 0.10);
+    let border_col = Color::from_rgba8(239, 68, 68, 0.30);
     container(
-        column![top_bar, body]
-            .spacing(8)
-            .width(Length::Fill)
-            .height(Length::Fill),
+        row![
+            column![
+                text("打不开？原因如下：")
+                    .size(12.0)
+                    .font(bold_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(red),
+                text(err)
+                    .size(12.0)
+                    .line_height(1.45)
+                    .shaping(text::Shaping::Advanced)
+                    .color(rgba(p.ink_1)),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            button(
+                text("关闭")
+                    .size(11.0)
+                    .font(semibold_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(red),
+            )
+            .padding([4, 10])
+            .style(flat_button(
+                Color::from_rgba8(239, 68, 68, 0.14),
+                Color::from_rgba8(239, 68, 68, 0.22),
+                red,
+                7.0.into(),
+            ))
+            .on_press(Message::Medical(MedicalMessage::ClearError)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     )
     .padding(Padding::from([10, 14]))
     .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| flat_surface(p.bg_paper, 0.0.into()))
+    .style(move |_| container::Style {
+        background: Some(bg.into()),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn view_loading_banner<'a>(msg: &'a str, p: Palette) -> Element<'a, Message> {
+    let brand_deep = rgba(p.brand_deep);
+    container(
+        text(msg)
+            .size(12.0)
+            .font(semibold_font())
+            .shaping(text::Shaping::Advanced)
+            .color(brand_deep),
+    )
+    .padding(Padding::from([8, 14]))
+    .style(move |_| flat_surface(p.brand_soft, 9.0.into()))
     .into()
 }
 
@@ -233,10 +308,14 @@ fn view_empty_welcome<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messag
             .size(12.5)
             .padding([8, 10])
             .style(borderless_input(p)),
-        leaf_primary_btn("打开路径", p, Message::Medical(MedicalMessage::OpenPath)),
+        leaf_primary_btn(
+            if st.loading { "解析中…" } else { "打开路径" },
+            p,
+            Message::Medical(MedicalMessage::OpenPath),
+        ),
     ]
     .spacing(8)
-    .width(Length::Fixed(480.0))
+    .width(Length::Fixed(520.0))
     .align_y(Alignment::Center);
 
     let mut content = column![
@@ -264,12 +343,16 @@ fn view_empty_welcome<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messag
     .spacing(14)
     .align_x(Alignment::Center);
 
+    if st.loading {
+        let note = st.status.as_deref().unwrap_or("正在解析 DICOM 影像，请稍候…");
+        content = content.push(
+            container(view_loading_banner(note, p)).width(Length::Fixed(520.0)),
+        );
+    }
+
     if let Some(err) = st.error.as_deref() {
         content = content.push(
-            text(err)
-                .size(12.0)
-                .shaping(text::Shaping::Advanced)
-                .color(Color::from_rgb8(220, 38, 38)),
+            container(view_error_banner(err, p)).width(Length::Fixed(540.0)),
         );
     }
 

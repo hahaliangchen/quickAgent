@@ -188,6 +188,17 @@ impl QuickAgentApp {
                         Task::batch([t1, t2])
                     }
                     ("medical", _) => self.update(Message::Medical(MedicalMessage::Enter(None))),
+                    ("nes", "demo") => {
+                        let t1 = self.update(Message::Nes(NesMessage::Enter(None)));
+                        let t2 = self.update(Message::Nes(NesMessage::LoadDemo));
+                        Task::batch([t1, t2])
+                    }
+                    ("nes", "pick_rom") => {
+                        let t1 = self.update(Message::Nes(NesMessage::Enter(None)));
+                        let t2 = self.update(Message::Nes(NesMessage::PickRom));
+                        Task::batch([t1, t2])
+                    }
+                    ("nes", _) => self.update(Message::Nes(NesMessage::Enter(None))),
                     _ => Task::none(),
                 }
             }
@@ -318,6 +329,11 @@ impl QuickAgentApp {
                         (!abs_path.trim().is_empty()).then_some(abs_path),
                     )));
                 }
+                if slot_id == "nes" {
+                    return self.update(Message::Nes(NesMessage::Enter(
+                        (!abs_path.trim().is_empty()).then_some(abs_path),
+                    )));
+                }
                 let Some(client) = self.state.client.as_ref() else {
                     // Offline fallback: still open via OS default app if file exists locally
                     if Path::new(&abs_path).is_file() {
@@ -418,6 +434,7 @@ impl QuickAgentApp {
                         "md" | "markdown" => "markdown",
                         "db" | "sqlite" | "sqlite3" => "database",
                         "svg" | "qdesign" => "design",
+                        "nes" => "nes",
                         _ => "markdown",
                     }
                     .to_string();

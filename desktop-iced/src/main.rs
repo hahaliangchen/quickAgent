@@ -242,6 +242,7 @@ impl QuickAgentApp {
             ppt_studio: PptStudioState::default(),
             design_studio: DesignStudioState::default(),
             medical_studio: MedicalStudioState::default(),
+            nes_studio: NesStudioState::default(),
             external_studio_context: None,
             dismissed_external_studio_ctx: None,
 
@@ -612,6 +613,63 @@ impl QuickAgentApp {
         Some(Message::Design(msg))
     }
 
+    fn nes_key_event(event: &Event, status: event::Status) -> Option<Message> {
+        if status != event::Status::Ignored {
+            return None;
+        }
+        let (key, pressed) = match event {
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if !modifiers.command() && !modifiers.alt() =>
+            {
+                (key, true)
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => (key, false),
+            _ => return None,
+        };
+        if pressed {
+            match key {
+                Key::Named(Named::F5) => return Some(Message::Nes(NesMessage::SaveSlot(0))),
+                Key::Named(Named::F8) => return Some(Message::Nes(NesMessage::LoadSlot(0))),
+                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
+                    return Some(Message::Nes(NesMessage::TogglePause));
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("m") => {
+                    return Some(Message::Nes(NesMessage::ToggleMute));
+                }
+                _ => {}
+            }
+        }
+        let mapped: Option<(u8, u16)> = match key {
+            // 1P: WASD + J(B) / K(A) + U(TurboB) / I(TurboA) + Enter(Start) + Shift/V(Select)
+            Key::Character(c) if c.eq_ignore_ascii_case("w") => Some((1, NES_BTN_UP)),
+            Key::Character(c) if c.eq_ignore_ascii_case("s") => Some((1, NES_BTN_DOWN)),
+            Key::Character(c) if c.eq_ignore_ascii_case("a") => Some((1, NES_BTN_LEFT)),
+            Key::Character(c) if c.eq_ignore_ascii_case("d") => Some((1, NES_BTN_RIGHT)),
+            Key::Character(c) if c.eq_ignore_ascii_case("j") => Some((1, NES_BTN_B)),
+            Key::Character(c) if c.eq_ignore_ascii_case("k") => Some((1, NES_BTN_A)),
+            Key::Character(c) if c.eq_ignore_ascii_case("u") => Some((1, NES_BTN_TURBO_B)),
+            Key::Character(c) if c.eq_ignore_ascii_case("i") => Some((1, NES_BTN_TURBO_A)),
+            Key::Character(c) if c.eq_ignore_ascii_case("v") => Some((1, NES_BTN_SELECT)),
+            Key::Named(Named::Enter | Named::Space) => Some((1, NES_BTN_START)),
+            Key::Named(Named::Shift) => Some((1, NES_BTN_SELECT)),
+            // 2P local keyboard: Arrow keys + , (B) / . (A)
+            Key::Named(Named::ArrowUp) => Some((2, NES_BTN_UP)),
+            Key::Named(Named::ArrowDown) => Some((2, NES_BTN_DOWN)),
+            Key::Named(Named::ArrowLeft) => Some((2, NES_BTN_LEFT)),
+            Key::Named(Named::ArrowRight) => Some((2, NES_BTN_RIGHT)),
+            Key::Character(c) if c.as_str() == "," => Some((2, NES_BTN_B)),
+            Key::Character(c) if c.as_str() == "." => Some((2, NES_BTN_A)),
+            _ => None,
+        };
+        mapped.map(|(player, bit)| {
+            Message::Nes(NesMessage::KeyInput {
+                player,
+                bit,
+                pressed,
+            })
+        })
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let win_and_keys = event::listen_with(|ev, _status, _id| match ev {
             Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowRescaled(scale)),
@@ -773,6 +831,17 @@ impl QuickAgentApp {
                     .map(|_| Message::Medical(MedicalMessage::CineTick)),
             );
         }
+        if self.state.active_dock == ActiveDock::Nes {
+            subscriptions.push(event::listen_with(|ev, status, _id| {
+                Self::nes_key_event(&ev, status)
+            }));
+            if self.state.nes_studio.snapshot.loaded && !self.state.nes_studio.snapshot.paused {
+                subscriptions.push(
+                    time::every(Duration::from_millis(16))
+                        .map(|_| Message::Nes(NesMessage::FrameTick)),
+                );
+            }
+        }
         if self.state.resizing_side.is_some() {
             let drag_sub = event::listen_with(|ev, _status, _id| Self::panel_drag_event(&ev));
             subscriptions.push(drag_sub);
@@ -828,6 +897,7 @@ impl QuickAgentApp {
             ActiveDock::Ppt => views::office::view_ppt_studio(&self.state, p),
             ActiveDock::Design => views::office::view_design_studio(&self.state, p),
             ActiveDock::Medical => views::office::view_medical_studio(&self.state, p),
+            ActiveDock::Nes => views::office::view_nes_studio(&self.state, p),
         };
 
         let make_resizer = |side: ResizeSide| views::panel_resizer(&self.state, side, p);

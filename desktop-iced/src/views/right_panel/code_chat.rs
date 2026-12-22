@@ -38,6 +38,7 @@ pub fn view_code_chat_launcher<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
         ActiveDock::Markdown => Some("Markdown"),
         ActiveDock::Design => Some("绘图"),
         ActiveDock::Medical => Some("医学工作台"),
+        ActiveDock::Nes => Some("红白机游戏机"),
         _ => None,
     };
     let badge = badge.map(str::to_owned).or_else(|| app.active_studio_context().map(|ctx| ctx.badge));

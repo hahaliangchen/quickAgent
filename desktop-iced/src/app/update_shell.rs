@@ -856,6 +856,7 @@ impl QuickAgentApp {
                     ActiveDock::Ppt => self.update(Message::Ppt(PptMessage::RefreshFiles)),
                     ActiveDock::Design => self.update(Message::Design(DesignMessage::RefreshFiles)),
                     ActiveDock::Medical => self.update(Message::Medical(MedicalMessage::RefreshState)),
+                    ActiveDock::Nes => self.update(Message::Nes(NesMessage::RefreshState)),
                     _ => Task::none(),
                 }
             }

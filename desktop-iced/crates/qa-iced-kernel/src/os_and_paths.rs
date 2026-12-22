@@ -942,6 +942,91 @@ pub fn open_path_in_os(path: &std::path::Path) -> Result<()> {
     }
 }
 
+/// Sanitize a user-pasted filesystem path across Windows / macOS / Linux:
+/// - Strips hidden Unicode bidi/BOM control characters (e.g. `\u{202a}` inserted by Windows File Properties)
+/// - Strips surrounding whitespace and matching quotes (`"C:\..."` from Windows "Copy as path")
+/// - Decodes `file:///...` URIs (including `%20` and Windows `/C:/...`)
+/// - Strips Windows `\\?\` verbatim prefixes
+pub fn sanitize_user_input_path(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{feff}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect();
+    let mut s = filtered.trim().to_string();
+    loop {
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            s = s[1..s.len() - 1].trim().to_string();
+        } else {
+            break;
+        }
+    }
+    if let Some(rest) = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("FILE:///"))
+    {
+        let decoded = urlencoding::decode(rest)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| rest.to_string());
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            s = decoded;
+        } else {
+            s = format!("/{decoded}");
+        }
+    }
+    strip_verbatim_prefix(s.trim())
+}
+
+/// Strip noisy HTTP status prefixes (`400 Bad Request::...`) so user-facing error banners stay readable.
+pub fn clean_http_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once("::") {
+        let p = prefix.trim();
+        if p.len() >= 3 && p.as_bytes()[0..3].iter().all(|b| b.is_ascii_digit()) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[test]
+fn sanitize_user_input_path_handles_windows_quotes_bidi_and_uri() {
+    assert_eq!(
+        sanitize_user_input_path("\u{202a}\"C:\\Users\\anql\\Desktop\\1213062208\"\u{202c}"),
+        r"C:\Users\anql\Desktop\1213062208"
+    );
+    assert_eq!(
+        sanitize_user_input_path(r"\\?\C:\Users\anql\Desktop\case"),
+        r"C:\Users\anql\Desktop\case"
+    );
+    assert_eq!(
+        sanitize_user_input_path("file:///C:/Users/anql/Desktop/my%20case"),
+        "C:/Users/anql/Desktop/my case"
+    );
+    assert_eq!(
+        sanitize_user_input_path("  '/home/user/study.dcm'  "),
+        "/home/user/study.dcm"
+    );
+    assert_eq!(
+        clean_http_error_message("400 Bad Request::路径不存在：C:/foo"),
+        "路径不存在：C:/foo"
+    );
+}
+
 /// Minimal O(N) contiguous line-range diff patch helper.
 #[allow(dead_code)]
 #[derive(Serialize)]

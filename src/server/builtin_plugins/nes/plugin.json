@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "nes",
+  "library": "nes",
+  "title": "红白机游戏机",
+  "enabled_by_default": true,
+  "skill": "SKILL.md",
+  "tools": [
+    "nes__status",
+    "nes__load_demo",
+    "nes__load_rom",
+    "nes__press",
+    "nes__save_state",
+    "nes__set_options"
+  ]
+}

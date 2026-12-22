@@ -290,6 +290,36 @@ fn meta_for_slot(slot_id: &str) -> StudioHomeMeta {
                 },
             ],
         },
+        "nes" => StudioHomeMeta {
+            title: "红白机游戏机",
+            subtitle: "纯 Rust 60 FPS NES/FC 模拟器 · 8-bit 音效、即时存档与手机 2P 联机",
+            formats: ".nes / .zip",
+            primary_cta: "启动演示卡带",
+            primary_template: "demo",
+            cards: &[
+                QuickCreateCard {
+                    template_key: "demo",
+                    title: "自制 2P 演示卡带",
+                    desc: "纯 6502 原创双人互动卡带，零外部文件即刻开玩",
+                    badge: "演示",
+                    primary: true,
+                },
+                QuickCreateCard {
+                    template_key: "pick_rom",
+                    title: "插入本地 .nes 卡带",
+                    desc: "支持 .nes 与 .zip（兼容 MMC1/MMC3/UxROM 等主流卡带）",
+                    badge: ".nes",
+                    primary: false,
+                },
+                QuickCreateCard {
+                    template_key: "enter",
+                    title: "进入游戏机主机",
+                    desc: "打开红白机主界面，获取手机 2P 联机手柄链接",
+                    badge: "主机",
+                    primary: false,
+                },
+            ],
+        },
         _ => StudioHomeMeta {
             title: "创作应用",
             subtitle: "快速新建或打开最近文档",

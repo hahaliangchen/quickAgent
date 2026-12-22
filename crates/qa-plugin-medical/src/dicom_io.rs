@@ -425,9 +425,9 @@ fn maybe_extract_zip(path: &Path) -> Result<PathBuf> {
 
     fs::create_dir_all(&cache_dir)?;
     let file = fs::File::open(path)
-        .with_context(|| format!("failed to open zip archive {}", clean_path_display(path)))?;
+        .with_context(|| format!("无法打开 ZIP 压缩包 {}", clean_path_display(path)))?;
     let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("invalid zip archive {}", clean_path_display(path)))?;
+        .with_context(|| format!("无法解析 ZIP 压缩包 {}（文件可能损坏或不是标准 ZIP 格式）", clean_path_display(path)))?;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -449,16 +449,121 @@ fn maybe_extract_zip(path: &Path) -> Result<PathBuf> {
     Ok(cache_dir)
 }
 
+/// Sanitize user-supplied paths defensively across Windows / macOS / Linux:
+/// strips hidden Unicode bidi/BOM marks (e.g. `\u{202a}`), outer quotes, `file:///` URIs, and `\\?\`.
+pub fn sanitize_input_path(raw: &Path) -> PathBuf {
+    let text = raw.to_string_lossy();
+    let filtered: String = text
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{feff}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect();
+    let mut s = filtered.trim().to_string();
+    loop {
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            s = s[1..s.len() - 1].trim().to_string();
+        } else {
+            break;
+        }
+    }
+    if let Some(rest) = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("FILE:///"))
+    {
+        let decoded = rest.replace("%20", " ");
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            s = decoded;
+        } else {
+            s = format!("/{decoded}");
+        }
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    PathBuf::from(s.trim())
+}
+
+/// Summarize what non-DICOM files exist under a directory so users immediately understand why open failed.
+fn inspect_directory_diagnostics(root: &Path, depth: usize, total: &mut usize, zips: &mut Vec<String>, samples: &mut Vec<String>) {
+    if depth > 4 || *total >= 500 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|de| de.path())).collect();
+    entries.sort();
+    for entry in entries {
+        let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.is_dir() {
+            inspect_directory_diagnostics(&entry, depth + 1, total, zips, samples);
+        } else {
+            *total += 1;
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".zip") && zips.len() < 3 {
+                zips.push(name.to_string());
+            }
+            if samples.len() < 4 {
+                samples.push(name.to_string());
+            }
+        }
+    }
+}
+
 /// Load a single `.dcm` file, `.zip` DICOM archive, or directory tree into grouped, spatially sorted studies and series.
-pub fn load_path(root: &Path) -> Result<LoadedCollection> {
+pub fn load_path(raw_root: &Path) -> Result<LoadedCollection> {
+    let root_buf = sanitize_input_path(raw_root);
+    let root = root_buf.as_path();
+    let display = clean_path_display(root);
+    if display.trim().is_empty() {
+        bail!("路径为空，请输入有效的 DICOM 文件、.zip 影像压缩包或病例目录路径");
+    }
     if !root.exists() {
-        bail!("path does not exist: {}", clean_path_display(root));
+        bail!("路径不存在：{display}（请检查路径是否拼写正确、是否多了多余字符，或文件是否已被移动/删除）");
     }
     let scan_root = maybe_extract_zip(root)?;
     let mut files = Vec::new();
-    collect_dicom_files(&scan_root, &mut files, 0)?;
+    collect_dicom_files(&scan_root, &mut files, 0)
+        .with_context(|| format!("无法读取路径 {display}（可能是权限不足或路径不可访问）"))?;
     if files.is_empty() {
-        bail!("no DICOM files found under {}", clean_path_display(root));
+        if root.is_dir() {
+            let mut total = 0usize;
+            let mut zips = Vec::new();
+            let mut samples = Vec::new();
+            inspect_directory_diagnostics(root, 0, &mut total, &mut zips, &mut samples);
+            if !zips.is_empty() {
+                bail!(
+                    "目录 {display} 中未直接找到 DICOM 影像，但发现了压缩包（{}）；请点击「选择 .dcm / .zip 文件」直接打开压缩包，或先解压后再打开目录",
+                    zips.join("、")
+                );
+            }
+            if total == 0 {
+                bail!("目录 {display} 是空文件夹，未找到任何 DICOM 影像文件");
+            }
+            bail!(
+                "目录 {display} 中未找到 DICOM 影像文件（共扫描 {total} 个文件，如 {}；当前支持 .dcm / .dicom / .ima、标准 DICM 无后缀影像及 .zip 压缩包）",
+                samples.join("、")
+            );
+        }
+        bail!(
+            "文件 {display} 中未找到有效的 DICOM 影像（当前支持 .dcm / .dicom / .ima、标准 DICM 无后缀影像及 .zip 压缩包）"
+        );
     }
 
     let decoded_results: Vec<(PathBuf, Result<Vec<DecodedSlice>>)> = files
@@ -469,6 +574,7 @@ pub fn load_path(root: &Path) -> Result<LoadedCollection> {
         })
         .collect();
 
+    let total_candidates = decoded_results.len();
     let mut by_series: BTreeMap<(String, i32, String), Vec<DecodedSlice>> = BTreeMap::new();
     let mut decode_errors = Vec::new();
     for (file, res) in decoded_results {
@@ -484,8 +590,12 @@ pub fn load_path(root: &Path) -> Result<LoadedCollection> {
                 }
             }
             Err(err) => {
-                if decode_errors.len() < 5 {
-                    decode_errors.push(format!("{}: {err}", clean_path_display(&file)));
+                if decode_errors.len() < 3 {
+                    let fname = file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown");
+                    decode_errors.push(format!("{fname}: {err}"));
                 }
             }
         }
@@ -493,8 +603,8 @@ pub fn load_path(root: &Path) -> Result<LoadedCollection> {
 
     if by_series.is_empty() {
         bail!(
-            "found candidate files but none decoded as valid DICOM images. Errors: {}",
-            decode_errors.join("; ")
+            "在 {display} 中发现 {total_candidates} 个候选文件，但均无法解码为医学影像：{}（常见原因：非 DICOM 文件、仅包含 DICOMDIR 索引不含像素，或暂不支持的压缩编码）",
+            decode_errors.join("；")
         );
     }
 
@@ -659,4 +769,43 @@ pub fn anonymize_dicom_file(src: &Path, dst: &Path, patient_alias: &str) -> Resu
     obj.write_to_file(dst)
         .with_context(|| format!("failed to write anonymized DICOM {}", clean_path_display(dst)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod path_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_input_path_strips_quotes_bidi_and_verbatim() {
+        assert_eq!(
+            sanitize_input_path(Path::new("\u{202a}\"C:\\Users\\anql\\Desktop\\case\"\u{202c}")),
+            PathBuf::from(r"C:\Users\anql\Desktop\case")
+        );
+        assert_eq!(
+            sanitize_input_path(Path::new(r"\\?\C:\DICOM\study")),
+            PathBuf::from(r"C:\DICOM\study")
+        );
+    }
+
+    #[test]
+    fn load_path_explains_missing_and_empty_and_zip_dir() {
+        let missing = load_path(Path::new("/tmp/definitely_missing_dicom_xyz_987654"));
+        let err = missing.err().expect("expected error").to_string();
+        assert!(err.contains("路径不存在"), "unexpected error: {err}");
+
+        let tmp = std::env::temp_dir().join("qa_medical_diag_test_dir");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let empty_err = load_path(&tmp).err().expect("empty dir").to_string();
+        assert!(empty_err.contains("空文件夹"), "unexpected: {empty_err}");
+
+        fs::write(tmp.join("case.zip"), b"not a zip").unwrap();
+        let zip_hint = load_path(&tmp).err().expect("dir with zip").to_string();
+        assert!(zip_hint.contains("压缩包"), "unexpected: {zip_hint}");
+
+        let bad_zip = load_path(&tmp.join("case.zip")).err().expect("bad zip").to_string();
+        assert!(bad_zip.contains("无法解析 ZIP 压缩包"), "unexpected: {bad_zip}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

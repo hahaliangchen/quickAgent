@@ -21,7 +21,7 @@ use std::{
 
 const ALLOWED_OFFICE_EXTS: &[&str] = &[
     "md", "markdown", "docx", "xlsx", "csv", "pptx", "pdf", "svg", "qdesign", "db", "sqlite",
-    "sqlite3", "dcm",
+    "sqlite3", "dcm", "nes",
 ];
 const SKIP_SCAN_DIRS: &[&str] = &[
     ".git",
