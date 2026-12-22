@@ -62,9 +62,11 @@ async fn run_cmd(
     tokio::time::timeout(timeout, async {
         let mut out = Vec::new();
         let mut err = Vec::new();
+        let mut out_reader = stdout.take(max_out as u64 + 1);
+        let mut err_reader = stderr.take(4096);
         let (r1, r2) = tokio::join!(
-            stdout.take(max_out as u64 + 1).read_to_end(&mut out),
-            stderr.take(4096).read_to_end(&mut err),
+            out_reader.read_to_end(&mut out),
+            err_reader.read_to_end(&mut err),
         );
         r1?;
         r2?;
