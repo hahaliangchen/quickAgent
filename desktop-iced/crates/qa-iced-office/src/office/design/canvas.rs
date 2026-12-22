@@ -95,6 +95,11 @@ enum DragMode {
         handle: BezierHandleKind,
         moved: bool,
     },
+    PenDraftDrag {
+        is_work_path: bool,
+        index: usize,
+        handle: BezierHandleKind,
+    },
     SegmentBend {
         id: String,
         seg_index: usize,
@@ -184,6 +189,19 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         return Some(
                             canvas::Action::publish(Message::Design(
                                 DesignMessage::CancelCropDraft,
+                            ))
+                            .and_capture(),
+                        );
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::Enter)
+                        if modifiers.command()
+                            && (self.state.tool == DesignTool::Pen
+                                || !self.state.pen_draft.is_empty()
+                                || self.state.work_path.is_some()) =>
+                    {
+                        return Some(
+                            canvas::Action::publish(Message::Design(
+                                DesignMessage::PenPathToSelection,
                             ))
                             .and_capture(),
                         );
@@ -523,6 +541,58 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         )
                     }
                     DesignTool::Pen => {
+                        // 0a. Ctrl/Cmd (temp Direct Select) or Alt/Option (temp Convert Anchor Point)
+                        // on draft, work_path, or selected vector Path anchors/handles!
+                        if interaction.ctrl_held || interaction.alt_held {
+                            if !self.state.pen_draft.is_empty()
+                                && let Some((idx, handle)) = hit_bezier_points_screen(
+                                    &self.state.pen_draft,
+                                    pos,
+                                    |p| self.doc_to_screen(p, ab, scale),
+                                    interaction.ctrl_held,
+                                )
+                            {
+                                interaction.drag = Some(DragMode::PenDraftDrag {
+                                    is_work_path: false,
+                                    index: idx,
+                                    handle,
+                                });
+                                return Some(canvas::Action::capture());
+                            }
+                            if let Some((wpts, _)) = &self.state.work_path
+                                && let Some((idx, handle)) = hit_bezier_points_screen(
+                                    wpts,
+                                    pos,
+                                    |p| self.doc_to_screen(p, ab, scale),
+                                    interaction.ctrl_held,
+                                )
+                            {
+                                interaction.drag = Some(DragMode::PenDraftDrag {
+                                    is_work_path: true,
+                                    index: idx,
+                                    handle,
+                                });
+                                return Some(canvas::Action::capture());
+                            }
+                            if let Some(sel) = self.state.selected_node()
+                                && !sel.locked
+                                && let NodeKind::Path { points, .. } = &sel.kind
+                                && let Some((idx, handle)) = hit_bezier_points_screen(
+                                    points,
+                                    pos,
+                                    |p| self.doc_to_screen(p, ab, scale),
+                                    interaction.ctrl_held,
+                                )
+                            {
+                                interaction.drag = Some(DragMode::BezierDrag {
+                                    id: sel.id.clone(),
+                                    index: idx,
+                                    handle,
+                                    moved: false,
+                                });
+                                return Some(canvas::Action::capture());
+                            }
+                        }
                         // 1. Clicking near first anchor closes the path!
                         if self.state.pen_draft.len() >= 2 {
                             let first = self.doc_to_screen(self.state.pen_draft[0].anchor, ab, scale);
@@ -549,8 +619,9 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                                 );
                             }
                         }
-                        // 3. When idle on a selected path: click anchor to delete (-), click curve to insert (+)
-                        if self.state.pen_draft.is_empty()
+                        // 3. Auto add/delete anchor when enabled & idle on a selected path
+                        if self.state.pen_auto_add_delete
+                            && self.state.pen_draft.is_empty()
                             && let Some(sel) = self.state.selected_node()
                             && !sel.locked
                             && let NodeKind::Path { points, .. } = &sel.kind
@@ -582,10 +653,18 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                                 );
                             }
                         }
+                        // 4. Shift + click constrains straight segment to 0/45/90 degrees from previous anchor
+                        let placed_anchor = if interaction.shift_held
+                            && let Some(prev) = self.state.pen_draft.last()
+                        {
+                            snap_angle_45(prev.anchor, doc_pt)
+                        } else {
+                            doc_pt
+                        };
                         interaction.drag = Some(DragMode::PenHandleDrag {
-                            anchor: doc_pt,
+                            anchor: placed_anchor,
                             handle_in: None,
-                            cur_doc: doc_pt,
+                            cur_doc: placed_anchor,
                             broken: false,
                         });
                         Some(canvas::Action::capture())
@@ -701,7 +780,8 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                             if (pos.x - sl.x).hypot(pos.y - sl.y) <= 11.0 {
                                 interaction.pen_hover = Some(PenHoverHint::CutLastHandle(sl));
                             }
-                        } else if self.state.pen_draft.is_empty()
+                        } else if self.state.pen_auto_add_delete
+                            && self.state.pen_draft.is_empty()
                             && let Some(sel) = self.state.selected_node()
                             && !sel.locked
                             && let NodeKind::Path { points, .. } = &sel.kind
@@ -1025,6 +1105,30 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         *cur_doc = constrain_shape_end(*tool, *start_doc, doc_pt, interaction.shift_held);
                         Some(canvas::Action::request_redraw().and_capture())
                     }
+                    DragMode::PenDraftDrag { is_work_path, index, handle } => {
+                        let target_pos = if interaction.shift_held && *handle != BezierHandleKind::Anchor {
+                            let anchor = if *is_work_path {
+                                self.state.work_path.as_ref().and_then(|(p, _)| p.get(*index)).map(|pt| pt.anchor)
+                            } else {
+                                self.state.pen_draft.get(*index).map(|pt| pt.anchor)
+                            };
+                            anchor.map(|a| snap_angle_45(a, doc_pt)).unwrap_or(doc_pt)
+                        } else {
+                            doc_pt
+                        };
+                        Some(
+                            canvas::Action::publish(Message::Design(
+                                DesignMessage::PenUpdateDraftPoint {
+                                    is_work_path: *is_work_path,
+                                    index: *index,
+                                    handle: *handle,
+                                    pos: target_pos,
+                                    break_tangent: interaction.alt_held,
+                                },
+                            ))
+                            .and_capture(),
+                        )
+                    }
                     DragMode::PenHandleDrag { anchor, handle_in, cur_doc, broken } => {
                         if interaction.alt_held && !*broken {
                             *handle_in = Some([
@@ -1033,7 +1137,11 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                             ]);
                             *broken = true;
                         }
-                        *cur_doc = doc_pt;
+                        *cur_doc = if interaction.shift_held {
+                            snap_angle_45(*anchor, doc_pt)
+                        } else {
+                            doc_pt
+                        };
                         Some(canvas::Action::request_redraw().and_capture())
                     }
                     DragMode::PencilDraw { points } => {
@@ -1134,6 +1242,9 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                         ))
                         .and_capture(),
                     ),
+                    DragMode::PenDraftDrag { .. } => {
+                        Some(canvas::Action::request_redraw().and_capture())
+                    }
                     DragMode::PenHandleDrag { anchor, handle_in, cur_doc, broken } => {
                         let dist = (cur_doc[0] - anchor[0]).hypot(cur_doc[1] - anchor[1]);
                         let handle_out = (dist >= 4.0).then_some(cur_doc);
@@ -1649,9 +1760,39 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
             draw_crop_overlay(&mut frame, ab, cr, cw, ch, accent);
         }
 
-        // 6. Live Pen / Pencil draft overlay (WYSIWYG active foreground color/width)
-        let live_stroke_color = to_color(self.state.active_fill, 1.0);
-        let live_stroke_w = (self.state.active_stroke_width.max(2.0) * scale).max(1.5);
+        // 5b. Non-pixel Working Path overlay (`路径` mode: crisp cyan hairline + anchors)
+        if let Some((wpts, wclosed)) = &self.state.work_path
+            && wpts.len() >= 2
+        {
+            let work_color = Color::from_rgb8(0x06, 0xB6, 0xD4);
+            let wp_path = build_canvas_bezier(wpts, *wclosed, ab, scale, mirror_w);
+            frame.stroke(
+                &wp_path,
+                canvas::Stroke::default()
+                    .with_color(Color::from_rgba8(0, 0, 0, 0.45))
+                    .with_width(2.6),
+            );
+            frame.stroke(
+                &wp_path,
+                canvas::Stroke::default()
+                    .with_color(work_color)
+                    .with_width(1.5),
+            );
+            draw_bezier_handles(&mut frame, wpts, true, ab, scale, mirror_w, work_color, None, None);
+        }
+
+        // 6. Live Pen / Pencil draft overlay (WYSIWYG active foreground color/width, or cyan hairline in Path mode)
+        let is_path_mode = self.state.pen_mode == crate::state::PenMode::Path;
+        let live_stroke_color = if is_path_mode {
+            Color::from_rgb8(0x06, 0xB6, 0xD4)
+        } else {
+            to_color(self.state.active_fill, 1.0)
+        };
+        let live_stroke_w = if is_path_mode {
+            1.6
+        } else {
+            (self.state.active_stroke_width.max(2.0) * scale).max(1.5)
+        };
         if !self.state.pen_draft.is_empty() {
             let preview_path = build_canvas_bezier(&self.state.pen_draft, false, ab, scale, mirror_w);
             frame.stroke(
@@ -1663,10 +1804,18 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                     .with_line_join(canvas::LineJoin::Round),
             );
             draw_bezier_handles(&mut frame, &self.state.pen_draft, true, ab, scale, mirror_w, accent, None, None);
-            if !matches!(interaction.drag, Some(DragMode::PenHandleDrag { .. }))
-                && let Some(cur) = interaction.cursor_screen
+            if self.state.pen_rubber_band
+                && !matches!(interaction.drag, Some(DragMode::PenHandleDrag { .. } | DragMode::PenDraftDrag { .. }))
+                && let Some(cur_raw) = interaction.cursor_screen
                 && let Some(last) = self.state.pen_draft.last()
             {
+                let cur = if interaction.shift_held {
+                    let cur_doc = self.screen_to_doc(cur_raw, bounds.size());
+                    let snapped = snap_angle_45(last.anchor, cur_doc);
+                    self.doc_to_screen(snapped, ab, scale)
+                } else {
+                    cur_raw
+                };
                 let from = self.doc_to_screen(last.anchor, ab, scale);
                 let rubber = canvas::Path::new(|b| {
                     b.move_to(from);
@@ -1995,6 +2144,7 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
                 | DragMode::BezierDrag { .. }
                 | DragMode::SegmentBend { .. }
                 | DragMode::CropMove { .. }
+                | DragMode::PenDraftDrag { .. }
                 | DragMode::PenHandleDrag { .. },
             ) => return mouse::Interaction::Grabbing,
             Some(
@@ -2021,4 +2171,51 @@ impl<'a> canvas::Program<Message> for DesignCanvas<'a> {
         self.hover_cursor(pos, bounds, interaction.space_held, interaction.pen_hover.is_some())
     }
 }
+
+/// Constrain vector `(origin -> target)` to the nearest 45-degree increment (Shift+Click/Drag in Pen tool).
+fn snap_angle_45(origin: [f32; 2], target: [f32; 2]) -> [f32; 2] {
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let dist = dx.hypot(dy);
+    if dist < 1e-3 {
+        return origin;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    [origin[0] + dist * snapped.cos(), origin[1] + dist * snapped.sin()]
+}
+
+/// Hit-test Bezier handles & anchors in screen space for temporary `Ctrl/Cmd` (Direct Select)
+/// or `Alt/Option` (Convert Anchor Point) editing while staying in the Pen tool.
+fn hit_bezier_points_screen(
+    points: &[rust_design::BezierPoint],
+    pos: Point,
+    to_screen: impl Fn([f32; 2]) -> Point,
+    include_handles: bool,
+) -> Option<(usize, BezierHandleKind)> {
+    if include_handles {
+        for (idx, pt) in points.iter().enumerate() {
+            if let Some(hi) = pt.handle_in {
+                let s = to_screen(hi);
+                if (pos.x - s.x).hypot(pos.y - s.y) <= 10.0 {
+                    return Some((idx, BezierHandleKind::In));
+                }
+            }
+            if let Some(ho) = pt.handle_out {
+                let s = to_screen(ho);
+                if (pos.x - s.x).hypot(pos.y - s.y) <= 10.0 {
+                    return Some((idx, BezierHandleKind::Out));
+                }
+            }
+        }
+    }
+    for (idx, pt) in points.iter().enumerate() {
+        let s = to_screen(pt.anchor);
+        if (pos.x - s.x).hypot(pos.y - s.y) <= 11.0 {
+            return Some((idx, BezierHandleKind::Anchor));
+        }
+    }
+    None
+}
+
 

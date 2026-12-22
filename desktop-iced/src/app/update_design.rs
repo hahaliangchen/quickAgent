@@ -11,7 +11,7 @@ use crate::state::{
 };
 use iced::Task;
 use rust_design::{
-    BezierPoint, DesignDocument, DesignNode, NodeKind, Paint, Rgba8, StrokeStyle, TextAlign,
+    DesignDocument, DesignNode, NodeKind, Paint, Rgba8, StrokeStyle, TextAlign,
     TiledBitmap, export_png, export_svg, import_svg, load_qdesign, save_qdesign,
 };
 use std::path::{Path, PathBuf};
@@ -980,17 +980,7 @@ impl QuickAgentApp {
                 Task::none()
             }
             PenAddPoint { anchor, handle_in, handle_out } => {
-                let resolved_in = handle_in.or_else(|| {
-                    handle_out.map(|ho| [2.0 * anchor[0] - ho[0], 2.0 * anchor[1] - ho[1]])
-                });
-                self.state.design_studio.pen_draft.push(BezierPoint {
-                    anchor,
-                    handle_in: resolved_in,
-                    handle_out,
-                });
-                self.state.design_studio.canvas_revision =
-                    self.state.design_studio.canvas_revision.wrapping_add(1);
-                Task::none()
+                self.design_pen_add_point(anchor, handle_in, handle_out)
             }
             PenCutLastHandleOut => self.design_pen_cut_last_handle_out(),
             InsertBezierPoint { id, seg_index, t } => {
@@ -1004,50 +994,37 @@ impl QuickAgentApp {
             BendBezierSegment { id, seg_index, t, delta, commit_undo } => {
                 self.design_bend_bezier_segment(id, seg_index, t, delta, commit_undo)
             }
-            PenFinish { closed } => {
-                if self.state.design_studio.tool == DesignTool::Crop
-                    && self.state.design_studio.crop_rect_draft.is_some()
-                {
-                    return self.design_apply_crop_draft();
-                }
-                let points = std::mem::take(&mut self.state.design_studio.pen_draft);
-                if points.len() >= 2 {
-                    self.state.design_studio.push_undo();
-                    let n = self.state.design_studio.doc.layers.len() + 1;
-                    let fill = if closed {
-                        Paint::solid(self.state.design_studio.active_fill)
-                    } else {
-                        Paint::None
-                    };
-                    let node = DesignNode::new(
-                        format!("钢笔路径 {n}"),
-                        NodeKind::Path {
-                            points,
-                            closed,
-                            fill,
-                            stroke: Some(StrokeStyle::new(
-                                if closed {
-                                    self.state.design_studio.active_stroke
-                                } else {
-                                    self.state.design_studio.active_fill
-                                },
-                                self.state.design_studio.active_stroke_width.max(2.0),
-                            )),
-                        },
-                    );
-                    let id = node.id.clone();
-                    self.state.design_studio.doc.layers.push(node);
-                    self.state.design_studio.set_single_selection(Some(id));
-                    self.state.design_studio.mark_changed(false);
-                }
+            PenFinish { closed } => self.design_pen_finish(closed),
+            PenCancel => self.design_pen_cancel(),
+            SetPenMode(mode) => {
+                self.state.design_studio.pen_mode = mode;
+                self.state.design_studio.notice = Some(format!("钢笔模式：{}", mode.label()));
                 Task::none()
             }
-            PenCancel => {
-                self.state.design_studio.pen_draft.clear();
+            TogglePenRubberBand => {
+                self.state.design_studio.pen_rubber_band = !self.state.design_studio.pen_rubber_band;
                 self.state.design_studio.canvas_revision =
                     self.state.design_studio.canvas_revision.wrapping_add(1);
                 Task::none()
             }
+            TogglePenAutoAddDelete => {
+                self.state.design_studio.pen_auto_add_delete =
+                    !self.state.design_studio.pen_auto_add_delete;
+                Task::none()
+            }
+            PenUpdateDraftPoint {
+                is_work_path,
+                index,
+                handle,
+                pos,
+                break_tangent,
+            } => self.design_pen_update_draft_point(is_work_path, index, handle, pos, break_tangent),
+            PenPathToSelection => self.design_pen_path_to_selection(),
+            SelectionCopyToNewLayer => self.design_selection_copy_to_new_layer(),
+            PenStrokeWorkPath => self.design_pen_stroke_work_path(),
+            PenFillWorkPath => self.design_pen_fill_work_path(),
+            PenWorkPathToShape => self.design_pen_work_path_to_shape(),
+            ClearWorkPath => self.design_clear_work_path(),
             CommitPencilStroke(raw) => {
                 self.state.design_studio.commit_pencil_points(&raw);
                 Task::none()

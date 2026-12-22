@@ -499,7 +499,13 @@ impl QuickAgentApp {
             return None;
         };
         if modifiers.command() {
+            if matches!(key, Key::Named(Named::Enter)) {
+                return Some(Message::Design(DesignMessage::PenPathToSelection));
+            }
             if let Key::Character(c) = key {
+                if c.eq_ignore_ascii_case("j") && status == event::Status::Ignored {
+                    return Some(Message::Design(DesignMessage::SelectionCopyToNewLayer));
+                }
                 if c.eq_ignore_ascii_case("z") {
                     return Some(Message::Design(if modifiers.shift() {
                         DesignMessage::Redo

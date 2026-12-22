@@ -5,7 +5,7 @@
 //! - Constrained raster fill / erase & one-click Selection -> LayerMask conversion
 //! - Crisp marching-edge overlay renderer for live Design Studio feedback
 
-use crate::model::{LayerMask, Rgba8};
+use crate::model::{BezierPoint, LayerMask, Rgba8};
 use crate::raster::{TILE_SIZE, TiledBitmap};
 use std::collections::VecDeque;
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
@@ -80,6 +80,109 @@ impl SelectionMask {
             }
         }
         mask
+    }
+
+    /// Rasterize a mathematical cubic Bézier path directly into an anti-aliased selection mask
+    /// using `tiny_skia::PathBuilder::cubic_to` (exact Photoshop Pen `Ctrl+Enter` cutout edges).
+    pub fn from_bezier_path(
+        width: u32,
+        height: u32,
+        points: &[BezierPoint],
+        closed: bool,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        if points.len() < 2 {
+            return Self::empty(w, h);
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].anchor[0], points[0].anchor[1]);
+        let seg_count = if closed { points.len() } else { points.len() - 1 };
+        for i in 0..seg_count {
+            let p0 = &points[i];
+            let p1 = &points[(i + 1) % points.len()];
+            match (p0.handle_out, p1.handle_in) {
+                (Some(c1), Some(c2)) => {
+                    pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p1.anchor[0], p1.anchor[1]);
+                }
+                (Some(c1), None) => {
+                    pb.cubic_to(
+                        c1[0],
+                        c1[1],
+                        p1.anchor[0],
+                        p1.anchor[1],
+                        p1.anchor[0],
+                        p1.anchor[1],
+                    );
+                }
+                (None, Some(c2)) => {
+                    pb.cubic_to(
+                        p0.anchor[0],
+                        p0.anchor[1],
+                        c2[0],
+                        c2[1],
+                        p1.anchor[0],
+                        p1.anchor[1],
+                    );
+                }
+                (None, None) => {
+                    pb.line_to(p1.anchor[0], p1.anchor[1]);
+                }
+            }
+        }
+        pb.close();
+        let Some(path) = pb.finish() else {
+            return Self::empty(w, h);
+        };
+        let Some(mut mask) = Mask::new(w, h) else {
+            return Self::empty(w, h);
+        };
+        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        Self {
+            width: w,
+            height: h,
+            alpha: mask.data().to_vec(),
+        }
+    }
+
+    /// Extract selected pixels from a premultiplied `tiny_skia::Pixmap` into a brand-new straight-RGBA
+    /// `TiledBitmap`, weighted by anti-aliased selection alpha (`Ctrl/Cmd + J` Photoshop cutout).
+    pub fn extract_from_pixmap(&self, src: &Pixmap) -> TiledBitmap {
+        let mut out = TiledBitmap::new();
+        let w = self.width.min(src.width()) as usize;
+        let h = self.height.min(src.height()) as usize;
+        let pixels = src.pixels();
+        let src_w = src.width() as usize;
+        let sel_w = self.width as usize;
+
+        for y in 0..h {
+            let ty = (y as i32).div_euclid(TILE_SIZE);
+            let ly = (y as i32).rem_euclid(TILE_SIZE) as usize;
+            for x in 0..w {
+                let ma = self.alpha[y * sel_w + x];
+                if ma == 0 {
+                    continue;
+                }
+                let px = pixels[y * src_w + x];
+                if px.alpha() == 0 {
+                    continue;
+                }
+                let demul = px.demultiply();
+                let out_a = ((demul.alpha() as u32 * ma as u32 + 127) / 255) as u8;
+                if out_a == 0 {
+                    continue;
+                }
+                let tx = (x as i32).div_euclid(TILE_SIZE);
+                let lx = (x as i32).rem_euclid(TILE_SIZE) as usize;
+                let tile = out.tile_or_insert_mut(tx, ty);
+                let idx = (ly * (TILE_SIZE as usize) + lx) * 4;
+                tile[idx] = demul.red();
+                tile[idx + 1] = demul.green();
+                tile[idx + 2] = demul.blue();
+                tile[idx + 3] = out_a;
+            }
+        }
+        out
     }
 
     /// Freehand lasso / arbitrary polygon selection with smooth anti-aliased edges.

@@ -128,8 +128,8 @@ fn tool_hint(tool: DesignTool, pen_len: usize, brush_label: &str) -> String {
         DesignTool::DirectSelect => "锚点 (A)：双击折角切换尖角↔圆滑曲线 · 拖线段中段直接拽弯 · Alt+拖方块拉手柄 · Del 删点".into(),
         DesignTool::Crop => "裁剪 (C)：拖拽裁剪框边缘调整（Shift 等比），按 Enter 裁剪选中图层或画板，Esc 取消".into(),
         DesignTool::MagicWand => "魔棒 (K)：点击画布按颜色容差抠选区域 · 顶部可羽化/反选/填充/清空/转图层蒙版 · Esc 取消选区".into(),
-        DesignTool::Pen if pen_len > 0 => "钢笔 (P)：单击点折线 · 拖拽拉弧线(Alt折断尖角) · 点起点闭合 · 右键/Enter完成".into(),
-        DesignTool::Pen => "钢笔 (P)：空白处点折线/弧线 · 悬停线段点(+)插点 · 点已有锚点(-)删点".into(),
+        DesignTool::Pen if pen_len > 0 => "Shift 45° · Ctrl 调点 · Alt 折角".into(),
+        DesignTool::Pen => "Shift 45° · Ctrl+Enter 转选区".into(),
         DesignTool::Pencil => "铅笔 (N)：自由手绘，松手自动平滑拟合为干净 SVG 贝塞尔路径".into(),
         DesignTool::Rect => "矩形 (R)：拖拽圈定范围，选中后可点「转为路径」削角雕形状".into(),
         DesignTool::Ellipse => "椭圆 (O)：拖拽创建圆/椭圆，选中后可点「转为路径」自由调弧度".into(),
@@ -1234,6 +1234,29 @@ pub fn view_design_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Me
             ));
     }
 
+    if st.tool == DesignTool::Pen || st.work_path.is_some() {
+        for mode in crate::state::PenMode::ALL {
+            status_row = status_row.push(top_btn(
+                mode.label(),
+                st.pen_mode == mode,
+                p,
+                Message::Design(DesignMessage::SetPenMode(mode)),
+            ));
+        }
+        status_row = status_row
+            .push(top_btn(
+                if st.pen_rubber_band { "橡皮筋:开" } else { "橡皮筋:关" },
+                st.pen_rubber_band,
+                p,
+                Message::Design(DesignMessage::TogglePenRubberBand),
+            ))
+            .push(top_btn(
+                if st.pen_auto_add_delete { "自动增删点:开" } else { "自动增删点:关" },
+                st.pen_auto_add_delete,
+                p,
+                Message::Design(DesignMessage::TogglePenAutoAddDelete),
+            ));
+    }
     if st.tool == DesignTool::Pen && !st.pen_draft.is_empty() {
         status_row = status_row
             .push(top_btn(
@@ -1243,12 +1266,67 @@ pub fn view_design_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Me
                 Message::Design(DesignMessage::PenFinish { closed: true }),
             ))
             .push(top_btn(
-                "完成开放路径",
+                "完成开放",
                 false,
                 p,
                 Message::Design(DesignMessage::PenFinish { closed: false }),
             ))
+            .push(top_btn(
+                "转选区",
+                true,
+                p,
+                Message::Design(DesignMessage::PenPathToSelection),
+            ))
             .push(top_btn("取消", false, p, Message::Design(DesignMessage::PenCancel)));
+    } else if st.work_path.is_some() {
+        status_row = status_row
+            .push(top_btn(
+                "路径转选区 (Ctrl+Enter)",
+                true,
+                p,
+                Message::Design(DesignMessage::PenPathToSelection),
+            ))
+            .push(top_btn(
+                "填充路径",
+                false,
+                p,
+                Message::Design(DesignMessage::PenFillWorkPath),
+            ))
+            .push(top_btn(
+                "描边路径",
+                false,
+                p,
+                Message::Design(DesignMessage::PenStrokeWorkPath),
+            ))
+            .push(top_btn(
+                "转形状",
+                false,
+                p,
+                Message::Design(DesignMessage::PenWorkPathToShape),
+            ))
+            .push(top_btn(
+                "清路径",
+                false,
+                p,
+                Message::Design(DesignMessage::ClearWorkPath),
+            ));
+    } else if st.tool == DesignTool::Pen
+        && st.selected_node().is_some_and(|n| matches!(n.kind, rust_design::NodeKind::Path { .. }))
+    {
+        status_row = status_row.push(top_btn(
+            "转选区 (Ctrl+Enter)",
+            true,
+            p,
+            Message::Design(DesignMessage::PenPathToSelection),
+        ));
+    }
+    if st.active_selection.is_some() {
+        status_row = status_row.push(top_btn(
+            "抠出新图层 (Ctrl+J)",
+            true,
+            p,
+            Message::Design(DesignMessage::SelectionCopyToNewLayer),
+        ));
     }
     if let Some(anim) = &st.reveal_anim {
         let label = anim.status_label(&st.doc);

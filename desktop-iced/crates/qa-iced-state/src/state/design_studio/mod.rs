@@ -293,6 +293,29 @@ pub enum DesignAlign {
     Bottom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PenMode {
+    /// 形状：创建可无限缩放的矢量形状图层
+    #[default]
+    Shape,
+    /// 路径：创建无像素的工作路径，用于高精度抠图、转选区、描边与填充
+    Path,
+    /// 像素：直接栅格化绘制到当前位图图层
+    Pixels,
+}
+
+impl PenMode {
+    pub const ALL: [Self; 3] = [Self::Shape, Self::Path, Self::Pixels];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shape => "形状",
+            Self::Path => "路径",
+            Self::Pixels => "像素",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BezierHandleKind {
     Anchor,
@@ -528,6 +551,22 @@ pub enum DesignMessage {
         closed: bool,
     },
     PenCancel,
+    SetPenMode(PenMode),
+    TogglePenRubberBand,
+    TogglePenAutoAddDelete,
+    PenUpdateDraftPoint {
+        is_work_path: bool,
+        index: usize,
+        handle: BezierHandleKind,
+        pos: [f32; 2],
+        break_tangent: bool,
+    },
+    PenPathToSelection,
+    SelectionCopyToNewLayer,
+    PenStrokeWorkPath,
+    PenFillWorkPath,
+    PenWorkPathToShape,
+    ClearWorkPath,
     CommitPencilStroke(Vec<[f32; 2]>),
     CommitRasterStroke {
         points: Vec<[f32; 2]>,
@@ -832,6 +871,12 @@ pub struct DesignStudioState {
     /// Optional artboard-space point `[x, y]` pinned to viewport center by `design__focus_view`.
     pub focus_doc_center: Option<[f32; 2]>,
     pub pen_draft: Vec<BezierPoint>,
+    pub pen_mode: PenMode,
+    pub pen_rubber_band: bool,
+    pub pen_auto_add_delete: bool,
+    /// Non-pixel working path (`路径` mode): `(points, closed)` used for high-precision cutouts,
+    /// `Ctrl+Enter` path-to-selection, stroke/fill path, or conversion to a vector shape layer.
+    pub work_path: Option<(Vec<BezierPoint>, bool)>,
     pub brush: BrushSettings,
     pub brush_color: Rgba8,
     pub brush_radius: f32,
@@ -952,6 +997,10 @@ impl Default for DesignStudioState {
             pan: [0.0, 0.0],
             focus_doc_center: None,
             pen_draft: Vec::new(),
+            pen_mode: PenMode::Shape,
+            pen_rubber_band: true,
+            pen_auto_add_delete: true,
+            work_path: None,
             brush: BrushPresetId::InkPen.default_settings(),
             brush_color: Rgba8::rgb(0x1F, 0x1F, 0x1F),
             brush_radius: 4.5,

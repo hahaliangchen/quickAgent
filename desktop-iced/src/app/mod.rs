@@ -12,6 +12,7 @@ mod update_db_diagnosis;
 mod update_design;
 mod update_design_coach;
 mod update_design_mouse;
+mod update_design_pen;
 mod update_design_poster;
 mod update_design_proto;
 mod update_design_region;
