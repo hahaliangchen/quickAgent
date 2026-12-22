@@ -295,6 +295,7 @@ pub(super) struct InlineRun {
     pub(super) mono: bool,
     pub(super) math: bool,
     pub(super) is_link: bool,
+    pub(super) link_href: Option<String>,
 }
 
 pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
@@ -313,6 +314,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                 mono: false,
                 math: false,
                 is_link: false,
+                link_href: None,
             });
         }
     };
@@ -336,6 +338,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                     mono: true,
                     math: false,
                     is_link: false,
+                    link_href: None,
                 });
                 i += end + 2;
                 continue;
@@ -356,6 +359,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                         mono: false,
                         math: true,
                         is_link: false,
+                        link_href: None,
                     });
                     i = end + 2;
                     continue;
@@ -409,6 +413,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                         mono: false,
                         math: true,
                         is_link: false,
+                        link_href: None,
                     });
                     i = end + 1;
                     continue;
@@ -429,6 +434,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                     mono: false,
                     math: false,
                     is_link: false,
+                    link_href: None,
                 });
                 i = end + 2;
                 continue;
@@ -439,9 +445,34 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
             if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
                 let after = i + 1 + close_br + 1;
                 if after < n && chars[after] == '(' {
-                    if let Some(close_p) = chars[after + 1..].iter().position(|&c| c == ')') {
+                    // Support balanced parentheses inside paths/URLs (e.g. `dir/a(1).png`)
+                    let mut depth = 1usize;
+                    let mut close_p = None;
+                    for (offset, &ch) in chars[after + 1..].iter().enumerate() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        if ch == '(' {
+                            depth += 1;
+                        } else if ch == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_p = Some(offset);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(close_p) = close_p {
                         flush(&mut buf, &mut runs);
                         let label: String = chars[i + 1..i + 1 + close_br].iter().collect();
+                        let raw_href: String = chars[after + 1..after + 1 + close_p].iter().collect();
+                        let trimmed = raw_href.trim();
+                        let cleaned = trimmed
+                            .strip_prefix('<')
+                            .and_then(|s| s.strip_suffix('>'))
+                            .unwrap_or(trimmed)
+                            .trim()
+                            .to_owned();
                         runs.push(InlineRun {
                             text: label,
                             bold: false,
@@ -449,6 +480,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                             mono: false,
                             math: false,
                             is_link: true,
+                            link_href: (!cleaned.is_empty()).then_some(cleaned),
                         });
                         i = after + 1 + close_p + 1;
                         continue;
@@ -468,6 +500,7 @@ pub(super) fn parse_inline_runs(input: &str) -> Vec<InlineRun> {
                     mono: false,
                     math: false,
                     is_link: false,
+                    link_href: None,
                 });
                 i += end + 2;
                 continue;
@@ -699,7 +732,9 @@ pub(super) fn local_image_path(workspace: &str, document: Option<&str>, destinat
         if url.host_str().is_some_and(|host| host != "localhost") { return None; }
         url.to_file_path().ok()?
     } else {
-        let decoded = urlencoding::decode(destination).ok()?;
+        let raw_no_frag = destination.split('#').next().unwrap_or(destination);
+        let raw_path = raw_no_frag.split('?').next().unwrap_or(raw_no_frag);
+        let decoded = urlencoding::decode(raw_path).ok()?;
         let cleaned = strip_verbatim_prefix(&decoded).replace('\\', "/");
         if cleaned.starts_with("//") || cleaned.contains("://") { return None; }
         PathBuf::from(cleaned)

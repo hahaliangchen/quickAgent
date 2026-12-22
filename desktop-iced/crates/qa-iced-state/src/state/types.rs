@@ -36,6 +36,57 @@ impl ActiveDock {
                 | Self::Nes
         )
     }
+
+    /// True when viewing one of the concrete studio apps inside the Office Studio family
+    /// (excluding the 9-app Office Hub landing view itself).
+    pub fn is_office_studio_app(self) -> bool {
+        self.is_office_family() && self != Self::Office
+    }
+
+    pub fn office_slot_id(self) -> Option<&'static str> {
+        match self {
+            Self::Word => Some("word"),
+            Self::Excel => Some("excel"),
+            Self::Ppt => Some("ppt"),
+            Self::Pdf => Some("pdf"),
+            Self::Markdown => Some("markdown"),
+            Self::Database => Some("database"),
+            Self::Design => Some("design"),
+            Self::Medical => Some("medical"),
+            Self::Nes => Some("nes"),
+            _ => None,
+        }
+    }
+
+    pub fn from_office_slot_id(slot_id: &str) -> Option<Self> {
+        match slot_id {
+            "word" => Some(Self::Word),
+            "excel" => Some(Self::Excel),
+            "ppt" => Some(Self::Ppt),
+            "pdf" => Some(Self::Pdf),
+            "markdown" => Some(Self::Markdown),
+            "database" => Some(Self::Database),
+            "design" => Some(Self::Design),
+            "medical" => Some(Self::Medical),
+            "nes" => Some(Self::Nes),
+            _ => None,
+        }
+    }
+
+    pub fn office_app_title(self) -> Option<&'static str> {
+        match self {
+            Self::Word => Some("Word 文档"),
+            Self::Excel => Some("Excel 表格"),
+            Self::Ppt => Some("PPT 演示文稿"),
+            Self::Pdf => Some("PDF 阅读与批注"),
+            Self::Markdown => Some("Markdown 文档"),
+            Self::Database => Some("数据库工作台"),
+            Self::Design => Some("矢量绘图与 UI 设计"),
+            Self::Medical => Some("医学工作台"),
+            Self::Nes => Some("复古游戏机"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

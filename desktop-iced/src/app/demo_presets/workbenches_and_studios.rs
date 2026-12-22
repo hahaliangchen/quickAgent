@@ -923,7 +923,8 @@ impl QuickAgentApp {
                         });
                         let _ = self.db_apply_diagnosis_action(&diag_params);
                     }
-                    Some("plugins") => {
+                    Some("plugins" | "plugins_market" | "plugins_mcp") => {
+                        let preset_name = shot_state.unwrap_or("plugins");
                         self.state.active_dock = ActiveDock::Plugins;
                         self.state.plugins_inventory = Some(PluginsInventory {
                             daily_report_available: true,
@@ -1004,15 +1005,33 @@ impl QuickAgentApp {
                                     slots: vec!["design".into()],
                                     ..Default::default()
                                 },
+                                PluginSummary {
+                                    name: "headless-ui".into(),
+                                    status: "running".into(),
+                                    dependencies: vec!["iced-runtime".into()],
+                                    slots: vec!["headless_ui.open".into(), "headless_ui.screenshot".into()],
+                                    ..Default::default()
+                                },
                             ],
                         });
+                        let initial_tab = match preset_name {
+                            "plugins_market" => SkillsHubTab::Market,
+                            "plugins_mcp" => SkillsHubTab::Plugins,
+                            _ => SkillsHubTab::Installed,
+                        };
+                        let initial_sel = match preset_name {
+                            "plugins_market" => Some(SkillHubSelection::Market("mcp-builder".into())),
+                            "plugins_mcp" => Some(SkillHubSelection::Package("cad-sketch".into())),
+                            _ => Some(SkillHubSelection::Skill("~/.agents/skills/frontend-design".into())),
+                        };
                         self.state.skill_market = SkillMarketUiState {
-                            tab: SkillsHubTab::Installed,
+                            tab: initial_tab,
+                            selected: initial_sel,
                             installed_skills: vec![
                                 InstalledSkillEntry {
                                     name: "frontend-design".into(),
                                     title: "Frontend Design".into(),
-                                    description: "创建高审美、非模板化的现代 Web 前端界面与排版组件".into(),
+                                    description: "创建高审美、非模板化的现代前端界面与排版组件规范，支持响应式布局。".into(),
                                     scope: "global".into(),
                                     source_label: "全局 (~/.agents/skills)".into(),
                                     path: "~/.agents/skills/frontend-design/SKILL.md".into(),
@@ -1020,12 +1039,12 @@ impl QuickAgentApp {
                                     enabled: true,
                                     removable: true,
                                     repo_source: Some("Anthropic 官方 Skills".into()),
-                                    preview: "# Frontend Design\nPrioritize intentional typography, cohesive color systems, and purposeful motion.".into(),
+                                    preview: "# Frontend Design\n\n在构建界面与组件时自动生效：\n- 建立清晰的排版阶梯与留白节奏\n- 严守纯净纸面无硬边框与语义色板\n- 兼顾宽屏与窄屏视觉一致性".into(),
                                 },
                                 InstalledSkillEntry {
                                     name: "self-verify-iced".into(),
-                                    title: "self-verify-iced".into(),
-                                    description: "零窗口离屏渲染与视觉验收 desktop-iced 界面改动".into(),
+                                    title: "Self Verify Iced".into(),
+                                    description: "零窗口离屏渲染与视觉验收 desktop-iced 界面改动，自动对比多套纸面主题。".into(),
                                     scope: "project".into(),
                                     source_label: "当前项目 (.agents/skills)".into(),
                                     path: ".agents/skills/self-verify-iced/SKILL.md".into(),
@@ -1033,12 +1052,51 @@ impl QuickAgentApp {
                                     enabled: true,
                                     removable: true,
                                     repo_source: None,
-                                    preview: "# Self Verify Iced\nRun --headless --backend wgpu and inspect rendered screenshots.".into(),
+                                    preview: "# Self Verify Iced\n\n使用 `--headless` 离屏渲染 `wgpu` 画面并在 `1.0x / 1.25x` DPI 下核验布局。".into(),
+                                },
+                                InstalledSkillEntry {
+                                    name: "portrait-flow-sketch".into(),
+                                    title: "Portrait Sketch".into(),
+                                    description: "绘图工作台人像临摹与流线笔提按修整指南，涵盖五官校形与锯齿巡检。".into(),
+                                    scope: "project".into(),
+                                    source_label: "当前项目 (.agents/skills)".into(),
+                                    path: ".agents/skills/portrait-flow-sketch/SKILL.md".into(),
+                                    skill_dir: ".agents/skills/portrait-flow-sketch".into(),
+                                    enabled: true,
+                                    removable: true,
+                                    repo_source: None,
+                                    preview: "# Portrait Flow Sketch\n\n适用于铅笔人像局部修整与流线笔参数诊断。".into(),
+                                },
+                                InstalledSkillEntry {
+                                    name: "quickagent-control".into(),
+                                    title: "QuickAgent Control".into(),
+                                    description: "通过 quickagent MCP 委派编码、PPT/Design 工作台、数据库与 SSH 任务。".into(),
+                                    scope: "project".into(),
+                                    source_label: "当前项目 (.agents/skills)".into(),
+                                    path: ".agents/skills/quickagent-control/SKILL.md".into(),
+                                    skill_dir: ".agents/skills/quickagent-control".into(),
+                                    enabled: true,
+                                    removable: true,
+                                    repo_source: None,
+                                    preview: "# QuickAgent Control\n\n在本地流式协同执行任务并回传实时进展。".into(),
+                                },
+                                InstalledSkillEntry {
+                                    name: "webapp-testing".into(),
+                                    title: "Webapp Testing".into(),
+                                    description: "基于 Playwright 的本地 Web 应用自动化调试、交互录制与控制台日志校验。".into(),
+                                    scope: "global".into(),
+                                    source_label: "全局 (~/.agents/skills)".into(),
+                                    path: "~/.agents/skills/webapp-testing/SKILL.md".into(),
+                                    skill_dir: "~/.agents/skills/webapp-testing".into(),
+                                    enabled: false,
+                                    removable: true,
+                                    repo_source: Some("Anthropic 官方 Skills".into()),
+                                    preview: "# Webapp Testing\n\n支持自动起停本地服务并校验页面截图。".into(),
                                 },
                                 InstalledSkillEntry {
                                     name: "pr-closeout".into(),
                                     title: "PR Closeout".into(),
-                                    description: "OpenClaw 社区 PR 代码审查收尾与自动化验证流程".into(),
+                                    description: "OpenClaw 社区 PR 代码审查收尾、测试覆盖率检查与风险汇总流程。".into(),
                                     scope: "external".into(),
                                     source_label: "OpenClaw (~/.openclaw/skills)".into(),
                                     path: "~/.openclaw/skills/pr-closeout/SKILL.md".into(),
@@ -1046,7 +1104,7 @@ impl QuickAgentApp {
                                     enabled: true,
                                     removable: false,
                                     repo_source: None,
-                                    preview: "# PR Closeout\nCheck test coverage, review diff hunks, and summarize risks.".into(),
+                                    preview: "# PR Closeout\n\nCheck test coverage, review diff hunks, and summarize risks.".into(),
                                 },
                             ],
                             sources: vec![
@@ -1196,6 +1254,115 @@ impl QuickAgentApp {
                             guide_path: "~/.codex-workspace/plugins/daily-report/guide.md".into(),
                             ..Default::default()
                         });
+                    }
+                    Some("nes_studio" | "nes_studio_cinema") => {
+                        let cinema = shot_state == Some("nes_studio_cinema");
+                        self.state.active_dock = ActiveDock::Nes;
+                        let w = 240u32;
+                        let h = 160u32;
+                        let mut rgba = vec![0u8; (w * h * 4) as usize];
+                        for y in 0..h {
+                            for x in 0..w {
+                                let idx = ((y * w + x) * 4) as usize;
+                                let (r, g, b) = if y < 44 {
+                                    // Crisp retro sky gradient
+                                    let t = y as f32 / 44.0;
+                                    (
+                                        (88.0 + 70.0 * t) as u8,
+                                        (176.0 + 48.0 * t) as u8,
+                                        (235.0 - 20.0 * t) as u8,
+                                    )
+                                } else if y < 68 && ((x / 12 + y / 8) % 3 != 0) {
+                                    // Distant cliffs / mountains
+                                    (142, 114, 92)
+                                } else if y < 126 {
+                                    // Lush RPG grass field with checkerboard pixel tiles
+                                    let tile = ((x / 8) + (y / 8)) % 2 == 0;
+                                    if tile { (96, 198, 126) } else { (84, 184, 116) }
+                                } else {
+                                    // Classic teal RPG dialog box at bottom
+                                    let border = y == 126 || y == 157 || x == 8 || x == 231;
+                                    if x < 8 || x > 231 || y > 157 {
+                                        (24, 34, 48)
+                                    } else if border {
+                                        (230, 238, 245)
+                                    } else {
+                                        (18, 92, 122)
+                                    }
+                                };
+                                rgba[idx] = r;
+                                rgba[idx + 1] = g;
+                                rgba[idx + 2] = b;
+                                rgba[idx + 3] = 255;
+                            }
+                        }
+                        // Draw two crisp retro pixel heroes on the grass field
+                        for (hx, hy, cloak) in [(76u32, 84u32, (230, 186, 58)), (152u32, 80u32, (74, 132, 232))] {
+                            for dy in 0..22 {
+                                for dx in 0..14 {
+                                    let idx = (((hy + dy) * w + (hx + dx)) * 4) as usize;
+                                    let col = if dy < 7 {
+                                        (246, 212, 168)
+                                    } else if dy < 16 {
+                                        cloak
+                                    } else {
+                                        (62, 54, 72)
+                                    };
+                                    rgba[idx] = col.0;
+                                    rgba[idx + 1] = col.1;
+                                    rgba[idx + 2] = col.2;
+                                    rgba[idx + 3] = 255;
+                                }
+                            }
+                        }
+                        let roms = vec![
+                            NesRomEntry { name: "golden-sun-the-lost-age-cn".into(), path: "D:/gbaRoms/Binaries/golden-sun-the-lost-age-cn.gba".into(), system: "gba".into(), size_bytes: 16_777_216, mapper: 0, battery_backed: true, has_save: true },
+                            NesRomEntry { name: "kirbymirror".into(), path: "D:/gbaRoms/Binaries/kirbymirror.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "kirbynightmare".into(), path: "D:/gbaRoms/Binaries/kirbynightmare.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "mariokart".into(), path: "D:/gbaRoms/Binaries/mariokart.gba".into(), system: "gba".into(), size_bytes: 4_194_304, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "marioland".into(), path: "D:/gbaRoms/Binaries/marioland.gba".into(), system: "gba".into(), size_bytes: 4_194_304, mapper: 0, battery_backed: false, has_save: false },
+                            NesRomEntry { name: "marioparty".into(), path: "D:/gbaRoms/Binaries/marioparty.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "megaman_battle1".into(), path: "D:/gbaRoms/Binaries/megaman_battle1.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "megaman_battle2".into(), path: "D:/gbaRoms/Binaries/megaman_battle2.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "metroid_fusion".into(), path: "D:/gbaRoms/Binaries/metroid_fusion.gba".into(), system: "gba".into(), size_bytes: 8_388_608, mapper: 0, battery_backed: true, has_save: false },
+                            NesRomEntry { name: "pokemon_emerald".into(), path: "D:/gbaRoms/Binaries/pokemon_emerald.gba".into(), system: "gba".into(), size_bytes: 16_777_216, mapper: 0, battery_backed: true, has_save: true },
+                            NesRomEntry { name: "contra".into(), path: "D:/fcRoms/contra.nes".into(), system: "nes".into(), size_bytes: 131_088, mapper: 2, battery_backed: false, has_save: false },
+                            NesRomEntry { name: "super_mario_bros".into(), path: "D:/fcRoms/super_mario_bros.nes".into(), system: "nes".into(), size_bytes: 40_976, mapper: 0, battery_backed: false, has_save: false },
+                        ];
+                        let lower = roms.iter().map(|r| r.name.to_lowercase()).collect();
+                        self.state.nes_studio = NesStudioState {
+                            snapshot: NesSnapshot {
+                                loaded: true,
+                                system: "gba".into(),
+                                frame_width: w,
+                                frame_height: h,
+                                rom_name: "golden-sun-the-lost-age-cn.gba".into(),
+                                rom_path: Some("D:/gbaRoms/Binaries/golden-sun-the-lost-age-cn.gba".into()),
+                                is_demo: false,
+                                paused: false,
+                                muted: false,
+                                filter: "pixellate".into(),
+                                speed: 1.0,
+                                frame_count: 1420,
+                                p1_mask: NES_BTN_A,
+                                p2_mask: 0,
+                                remote_p1_count: 0,
+                                remote_p2_count: 0,
+                                save_slots: [true, false, false, false],
+                                battery_backed: true,
+                                save_dir: Some("~/.quickagent/nes-saves".into()),
+                                audio_available: true,
+                                notice: None,
+                            },
+                            frame_handle: Some(iced::widget::image::Handle::from_rgba(w, h, rgba)),
+                            library_gba_dir: Some("D:/gbaRoms/Binaries".into()),
+                            library_system_filter: "gba".into(),
+                            library_roms: roms,
+                            library_lower_names: lower,
+                            library_open: true,
+                            cinema_mode: cinema,
+                            ..NesStudioState::default()
+                        };
                     }
                     Some("collapsed") => {
                         self.state.sidebar_collapsed = true;

@@ -274,6 +274,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arm7tdmi-emu"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -641,8 +652,18 @@ version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
 dependencies = [
+ "bincode_derive",
  "serde",
  "unty",
+]
+
+[[package]]
+name = "bincode_derive"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
+dependencies = [
+ "virtue",
 ]
 
 [[package]]
@@ -1413,6 +1434,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1867,6 +1903,16 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "dsp"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "log",
+ "num",
+]
 
 [[package]]
 name = "dtor"
@@ -2557,6 +2603,58 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gb-config"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+]
+
+[[package]]
+name = "gb-core"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "dsp",
+ "gb-config",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "gba-config"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+]
+
+[[package]]
+name = "gba-core"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "arm7tdmi-emu",
+ "bincode 2.0.1",
+ "crc",
+ "dsp",
+ "gb-core",
+ "gba-config",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3696,6 +3794,30 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jgenesis-common"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode 2.0.1",
+ "bytemuck",
+ "cfg-if",
+ "jgenesis-proc-macros",
+ "js-sys",
+ "log",
+ "time",
+]
+
+[[package]]
+name = "jgenesis-proc-macros"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "jni"
@@ -6224,9 +6346,13 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bincode 2.0.1",
  "cpal",
  "futures",
+ "gba-config",
+ "gba-core",
  "image",
+ "jgenesis-common",
  "libc",
  "serde",
  "serde_json",
@@ -6329,6 +6455,7 @@ dependencies = [
  "codex-workspace-mcp",
  "futures",
  "qa-plugin-design",
+ "qa-plugin-nes",
  "reqwest",
  "serde",
  "serde_json",
@@ -9322,6 +9449,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virtue"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vsimd"

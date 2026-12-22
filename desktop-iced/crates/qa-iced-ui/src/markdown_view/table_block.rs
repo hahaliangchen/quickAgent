@@ -109,6 +109,7 @@ pub(super) fn render_table_block<'a>(
     p: Palette,
     surface: MarkdownSurfaceTokens,
     cache: &MacTextCache,
+    on_link: &impl Fn(String) -> Message,
 ) -> Element<'a, Message> {
     let col_count = headers
         .len()
@@ -196,6 +197,7 @@ pub(super) fn render_table_block<'a>(
                             text_color,
                             p,
                             cache,
+                            on_link,
                         ),
                     ]
                     .spacing(6)
@@ -235,6 +237,7 @@ pub(super) fn render_table_block<'a>(
                             p.ink_3,
                             p,
                             cache,
+                            on_link,
                         ),
                     ]
                     .spacing(6)
@@ -248,7 +251,7 @@ pub(super) fn render_table_block<'a>(
                         || label.contains('$')
                         || label.contains('[');
                     if has_markup {
-                        render_rich_inline(label, 12.2, 18.0, inner_w, base_color, p, cache)
+                        render_rich_inline(label, 12.2, 18.0, inner_w, base_color, p, cache, on_link)
                     } else {
                         let weight = if ci == 0 {
                             CosmicWeight::MEDIUM

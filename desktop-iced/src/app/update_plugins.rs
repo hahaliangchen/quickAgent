@@ -43,6 +43,18 @@ impl QuickAgentApp {
                 Task::none()
             }
             Message::OpenStudioHome(slot_id) => {
+                // NES has its own built-in 392-game library rail, so clicking its card enters the
+                // console directly without an extra landing screen.
+                if slot_id == "nes" {
+                    return self.update(Message::Nes(NesMessage::Enter(None)));
+                }
+                // If another Studio app already has an active session/document open, resume it
+                // directly so navigating back never feels like losing work.
+                if self.state.running_office_summary(&slot_id).is_some()
+                    && let Some(sub_dock) = ActiveDock::from_office_slot_id(&slot_id)
+                {
+                    return self.update(Message::SelectDock(sub_dock));
+                }
                 self.state.active_dock = ActiveDock::Office;
                 self.state.studio_home_slot = Some(slot_id.clone());
                 self.state.studio_home_search.clear();
@@ -680,6 +692,10 @@ impl QuickAgentApp {
     pub(super) fn update_skill_hub(&mut self, msg: SkillHubMessage) -> Task<Message> {
         match msg {
             SkillHubMessage::SelectTab(tab) => {
+                if self.state.skill_market.tab != tab {
+                    self.state.skill_market.selected = None;
+                    self.state.skill_market.expanded_preview = None;
+                }
                 self.state.skill_market.tab = tab;
                 if tab == SkillsHubTab::Market
                     && self.state.skill_market.market_items.is_empty()
@@ -756,8 +772,14 @@ impl QuickAgentApp {
             SkillHubMessage::TogglePreview(skill_dir) => {
                 if self.state.skill_market.expanded_preview.as_deref() == Some(skill_dir.as_str()) {
                     self.state.skill_market.expanded_preview = None;
+                    if self.state.skill_market.selected
+                        == Some(SkillHubSelection::Skill(skill_dir))
+                    {
+                        self.state.skill_market.selected = None;
+                    }
                 } else {
-                    self.state.skill_market.expanded_preview = Some(skill_dir);
+                    self.state.skill_market.expanded_preview = Some(skill_dir.clone());
+                    self.state.skill_market.selected = Some(SkillHubSelection::Skill(skill_dir));
                 }
                 Task::none()
             }
@@ -901,8 +923,71 @@ impl QuickAgentApp {
                 Task::none()
             }
             SkillHubMessage::MarketQueryChanged(q) => {
+                self.state.skill_market.market_query = q.clone();
+                self.state.skill_market.query = q;
+                Task::none()
+            }
+            SkillHubMessage::QueryChanged(q) => {
+                self.state.skill_market.query = q.clone();
                 self.state.skill_market.market_query = q;
                 Task::none()
+            }
+            SkillHubMessage::ToggleAddPanel => {
+                self.state.skill_market.add_panel_open = !self.state.skill_market.add_panel_open;
+                Task::none()
+            }
+            SkillHubMessage::SelectItem(sel) => {
+                if sel.is_some() && self.state.skill_market.selected == sel {
+                    self.state.skill_market.selected = None;
+                    self.state.skill_market.expanded_preview = None;
+                } else {
+                    self.state.skill_market.expanded_preview = match &sel {
+                        Some(SkillHubSelection::Skill(dir)) => Some(dir.clone()),
+                        _ => None,
+                    };
+                    self.state.skill_market.selected = sel;
+                }
+                Task::none()
+            }
+            SkillHubMessage::RevealSkillDir(raw_path) => {
+                let clean = strip_verbatim_prefix(raw_path.trim());
+                let resolved = if let Some(rest) = clean
+                    .strip_prefix("~/")
+                    .or_else(|| clean.strip_prefix("~\\"))
+                {
+                    let home = std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .unwrap_or_default();
+                    if home.is_empty() {
+                        std::path::PathBuf::from(&clean)
+                    } else {
+                        std::path::PathBuf::from(home).join(rest)
+                    }
+                } else {
+                    let p = std::path::Path::new(&clean);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        let ws = self.state.active_workspace();
+                        if ws.trim().is_empty() {
+                            p.to_path_buf()
+                        } else {
+                            std::path::Path::new(&ws).join(p)
+                        }
+                    }
+                };
+                let target = if resolved.is_file() {
+                    resolved.parent().unwrap_or(&resolved).to_path_buf()
+                } else {
+                    resolved
+                };
+                if target.exists() {
+                    let norm = strip_verbatim_prefix(&target.to_string_lossy());
+                    let _ = open_path_in_os(Path::new(&norm));
+                    self.notify_toast(format!("已打开目录：{}", workspace_basename(&norm)), false)
+                } else {
+                    self.notify_toast(format!("目录不存在：{}", clean), true)
+                }
             }
             SkillHubMessage::InstallMarketSkill(item) => {
                 if self.state.skill_market.installing_slug.is_some() {

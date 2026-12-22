@@ -243,6 +243,8 @@ impl QuickAgentApp {
             design_studio: DesignStudioState::default(),
             medical_studio: MedicalStudioState::default(),
             nes_studio: NesStudioState::default(),
+            last_office_dock: None,
+            nes_auto_paused_on_leave: false,
             external_studio_context: None,
             dismissed_external_studio_ctx: None,
 
@@ -617,55 +619,73 @@ impl QuickAgentApp {
         if status != event::Status::Ignored {
             return None;
         }
-        let (key, pressed) = match event {
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if !modifiers.command() && !modifiers.alt() =>
-            {
-                (key, true)
-            }
-            Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => (key, false),
+        let (key, physical_key, pressed, repeat) = match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                repeat,
+                ..
+            }) if !modifiers.command() && !modifiers.alt() => (key, *physical_key, true, *repeat),
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key, physical_key, ..
+            }) => (key, *physical_key, false, false),
             _ => return None,
         };
+        use keyboard::key::{Code, Physical};
         if pressed {
-            match key {
-                Key::Named(Named::F5) => return Some(Message::Nes(NesMessage::SaveSlot(0))),
-                Key::Named(Named::F8) => return Some(Message::Nes(NesMessage::LoadSlot(0))),
-                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
-                    return Some(Message::Nes(NesMessage::TogglePause));
+            match (physical_key, key) {
+                (Physical::Code(Code::F5), _) | (_, Key::Named(Named::F5)) => {
+                    return Some(Message::Nes(NesMessage::SaveSlot(0)));
                 }
-                Key::Character(c) if c.eq_ignore_ascii_case("m") => {
-                    return Some(Message::Nes(NesMessage::ToggleMute));
+                (Physical::Code(Code::F8), _) | (_, Key::Named(Named::F8)) => {
+                    return Some(Message::Nes(NesMessage::LoadSlot(0)));
                 }
                 _ => {}
             }
         }
-        let mapped: Option<(u8, u16)> = match key {
-            // 1P: WASD + J(B) / K(A) + U(TurboB) / I(TurboA) + Enter(Start) + Shift/V(Select)
-            Key::Character(c) if c.eq_ignore_ascii_case("w") => Some((1, NES_BTN_UP)),
-            Key::Character(c) if c.eq_ignore_ascii_case("s") => Some((1, NES_BTN_DOWN)),
-            Key::Character(c) if c.eq_ignore_ascii_case("a") => Some((1, NES_BTN_LEFT)),
-            Key::Character(c) if c.eq_ignore_ascii_case("d") => Some((1, NES_BTN_RIGHT)),
-            Key::Character(c) if c.eq_ignore_ascii_case("j") => Some((1, NES_BTN_B)),
-            Key::Character(c) if c.eq_ignore_ascii_case("k") => Some((1, NES_BTN_A)),
-            Key::Character(c) if c.eq_ignore_ascii_case("u") => Some((1, NES_BTN_TURBO_B)),
-            Key::Character(c) if c.eq_ignore_ascii_case("i") => Some((1, NES_BTN_TURBO_A)),
-            Key::Character(c) if c.eq_ignore_ascii_case("v") => Some((1, NES_BTN_SELECT)),
-            Key::Named(Named::Enter | Named::Space) => Some((1, NES_BTN_START)),
-            Key::Named(Named::Shift) => Some((1, NES_BTN_SELECT)),
-            // 2P local keyboard: Arrow keys + , (B) / . (A)
-            Key::Named(Named::ArrowUp) => Some((2, NES_BTN_UP)),
-            Key::Named(Named::ArrowDown) => Some((2, NES_BTN_DOWN)),
-            Key::Named(Named::ArrowLeft) => Some((2, NES_BTN_LEFT)),
-            Key::Named(Named::ArrowRight) => Some((2, NES_BTN_RIGHT)),
-            Key::Character(c) if c.as_str() == "," => Some((2, NES_BTN_B)),
-            Key::Character(c) if c.as_str() == "." => Some((2, NES_BTN_A)),
-            _ => None,
+        // Canonicalize physical key code first so Windows Chinese IME never swallows game keys,
+        // and forward to `update_nes` for live custom keybindings & interactive rebinding.
+        let code_str: Option<String> = match physical_key {
+            Physical::Code(c) => Some(format!("{c:?}")),
+            _ => match key {
+                Key::Named(Named::Enter) => Some("Enter".into()),
+                Key::Named(Named::Space) => Some("Space".into()),
+                Key::Named(Named::Escape) => Some("Escape".into()),
+                Key::Named(Named::Shift) => Some("ShiftLeft".into()),
+                Key::Named(Named::ArrowUp) => Some("ArrowUp".into()),
+                Key::Named(Named::ArrowDown) => Some("ArrowDown".into()),
+                Key::Named(Named::ArrowLeft) => Some("ArrowLeft".into()),
+                Key::Named(Named::ArrowRight) => Some("ArrowRight".into()),
+                Key::Character(ch) if ch.len() == 1 => {
+                    let b = ch.as_bytes()[0];
+                    if b.is_ascii_alphabetic() {
+                        Some(format!("Key{}", (b as char).to_ascii_uppercase()))
+                    } else if b.is_ascii_digit() {
+                        Some(format!("Digit{}", b as char))
+                    } else {
+                        match b as char {
+                            ',' => Some("Comma".into()),
+                            '.' => Some("Period".into()),
+                            ';' => Some("Semicolon".into()),
+                            '\'' => Some("Quote".into()),
+                            '/' => Some("Slash".into()),
+                            '[' => Some("BracketLeft".into()),
+                            ']' => Some("BracketRight".into()),
+                            '-' => Some("Minus".into()),
+                            '=' => Some("Equal".into()),
+                            _ => None,
+                        }
+                    }
+                }
+                _ => None,
+            },
         };
-        mapped.map(|(player, bit)| {
-            Message::Nes(NesMessage::KeyInput {
-                player,
-                bit,
+        code_str.map(|code| {
+            Message::Nes(NesMessage::RawKey {
+                code,
                 pressed,
+                repeat,
             })
         })
     }
@@ -836,10 +856,21 @@ impl QuickAgentApp {
                 Self::nes_key_event(&ev, status)
             }));
             if self.state.nes_studio.snapshot.loaded && !self.state.nes_studio.snapshot.paused {
-                subscriptions.push(
-                    time::every(Duration::from_millis(16))
-                        .map(|_| Message::Nes(NesMessage::FrameTick)),
-                );
+                let embedded = self
+                    .state
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.is_embedded());
+                if embedded {
+                    // VSync-locked zero-HTTP polling for silky-smooth 60 FPS without timer jitter.
+                    subscriptions
+                        .push(window::frames().map(|_| Message::Nes(NesMessage::FrameTick)));
+                } else {
+                    subscriptions.push(
+                        time::every(Duration::from_millis(16))
+                            .map(|_| Message::Nes(NesMessage::FrameTick)),
+                    );
+                }
             }
         }
         if self.state.resizing_side.is_some() {
@@ -888,7 +919,7 @@ impl QuickAgentApp {
             ActiveDock::Git => views::workbenches::view_git(&self.state, p),
             ActiveDock::Ssh => views::ssh::view_ssh(&self.state, p),
             ActiveDock::Office => views::office::view_office_hub(&self.state, p),
-            ActiveDock::Plugins => views::extra_views::view_skills(&self.state, p),
+            ActiveDock::Plugins => views::extra_views::view_skills(&self.state, p, &self.text_cache),
             ActiveDock::Database => views::db::view_db(&self.state, p),
             ActiveDock::Markdown => views::office::view_markdown_studio(&self.state, p, &self.text_cache),
             ActiveDock::Word => views::office::view_word_studio(&self.state, p),

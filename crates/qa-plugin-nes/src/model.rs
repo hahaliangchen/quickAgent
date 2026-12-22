@@ -6,9 +6,12 @@ use tetanes_core::input::JoypadBtn;
 pub const NES_WIDTH: u32 = 256;
 pub const NES_HEIGHT: u32 = 240;
 pub const NES_RGBA_LEN: usize = (NES_WIDTH as usize) * (NES_HEIGHT as usize) * 4;
+pub const GBA_WIDTH: u32 = 240;
+pub const GBA_HEIGHT: u32 = 160;
+pub const GBA_RGBA_LEN: usize = (GBA_WIDTH as usize) * (GBA_HEIGHT as usize) * 4;
 pub const SAVE_SLOT_COUNT: usize = 4;
 
-/// Standard NES joypad button bitmask (fits cleanly into 10 bits; base 8 buttons fit in 1 byte for Netplay).
+/// Unified retro controller button bitmask (NES 10 bits + GBA L/R shoulder buttons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum NesButton {
@@ -22,6 +25,8 @@ pub enum NesButton {
     Right = 1 << 7,
     TurboA = 1 << 8,
     TurboB = 1 << 9,
+    L = 1 << 10,
+    R = 1 << 11,
 }
 
 impl NesButton {
@@ -46,10 +51,12 @@ impl NesButton {
             "start" => Some(Self::Start),
             "up" | "u" => Some(Self::Up),
             "down" | "d" => Some(Self::Down),
-            "left" | "l" => Some(Self::Left),
-            "right" | "r" => Some(Self::Right),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
             "turbo_a" | "turboa" | "ta" => Some(Self::TurboA),
             "turbo_b" | "turbob" | "tb" => Some(Self::TurboB),
+            "l" | "shoulder_l" => Some(Self::L),
+            "r" | "shoulder_r" => Some(Self::R),
             _ => None,
         }
     }
@@ -69,10 +76,26 @@ pub fn parse_button_list(names: &[String]) -> u16 {
     mask
 }
 
-/// Serializable snapshot of the NES console returned by `/agent/nes/state` and `nes__status`.
+fn default_system() -> String {
+    "nes".into()
+}
+fn default_frame_width() -> u32 {
+    NES_WIDTH
+}
+fn default_frame_height() -> u32 {
+    NES_HEIGHT
+}
+
+/// Serializable snapshot of the retro console (FC/NES + GBA) returned by `/agent/nes/state`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NesSnapshot {
     pub loaded: bool,
+    #[serde(default = "default_system")]
+    pub system: String,
+    #[serde(default = "default_frame_width")]
+    pub frame_width: u32,
+    #[serde(default = "default_frame_height")]
+    pub frame_height: u32,
     pub rom_name: String,
     pub rom_path: Option<String>,
     pub is_demo: bool,
@@ -86,6 +109,10 @@ pub struct NesSnapshot {
     pub remote_p1_count: usize,
     pub remote_p2_count: usize,
     pub save_slots: [bool; SAVE_SLOT_COUNT],
+    #[serde(default)]
+    pub battery_backed: bool,
+    #[serde(default)]
+    pub save_dir: Option<String>,
     pub audio_available: bool,
     pub notice: Option<String>,
 }
@@ -94,6 +121,9 @@ impl Default for NesSnapshot {
     fn default() -> Self {
         Self {
             loaded: false,
+            system: "nes".into(),
+            frame_width: NES_WIDTH,
+            frame_height: NES_HEIGHT,
             rom_name: String::new(),
             rom_path: None,
             is_demo: false,
@@ -107,8 +137,32 @@ impl Default for NesSnapshot {
             remote_p1_count: 0,
             remote_p2_count: 0,
             save_slots: [false; SAVE_SLOT_COUNT],
+            battery_backed: false,
+            save_dir: None,
             audio_available: false,
             notice: None,
         }
     }
+}
+
+/// One discovered local retro cartridge entry (FC/NES or GBA).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NesRomEntry {
+    pub name: String,
+    pub path: String,
+    #[serde(default = "default_system")]
+    pub system: String,
+    pub size_bytes: u64,
+    pub mapper: u16,
+    pub battery_backed: bool,
+    pub has_save: bool,
+}
+
+/// Current ROM library directories (FC/NES + GBA) and their discovered cartridges.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NesLibrarySnapshot {
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub gba_dir: Option<String>,
+    pub roms: Vec<NesRomEntry>,
 }

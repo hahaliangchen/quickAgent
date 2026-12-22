@@ -367,6 +367,16 @@ pub enum SkillsHubTab {
     #[default]
     Installed,
     Market,
+    Plugins,
+    Runtime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillHubSelection {
+    Skill(String),
+    Market(String),
+    Package(String),
+    Mcp(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,6 +412,9 @@ pub struct SkillMarketUiState {
     pub installed_skills: Vec<crate::kernel::InstalledSkillEntry>,
     pub global_root: String,
     pub expanded_preview: Option<String>,
+    pub selected: Option<SkillHubSelection>,
+    pub query: String,
+    pub add_panel_open: bool,
     pub sources: Vec<crate::kernel::SkillMarketSource>,
     pub active_source_id: String,
     pub market_items: Vec<crate::kernel::MarketSkillItem>,

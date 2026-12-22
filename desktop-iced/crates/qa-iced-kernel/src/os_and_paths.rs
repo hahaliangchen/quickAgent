@@ -328,7 +328,9 @@ pub fn pick_local_file_dialog_with_filter(
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
             let mut dialog = rfd::FileDialog::new().set_title(title);
             if !extensions.is_empty() {
-                dialog = dialog.add_filter(filter_label, extensions);
+                dialog = dialog
+                    .add_filter(filter_label, extensions)
+                    .add_filter("All Files", &["*"]);
             }
             return dialog
                 .pick_file()

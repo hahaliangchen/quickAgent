@@ -291,9 +291,9 @@ fn meta_for_slot(slot_id: &str) -> StudioHomeMeta {
             ],
         },
         "nes" => StudioHomeMeta {
-            title: "红白机游戏机",
-            subtitle: "纯 Rust 60 FPS NES/FC 模拟器 · 8-bit 音效、即时存档与手机 2P 联机",
-            formats: ".nes / .zip",
+            title: "复古游戏机",
+            subtitle: "纯 Rust 60 FPS 双核主机（FC 红白机 + GBA 掌机）· 本地持久存档与手机 2P 联机",
+            formats: ".nes / .gba / .zip",
             primary_cta: "启动演示卡带",
             primary_template: "demo",
             cards: &[
@@ -306,15 +306,15 @@ fn meta_for_slot(slot_id: &str) -> StudioHomeMeta {
                 },
                 QuickCreateCard {
                     template_key: "pick_rom",
-                    title: "插入本地 .nes 卡带",
-                    desc: "支持 .nes 与 .zip（兼容 MMC1/MMC3/UxROM 等主流卡带）",
-                    badge: ".nes",
+                    title: "插入本地 FC / GBA 卡带",
+                    desc: "支持 .nes / .gba / .zip 及无后缀卡带，自动识别内核启动",
+                    badge: ".nes/.gba",
                     primary: false,
                 },
                 QuickCreateCard {
                     template_key: "enter",
-                    title: "进入游戏机主机",
-                    desc: "打开红白机主界面，获取手机 2P 联机手柄链接",
+                    title: "进入复古游戏主机",
+                    desc: "打开游戏机主界面与本地卡带库（FC + GBA）",
                     badge: "主机",
                     primary: false,
                 },

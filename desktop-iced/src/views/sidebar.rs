@@ -33,14 +33,14 @@ fn short_model_name(model: &str) -> &str {
 
 fn paper_tooltip<'a, M: 'a>(
     target: impl Into<Element<'a, M>>,
-    tip: &'static str,
+    tip: impl Into<String>,
     p: Palette,
 ) -> Element<'a, M> {
     let fg = rgba(p.ink_1);
     tooltip(
         target,
         container(
-            text(tip)
+            text(tip.into())
                 .size(11.5)
                 .shaping(text::Shaping::Advanced)
                 .color(fg),
@@ -97,7 +97,21 @@ pub fn view_dock<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             {
                 Message::StartNewChat
             }
+            Some(ActiveDock::Office) => Message::SelectOfficeDockSmart,
             Some(tab) => Message::SelectDock(tab),
+        };
+        let tip: String = if tab_opt == Some(ActiveDock::Office) {
+            if app.active_dock.is_office_studio_app() {
+                "返回办公创作台（查看全部软件）".to_owned()
+            } else if let Some((_dock, _slot, title, detail)) =
+                app.running_office_apps().into_iter().next()
+            {
+                format!("回到 {title} · {detail}")
+            } else {
+                label.to_owned()
+            }
+        } else {
+            label.to_owned()
         };
         let btn = button(
             container(dock_icon(icon, 24.0, icon_color))
@@ -112,7 +126,7 @@ pub fn view_dock<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         .style(flat_button(bg, hover_bg, ink1, leaf_stamp_radius()))
         .on_press(msg);
 
-        top_group = top_group.push(paper_tooltip(btn, label, p));
+        top_group = top_group.push(paper_tooltip(btn, tip, p));
     }
 
     let has_update_badge = app.app_update.has_pending_badge();
@@ -385,7 +399,8 @@ pub fn view_sidebar<'a>(
     };
     let cta_bg = if dark { brand } else { ink1 };
     let cta_fg = if dark { p.brand_ink } else { Color::WHITE };
-    let new_chat_btn = crate::widgets::leaf_parallelogram_button(
+    let cta_hover = if dark { brand_deep } else { brand };
+    let new_chat_btn = button(
         container(
             row![
                 ui_icon(UiIcon::Plus, 14.0, cta_fg),
@@ -400,11 +415,10 @@ pub fn view_sidebar<'a>(
         )
         .width(Length::Fill)
         .align_x(Alignment::Center),
-        cta_bg,
-        if dark { brand_deep } else { brand },
     )
     .width(Length::Fill)
-    .padding([9, 18])
+    .padding([8, 18])
+    .style(flat_button(cta_bg, cta_hover, cta_fg, capsule_cut_radius()))
     .on_press(Message::StartNewChat);
 
     let mode_tab = |target: SidebarMode, icon: UiIcon, label: &'static str| {

@@ -6,13 +6,12 @@ use crate::icons::{
     DockIcon, UiIcon, dock_icon, ui_icon,
 };
 use crate::state::*;
+use crate::text_cache::MacTextCache;
 use crate::theme::*;
-use crate::views::typography::{self as typo, TextTone, TitleLevel};
+use crate::views::typography::{self as typo, TitleLevel};
 use crate::views::{
-    bold_font, leaf_primary_btn, mono_font, panel_resizer, semibold_font, split_portions,
-    status_color, ui_font,
+    bold_font, leaf_primary_btn, mono_font, semibold_font, ui_font,
 };
-use crate::widgets::leaf_dot;
 use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Color, Element, Length, Padding};
 
@@ -224,29 +223,179 @@ pub fn view_ssh_server_modal_overlay<'a>(
 }
 
 // =========================================================================
-// PHASE 8 (T37–T38) · SKILLS, PLUGINS & PLUGIN PAGE HOST (INCLUDING DAILY REPORT)
+// PHASE 8 (T37–T38) · PURE-PAPER SKILLS & PLUGINS HUB (MASTER-DETAIL)
 // =========================================================================
 
-pub fn view_skills<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
+pub fn view_skills<'a>(
+    app: &'a AppRuntime,
+    p: Palette,
+    text_cache: &'a MacTextCache,
+) -> Element<'a, Message> {
+    let is_dark = app.tone.is_dark();
     let ink1 = rgba(p.ink_1);
     let ink2 = rgba(p.ink_2);
     let ink3 = rgba(p.ink_3);
     let brand = rgba(p.brand);
     let brand_deep = rgba(p.brand_deep);
-    let coral = rgba(p.coral);
 
     // G02 · Mounted built-in plugin page host (`daily-report/page.tsx`) — owns its unified 52px header
     if app.active_plugin_page.as_deref() == Some("daily-report") {
         return crate::views::workbenches::view_daily_report(app, p);
     }
 
-    let active_tab = app.skill_market.tab;
-    let skill_count = app.skill_market.installed_skills.len();
+    let sm = &app.skill_market;
+    let active_tab = sm.tab;
+    let skill_count = sm.installed_skills.len();
+    let active_skills = sm
+        .installed_skills
+        .iter()
+        .filter(|s| s.enabled && s.scope != "external")
+        .count();
     let pkg_count = app
         .plugins_inventory
         .as_ref()
         .map(|inv| inv.packages.len())
         .unwrap_or(0);
+    let active_pkgs = app
+        .plugins_inventory
+        .as_ref()
+        .map(|inv| inv.packages.iter().filter(|pk| pk.enabled).count())
+        .unwrap_or(0);
+    let mcp_count = app
+        .plugins_inventory
+        .as_ref()
+        .map(|inv| inv.mcp_servers.len())
+        .unwrap_or(0);
+    let rt_count = app
+        .plugins_inventory
+        .as_ref()
+        .map(|inv| inv.plugins.len())
+        .unwrap_or(0);
+
+    let summary_text = format!("{} 已启用 · {} MCP", active_skills + active_pkgs, mcp_count);
+
+    // 1. Clean 60px Pure-Paper Top Header (aligned with Office Hub & Studio Home)
+    let search_box = container(
+        row![
+            ui_icon(UiIcon::Search, 13.0, ink3),
+            text_input("搜索技能、插件或 MCP…", &sm.query)
+                .on_input(|v| Message::SkillHub(SkillHubMessage::QueryChanged(v)))
+                .size(12.0)
+                .padding([4, 2])
+                .width(Length::Fixed(200.0))
+                .style(borderless_input(p)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 13])
+    .style(move |_| {
+        flat_surface(p.bg_paper, 999.0.into())
+            .shadow(super::skills_hub::card_shadow(is_dark, false))
+    });
+
+    let add_cta: Element<'a, Message> = if sm.add_panel_open {
+        button(
+            text("收起添加")
+                .size(12.0)
+                .font(semibold_font())
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(brand_deep),
+        )
+        .padding([7, 15])
+        .style(flat_button(
+            p.brand_soft,
+            p.bg_tint_hover,
+            brand_deep,
+            capsule_cut_radius(),
+        ))
+        .on_press(Message::SkillHub(SkillHubMessage::ToggleAddPanel))
+        .into()
+    } else {
+        button(
+            text("＋ 添加 / 导入")
+                .size(12.0)
+                .font(semibold_font())
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(p.brand_ink),
+        )
+        .padding([7, 15])
+        .style(flat_button(
+            brand,
+            brand_deep,
+            p.brand_ink,
+            capsule_cut_radius(),
+        ))
+        .on_press(Message::SkillHub(SkillHubMessage::ToggleAddPanel))
+        .into()
+    };
+
+    let top_header = container(
+        row![
+            container(dock_icon(DockIcon::Plugins, 18.0, brand))
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| flat_surface(p.brand_soft, leaf_stamp_radius())),
+            column![
+                typo::title("技能与插件", TitleLevel::H3, p),
+                typo::caption(summary_text, p),
+            ]
+            .spacing(1),
+            space::horizontal(),
+            search_box,
+            button(
+                text("刷新")
+                    .size(11.8)
+                    .font(semibold_font())
+                    .wrapping(text::Wrapping::None)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink2),
+            )
+            .padding([7, 13])
+            .style(flat_button(
+                p.bg_tint_solid,
+                p.bg_tint_hover,
+                ink1,
+                capsule_cut_radius(),
+            ))
+            .on_press(Message::LoadPluginsInventory),
+            add_cta,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .height(Length::Fixed(64.0))
+    .width(Length::Fill)
+    .padding(Padding::from([0, 26]))
+    .align_y(Alignment::Center);
+
+    // 2. Unified Collapsible Add / Import Mint Panel
+    let target_pill = |label: &'static str, target: SkillInstallTarget| {
+        let active = sm.install_target == target;
+        button(
+            text(label)
+                .size(11.0)
+                .font(if active { bold_font() } else { semibold_font() })
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(if active { brand_deep } else { ink3 }),
+        )
+        .padding([4, 10])
+        .style(flat_button(
+            if active { p.brand_soft } else { p.bg_paper },
+            p.bg_tint_hover,
+            ink1,
+            999.0.into(),
+        ))
+        .on_press(Message::SkillHub(SkillHubMessage::SetInstallTarget(target)))
+    };
+
+    // 3. Segmented Navigation (4 focused tabs) + Contextual Sub-Filters
     let tab_btn = |label: String, tab: SkillsHubTab| {
         let active = active_tab == tab;
         button(
@@ -257,9 +406,13 @@ pub fn view_skills<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> 
                 .shaping(text::Shaping::Advanced)
                 .color(if active { brand_deep } else { ink2 }),
         )
-        .padding([5, 12])
+        .padding([6, 13])
         .style(flat_button(
-            if active { p.brand_soft } else { Color::TRANSPARENT },
+            if active {
+                p.brand_soft
+            } else {
+                Color::TRANSPARENT
+            },
             p.bg_tint_hover,
             ink1,
             999.0.into(),
@@ -269,11 +422,13 @@ pub fn view_skills<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> 
 
     let tab_switcher = container(
         row![
-            tab_btn(
-                format!("已安装 · {skill_count} Skill / {pkg_count} 插件"),
-                SkillsHubTab::Installed,
-            ),
+            tab_btn(format!("技能  {skill_count}"), SkillsHubTab::Installed),
             tab_btn("技能市场".to_owned(), SkillsHubTab::Market),
+            tab_btn(
+                format!("插件与 MCP  {}", pkg_count + mcp_count),
+                SkillsHubTab::Plugins,
+            ),
+            tab_btn(format!("运行时  {rt_count}"), SkillsHubTab::Runtime),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
@@ -281,457 +436,237 @@ pub fn view_skills<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> 
     .padding([3, 4])
     .style(move |_| flat_surface(p.bg_tint_solid, 999.0.into()));
 
-    let top_header = container(
-        row![
-            dock_icon(DockIcon::Plugins, 19.0, brand),
-            typo::title("技能与插件", TitleLevel::H3, p),
-            tab_switcher,
-            space::horizontal(),
-            container(
-                row![
-                    text_input("输入本地技能包路径或远端 URL…", &app.skill_install_path)
-                        .on_input(Message::SkillInstallPathChanged)
-                        .on_submit(Message::InstallSkillPackage)
-                        .size(12.0)
-                        .width(Length::Fixed(210.0))
-                        .style(borderless_input(p)),
-                    leaf_primary_btn("安装", p, Message::InstallSkillPackage),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([3, 9])
-            .style(move |_| flat_surface(p.bg_tint_solid, composer_radius())),
-            button(
-                text("刷新")
-                    .size(11.5)
-                    .wrapping(text::Wrapping::None)
-                    .shaping(text::Shaping::Advanced)
-                    .color(ink2),
-            )
-            .padding([6, 12])
-            .style(flat_button(p.bg_tint_solid, p.bg_tint_hover, ink1, capsule_cut_radius()))
-            .on_press(Message::LoadPluginsInventory),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .height(Length::Fixed(54.0))
-    .width(Length::Fill)
-    .padding(Padding::from([0, 22]))
-    .align_y(Alignment::Center);
-
-    if active_tab == SkillsHubTab::Market {
-        let market_body = super::skills_hub::view_skill_market_tab(app, p);
-        return column![
-            top_header,
-            container(paper_scroll(market_body, p).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(Padding {
-                    top: 8.0,
-                    right: 22.0,
-                    bottom: 20.0,
-                    left: 22.0,
-                }),
-        ]
-        .spacing(0)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
-    }
-
-    // Built-in studios & docks already live as first-class entries in the left Dock / Office Hub.
-    // Keep 扩展页面 focused on standalone extension pages (Daily Report + third-party plugin pages).
-    let is_builtin_dock_pkg = |id: &str| {
-        matches!(
-            id,
-            "daily-report"
-                | "blueprint"
-                | "git"
-                | "ssh"
-                | "db"
-                | "word"
-                | "excel"
-                | "ppt"
-                | "pdf"
-                | "markdown"
-                | "design"
+    let filter_pill = |label: &'static str, filter: SkillScopeFilter| {
+        let active = sm.scope_filter == filter;
+        button(
+            text(label)
+                .size(11.2)
+                .font(if active { bold_font() } else { semibold_font() })
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(if active { brand_deep } else { ink3 }),
         )
+        .padding([5, 11])
+        .style(flat_button(
+            if active {
+                p.brand_soft
+            } else {
+                p.bg_tint_solid
+            },
+            p.bg_tint_hover,
+            ink1,
+            999.0.into(),
+        ))
+        .on_press(Message::SkillHub(SkillHubMessage::SetScopeFilter(filter)))
     };
 
-    let mut page_cards: Vec<Element<'a, Message>> = Vec::new();
-    if app.daily_report_available() {
-        page_cards.push(
-            button(
-                row![
-                    container(ui_icon(UiIcon::Doc, 18.0, brand_deep))
-                        .width(Length::Fixed(34.0))
-                        .height(Length::Fixed(34.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .style(move |_| flat_surface(p.brand_soft, leaf_stamp_radius())),
-                    column![
-                        row![
-                            text("工作日报")
-                                .size(13.5)
-                                .font(bold_font())
-                                .wrapping(text::Wrapping::None)
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink1),
-                            text("daily-report")
-                                .size(11.0)
-                                .font(mono_font())
-                                .wrapping(text::Wrapping::None)
-                                .color(ink3),
-                            space::horizontal(),
-                            text("→").size(13.0).color(brand_deep),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill),
-                        text("日历回顾、昨日内容继承、三段式表单与远端提交")
-                            .size(11.5)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink3),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .padding([12, 14])
-            .width(Length::Fill)
-            .style(flat_button(p.bg_paper, p.bg_tint_hover, ink1, 12.0.into()))
-            .on_press(Message::OpenPluginPage(Some("daily-report".into())))
-            .into(),
-        );
-    }
-
-    if let Some(inv) = &app.plugins_inventory {
-        for pkg in &inv.packages {
-            if !pkg.enabled || pkg.pages.is_empty() || is_builtin_dock_pkg(&pkg.id) {
-                continue;
-            }
-            for pg in &pkg.pages {
-                if pg.id == "studio-iced" || pg.renderer == "iced" {
-                    continue;
-                }
-                let title = if pg.title.is_empty() || pg.title == pkg.title {
-                    pkg.title.clone()
-                } else {
-                    format!("{} · {}", pkg.title, pg.title)
-                };
-                let subtitle = if !pkg.description.trim().is_empty() {
-                    pkg.description.clone()
-                } else {
-                    format!("外部插件页 · {} / {}", pkg.id, pg.id)
-                };
-                page_cards.push(
-                    button(
-                        row![
-                            container(ui_icon(UiIcon::Doc, 17.0, ink2))
-                                .width(Length::Fixed(34.0))
-                                .height(Length::Fixed(34.0))
-                                .align_x(Alignment::Center)
-                                .align_y(Alignment::Center)
-                                .style(move |_| flat_surface(p.bg_tint_solid, leaf_stamp_radius())),
-                            column![
-                                row![
-                                    text(title)
-                                        .size(13.5)
-                                        .font(bold_font())
-                                        .wrapping(text::Wrapping::None)
-                                        .shaping(text::Shaping::Advanced)
-                                        .color(ink1),
-                                    text(format!("{}/{}", pkg.id, pg.id))
-                                        .size(10.5)
-                                        .font(mono_font())
-                                        .wrapping(text::Wrapping::None)
-                                        .color(ink3),
-                                    space::horizontal(),
-                                    text("↗").size(13.0).color(brand_deep),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center)
-                                .width(Length::Fill),
-                                text(subtitle)
-                                    .size(11.5)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(ink3),
-                            ]
-                            .spacing(3)
-                            .width(Length::Fill),
-                        ]
-                        .spacing(12)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill),
-                    )
-                    .padding([12, 14])
-                    .width(Length::Fill)
-                    .style(flat_button(p.bg_paper, p.bg_tint_hover, ink1, 12.0.into()))
-                    .on_press(Message::OpenPluginWebPage {
-                        owner: pkg.id.clone(),
-                        page: pg.id.clone(),
-                    })
-                    .into(),
-                );
-            }
+    let sub_controls: Element<'a, Message> = match active_tab {
+        SkillsHubTab::Installed => row![
+            filter_pill("全部", SkillScopeFilter::All),
+            filter_pill("全局", SkillScopeFilter::Global),
+            filter_pill("当前项目", SkillScopeFilter::Project),
+            filter_pill("外部发现", SkillScopeFilter::External),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        SkillsHubTab::Market => row![
+            typo::caption("安装目标：", p),
+            target_pill("全局（全部项目）", SkillInstallTarget::Global),
+            target_pill("当前项目", SkillInstallTarget::Project),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        SkillsHubTab::Plugins => {
+            typo::caption("点击卡片可在右侧展开工具清单或连接详情", p).into()
         }
-    }
-
-    let mut content = column![].spacing(22).width(Length::Fill);
-
-    if !page_cards.is_empty() {
-        let mut grid = column![].spacing(10).width(Length::Fill);
-        let mut iter = page_cards.into_iter();
-        loop {
-            let mut row_items: Vec<Element<'a, Message>> = Vec::with_capacity(3);
-            for _ in 0..3 {
-                if let Some(card) = iter.next() {
-                    row_items.push(card);
-                } else {
-                    break;
-                }
-            }
-            if row_items.is_empty() {
-                break;
-            }
-            let len = row_items.len();
-            let mut r = row![].spacing(14).width(Length::Fill);
-            for card in row_items {
-                r = r.push(card);
-            }
-            for _ in len..3 {
-                r = r.push(container(space::horizontal()).width(Length::Fill));
-            }
-            grid = grid.push(r);
+        SkillsHubTab::Runtime => {
+            typo::caption("内核托管运行时插件与插槽拓扑", p).into()
         }
-        content = content.push(
-            column![
-                row![
-                    typo::title("扩展页面", TitleLevel::H4, p),
-                    typo::caption("内置工作台与 Office 创作工具可直接从左侧栏或创作台打开", p),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                grid,
-            ]
-            .spacing(8)
+    };
+
+    let nav_strip = container(
+        row![tab_switcher, space::horizontal(), sub_controls]
+            .spacing(12)
+            .align_y(Alignment::Center)
             .width(Length::Fill),
-        );
-    }
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 2.0,
+        right: 26.0,
+        bottom: 12.0,
+        left: 26.0,
+    });
 
-    // Unified SKILL.md section (Project, Global ~/.agents/skills, Imported, and External tools)
-    content = content.push(super::skills_hub::view_installed_skills_section(app, p));
+    // 4. Master-Detail Body
+    let drawer = super::skills_hub_drawer::view_detail_drawer(app, p, text_cache);
+    let cols = if drawer.is_some() {
+        2
+    } else if app.window_width >= 1360.0 {
+        3
+    } else {
+        2
+    };
 
-    if let Some(inv) = &app.plugins_inventory {
-        let mut pcol = column![
-            row![
-                typo::title(format!("已安装技能包 ({})", inv.packages.len()), TitleLevel::H4, p),
-            ]
-            .align_y(Alignment::Center),
+    let tab_body = match active_tab {
+        SkillsHubTab::Installed => super::skills_hub::view_installed_skills_grid(app, p, cols),
+        SkillsHubTab::Market => super::skills_hub::view_skill_market_tab(app, p, cols),
+        SkillsHubTab::Plugins => super::skills_hub::view_plugins_and_mcp_tab(app, p, cols),
+        SkillsHubTab::Runtime => super::skills_hub::view_runtime_tab(app, p),
+    };
+
+    let main_scroll = paper_scroll(
+        container(tab_body)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 4.0,
+                right: 4.0,
+                bottom: 24.0,
+                left: 2.0,
+            }),
+        p,
+    )
+    .height(Length::Fill);
+
+    let body_row: Element<'a, Message> = if let Some(drawer_el) = drawer {
+        row![
+            container(main_scroll)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            // Leave bottom clearance so the global bottom-right 44px AI chat FAB never overlaps drawer footer actions.
+            container(drawer_el)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 58.0,
+                    left: 0.0,
+                }),
         ]
-        .spacing(2);
+        .spacing(20)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        container(main_scroll)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
 
-        if inv.packages.is_empty() {
-            pcol = pcol.push(
-                container(typo::caption("暂未安装技能包，可在右上角输入本地路径或远端 URL 安装。", p))
-                    .padding([10, 4]),
-            );
-        } else {
-            for pkg in &inv.packages {
-                let meta = format!(
-                    "{} · {} 工具 · 来源 {}",
-                    pkg.name,
-                    pkg.tools.len(),
-                    pkg.origin
-                );
-                pcol = pcol.push(
-                    container(
-                        row![
-                            leaf_dot(6.5, if pkg.enabled { brand } else { rgba(p.ink_4) }),
-                            column![
-                                row![
-                                    text(pkg.title.clone())
-                                        .size(13.0)
-                                        .font(semibold_font())
-                                        .wrapping(text::Wrapping::None)
-                                        .shaping(text::Shaping::Advanced)
-                                        .color(ink1),
-                                    text(meta)
-                                        .size(11.0)
-                                        .font(mono_font())
-                                        .wrapping(text::Wrapping::None)
-                                        .color(ink3),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                                text(pkg.description.clone())
-                                    .size(11.5)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(ink3),
-                            ]
-                            .width(Length::Fill)
-                            .spacing(2),
-                            button(
-                                text(if pkg.enabled { "停用" } else { "启用" })
-                                    .size(11.5)
-                                    .font(semibold_font())
-                                    .wrapping(text::Wrapping::None)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(if pkg.enabled { ink2 } else { brand_deep }),
-                            )
-                            .padding([4, 9])
-                            .style(flat_button(
-                                Color::TRANSPARENT,
-                                p.bg_tint_hover,
-                                if pkg.enabled { ink1 } else { brand_deep },
-                                7.0.into(),
-                            ))
-                            .on_press(Message::ToggleSkillPackage(pkg.id.clone(), !pkg.enabled)),
-                            button(
-                                text("重载")
-                                    .size(11.5)
-                                    .wrapping(text::Wrapping::None)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(ink3),
-                            )
-                            .padding([4, 8])
-                            .style(flat_button(Color::TRANSPARENT, p.bg_tint_hover, ink1, 7.0.into()))
-                            .on_press(Message::ReloadSkillPackage(pkg.id.clone())),
-                            button(
-                                text("卸载")
-                                    .size(11.5)
-                                    .wrapping(text::Wrapping::None)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(coral),
-                            )
-                            .padding([4, 8])
-                            .style(flat_button(Color::TRANSPARENT, p.coral_soft, coral, 7.0.into()))
-                            .on_press(Message::RequestConfirm(ConfirmDialogState {
-                                title: "卸载技能包？".into(),
-                                body: format!("确认移除技能包「{}」？", pkg.title),
-                                confirm_label: "卸载".into(),
-                                action: ConfirmAction::RemoveSkillPackage(pkg.id.clone()),
-                            })),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([9, 8])
-                    .width(Length::Fill)
-                    .style(move |_| flat_surface(p.bg_paper, 10.0.into())),
-                );
-            }
-        }
-        content = content.push(pcol);
+    let mut page = column![top_header].spacing(0).width(Length::Fill).height(Length::Fill);
 
-        let mut mcp_col = column![
-            typo::title(format!("MCP 服务 ({})", inv.mcp_servers.len()), TitleLevel::H4, p),
-        ]
-        .spacing(4);
-        if inv.mcp_servers.is_empty() {
-            mcp_col = mcp_col.push(
-                container(typo::caption("暂无已连接的 MCP 服务", p)).padding([6, 4]),
-            );
-        } else {
-            for m in &inv.mcp_servers {
-                mcp_col = mcp_col.push(
-                    container(
-                        row![
-                            leaf_dot(6.5, status_color(&m.status, p)),
-                            text(m.name.clone())
-                                .size(12.5)
-                                .font(semibold_font())
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink1),
-                            text(format!("{} · {} tools", m.transport, m.tool_count))
-                                .size(11.0)
-                                .font(mono_font())
-                                .color(ink3)
-                                .width(Length::Fill),
-                            typo::caption(m.status.clone(), p),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 8])
-                    .width(Length::Fill)
-                    .style(move |_| flat_surface(p.bg_paper, 8.0.into())),
-                );
-            }
-        }
-
-        let mut plugin_col = column![
-            typo::title(format!("内置运行时插件 ({})", inv.plugins.len()), TitleLevel::H4, p),
-        ]
-        .spacing(4);
-        for pl in &inv.plugins {
-            plugin_col = plugin_col.push(
-                container(
-                    column![
-                        row![
-                            leaf_dot(6.5, status_color(&pl.status, p)),
-                            text(pl.name.clone())
-                                .size(12.5)
-                                .font(semibold_font())
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink1),
-                            space::horizontal(),
-                            typo::status_pill(pl.status.clone(), TextTone::Success, p),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
+    if sm.add_panel_open {
+        let add_panel = container(
+            container(
+                column![
+                    row![
+                        typo::title("统一添加与导入", TitleLevel::H5, p),
                         typo::caption(
-                            format!(
-                                "依赖: [{}]  插槽: [{}]",
-                                pl.dependencies.join(", "),
-                                pl.slots.join(", ")
-                            ),
+                            "支持本地 SKILL.md、技能文件夹，或通过路径 / URL 安装技能包",
                             p,
                         ),
+                        space::horizontal(),
+                        row![
+                            typo::caption("导入至：", p),
+                            target_pill("全局", SkillInstallTarget::Global),
+                            target_pill("当前项目", SkillInstallTarget::Project),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
                     ]
-                    .spacing(3),
-                )
-                .padding([7, 8])
-                .width(Length::Fill)
-                .style(move |_| flat_surface(p.bg_paper, 8.0.into())),
-            );
-        }
-
-        let (pl_l, pl_r) = split_portions(app.splits.plugins_split_ratio);
-        content = content.push(
-            row![
-                container(mcp_col).width(Length::FillPortion(pl_l)),
-                container(panel_resizer(app, ResizeSide::PluginsSplit, p))
-                    .height(Length::Fixed(120.0))
-                    .align_y(Alignment::Center),
-                container(plugin_col).width(Length::FillPortion(pl_r)),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Start),
-        );
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                    row![
+                        container(
+                            row![
+                                text_input(
+                                    "输入本地技能包路径或远端 URL…",
+                                    &app.skill_install_path,
+                                )
+                                .on_input(Message::SkillInstallPathChanged)
+                                .on_submit(Message::InstallSkillPackage)
+                                .size(12.0)
+                                .font(mono_font())
+                                .padding([6, 8])
+                                .width(Length::Fill)
+                                .style(borderless_input(p)),
+                                leaf_primary_btn("安装技能包", p, Message::InstallSkillPackage),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([3, 6])
+                        .width(Length::Fill)
+                        .style(move |_| flat_surface(p.bg_paper, 12.0.into())),
+                        button(
+                            text("+ 导入 SKILL.md")
+                                .size(11.5)
+                                .font(semibold_font())
+                                .wrapping(text::Wrapping::None)
+                                .shaping(text::Shaping::Advanced)
+                                .color(brand_deep),
+                        )
+                        .padding([8, 14])
+                        .style(flat_button(
+                            p.bg_paper,
+                            p.bg_tint_hover,
+                            brand_deep,
+                            capsule_cut_radius(),
+                        ))
+                        .on_press(Message::SkillHub(SkillHubMessage::PickLocalSkillFile)),
+                        button(
+                            text("+ 导入文件夹")
+                                .size(11.5)
+                                .font(semibold_font())
+                                .wrapping(text::Wrapping::None)
+                                .shaping(text::Shaping::Advanced)
+                                .color(ink2),
+                        )
+                        .padding([8, 14])
+                        .style(flat_button(
+                            p.bg_paper,
+                            p.bg_tint_hover,
+                            ink1,
+                            capsule_cut_radius(),
+                        ))
+                        .on_press(Message::SkillHub(SkillHubMessage::PickLocalSkillFolder)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                ]
+                .spacing(10),
+            )
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(move |_| flat_surface(p.brand_mist, 16.0.into())),
+        )
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 26.0,
+            bottom: 12.0,
+            left: 26.0,
+        });
+        page = page.push(add_panel);
     }
 
-    column![
-        top_header,
-        container(paper_scroll(content, p).height(Length::Fill))
+    page = page.push(nav_strip).push(
+        container(body_row)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: 8.0,
-                right: 22.0,
+                top: 0.0,
+                right: 26.0,
                 bottom: 20.0,
-                left: 22.0,
+                left: 26.0,
             }),
-    ]
-    .spacing(0)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    );
+
+    page.into()
 }
 

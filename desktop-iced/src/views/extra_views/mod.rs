@@ -13,6 +13,7 @@ pub(crate) mod settings_special_models;
 mod settings_update;
 mod settings_vendors;
 mod skills_hub;
+mod skills_hub_drawer;
 mod office_and_plugins;
 mod overlays;
 mod usage_charts;

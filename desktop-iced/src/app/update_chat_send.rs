@@ -82,6 +82,12 @@ impl QuickAgentApp {
                 self.apply_composer_clipboard(origin, paths, String::new()).1
             }
             Message::AttachmentsPicked(paths) => {
+                if self.state.active_dock == ActiveDock::Nes
+                    && paths.len() == 1
+                    && is_nes_cartridge_candidate(&paths[0])
+                {
+                    return self.update_nes(NesMessage::LoadRomPath(paths[0].clone()));
+                }
                 // A window-level drop has no editor callback; use the visible surface.
                 let target = if self.state.supports_code_chat_dock() && self.state.code_chat.open {
                     PermissionTarget::CodeChat
@@ -424,6 +430,32 @@ impl QuickAgentApp {
         );
         Task::batch([follow, send])
     }
+}
+
+fn is_nes_cartridge_candidate(raw: &str) -> bool {
+    let clean = sanitize_user_input_path(raw);
+    let path = std::path::Path::new(&clean);
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if lower == "nes" || lower == "gba" || lower == "zip" {
+            return true;
+        }
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 0xC0];
+    let n = std::io::Read::read(&mut file, &mut hdr).unwrap_or(0);
+    if n >= 16 && &hdr[0..4] == b"NES\x1A" {
+        return true;
+    }
+    const GBA_LOGO: [u8; 12] = [
+        0x24, 0xFF, 0xAE, 0x51, 0x69, 0x9A, 0xA2, 0x21, 0x3D, 0x84, 0x82, 0x0A,
+    ];
+    n >= 0xC0 && hdr[0x04..0x10] == GBA_LOGO && hdr[0xB2] == 0x96
 }
 
 fn append_unique_files(existing: &mut Vec<String>, files: Vec<String>) -> usize {

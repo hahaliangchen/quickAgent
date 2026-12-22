@@ -948,21 +948,22 @@ fn nes_context(st: &crate::state::NesStudioState) -> StudioContextTag {
     if !snap.loaded {
         return StudioContextTag {
             id: "nes:empty".into(),
-            badge: "红白机游戏机".into(),
+            badge: "复古游戏机".into(),
             detail: "未插入卡带".into(),
-            prompt_text: "当前处于纯 Rust 红白机游戏机（尚未插入卡带）。可调用 `nes__load_demo` 载入内置自制 2P 演示卡带，或 `nes__load_rom` 载入用户本地 .nes 卡带。".into(),
+            prompt_text: "当前处于纯 Rust 复古游戏机（FC + GBA 双核，尚未插入卡带）。可调用 `nes__load_demo` 载入内置自制 2P 演示卡带，或 `nes__load_rom` 载入用户本地 .nes / .gba 卡带。".into(),
         };
     }
+    let sys_label = if snap.system == "gba" { "GBA" } else { "FC" };
     StudioContextTag {
-        id: format!("nes:{}:{}", snap.rom_name, snap.paused),
-        badge: "红白机游戏机".into(),
+        id: format!("nes:{}:{}:{}", snap.system, snap.rom_name, snap.paused),
+        badge: "复古游戏机".into(),
         detail: format!(
-            "{} · {}",
+            "{sys_label} · {} · {}",
             snap.rom_name,
             if snap.paused { "已暂停" } else { "运行中" }
         ),
         prompt_text: format!(
-            "当前红白机正在运行「{}」（帧数 {}，滤镜 {}，2P远程 {}）。可调用 `nes__press` 作为 2P 协玩按键，或 `nes__save_state` / `nes__set_options` 控制主机。",
+            "当前复古游戏机（{sys_label} 核心）正在运行「{}」（帧数 {}，滤镜 {}，2P远程 {}）。可调用 `nes__press` 发送按键，或 `nes__save_state` / `nes__set_options` 控制主机。",
             snap.rom_name, snap.frame_count, snap.filter, snap.remote_p2_count
         ),
     }

@@ -61,6 +61,55 @@ impl Bridge {
             .as_ref().map_err(|error| anyhow!("initialize kernel HTTP client: {error}"))
     }
 
+    /// True when the desktop UI shares the same process with the embedded Agent kernel.
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.driver, Driver::Embedded { .. })
+    }
+
+    /// Zero-HTTP direct NES joypad update when running embedded (returns `false` in remote HTTP mode).
+    pub fn nes_set_input_direct(&self, player: u8, source: &str, mask: u16) -> bool {
+        if !self.is_embedded() {
+            return false;
+        }
+        qa_plugin_nes::console::global_console().set_pad_source(player, source, mask);
+        true
+    }
+
+    /// Zero-HTTP atomic check for a newer retro RGBA frame (FC 256x240 or GBA 240x160) when embedded.
+    /// - `None`: remote HTTP mode (caller should fall back to HTTP)
+    /// - `Some(None)`: embedded mode, frame unchanged since `last_seq`
+    /// - `Some(Some((seq, width, height, rgba)))`: embedded mode, new frame ready
+    pub fn nes_latest_frame_direct(
+        &self,
+        last_seq: u64,
+    ) -> Option<Option<(u64, u32, u32, Arc<Vec<u8>>)>> {
+        if !self.is_embedded() {
+            return None;
+        }
+        Some(qa_plugin_nes::console::global_console().latest_frame_rgba_if_newer(last_seq))
+    }
+
+    pub fn nes_state_direct(&self) -> Option<Value> {
+        if !self.is_embedded() {
+            return None;
+        }
+        serde_json::to_value(qa_plugin_nes::console::global_console().snapshot()).ok()
+    }
+
+    pub fn nes_library_direct(&self) -> Option<Value> {
+        if !self.is_embedded() {
+            return None;
+        }
+        serde_json::to_value(qa_plugin_nes::console::global_console().library_snapshot()).ok()
+    }
+
+    pub fn nes_action_direct(&self, payload: &Value) -> Option<Result<Value>> {
+        if !self.is_embedded() {
+            return None;
+        }
+        Some(qa_plugin_nes::console::global_console().apply_action(payload.clone()))
+    }
+
     pub fn remote_http(url: &str) -> Result<Self> {
         let bridge = Self::remote_unchecked(url)?;
         let info: Value = bridge.http()?.get(format!("{}/agent/info", bridge.base_url))

@@ -82,7 +82,7 @@ impl NesAudioSink {
             let muted_c = muted.clone();
             let stream = device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                         let is_muted = muted_c.load(Ordering::Relaxed);
                         let mut q = ring_c.lock().ok();

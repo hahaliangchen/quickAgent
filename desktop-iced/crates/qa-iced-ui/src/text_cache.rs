@@ -1,6 +1,6 @@
 use crate::font_engine::TextSpan;
 use crate::theme::{PaperTone, rgba};
-use crate::widgets::{OwnedTextSpan, selectable_rich_text};
+use crate::widgets::{OwnedTextSpan, selectable_rich_text, selectable_rich_text_with_links};
 use cosmic_text::Weight as CosmicWeight;
 use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
@@ -119,6 +119,34 @@ impl MacTextCache {
         )
     }
 
+    /// Render pre-tokenized owned spans with optional per-span clickable link messages
+    /// while preserving full 1:1 mouse drag-to-select and copy across the paragraph.
+    pub fn render_selectable_linked_spans<'a, M: Clone + 'a>(
+        &self,
+        spans: Vec<OwnedTextSpan>,
+        span_links: Vec<(usize, M)>,
+        font_size: f32,
+        line_height: f32,
+        max_width: f32,
+    ) -> Element<'a, M> {
+        let base_font = crate::views::ui_font();
+        let default_color = spans
+            .first()
+            .map(|s| s.color)
+            .unwrap_or(iced::Color::BLACK);
+        selectable_rich_text_with_links(
+            spans,
+            span_links,
+            font_size,
+            line_height,
+            max_width,
+            base_font,
+            default_color,
+            self.selection_color(),
+            None,
+        )
+    }
+
     /// Render pre-tokenized owned spans (e.g. syntax-highlighted code blocks) with
     /// 1:1 mouse drag-to-select & copy using the current theme's selection highlight.
     pub fn render_selectable_owned_spans<'a, M: Clone + 'a>(
@@ -142,7 +170,7 @@ impl MacTextCache {
     }
 }
 
-fn resolve_iced_font(weight: CosmicWeight, italic: bool, mono: bool) -> Font {
+pub(crate) fn resolve_iced_font(weight: CosmicWeight, italic: bool, mono: bool) -> Font {
     let mut font = if mono {
         crate::views::mono_font()
     } else if weight.0 >= 700 {

@@ -99,6 +99,10 @@ pub enum Message {
 
     // Navigation
     SelectDock(ActiveDock),
+    /// Smart click on the left sidebar's Office Studio icon: resumes the currently running /
+    /// most recently active Studio app when returning from outside, or opens the 9-app Hub when
+    /// already inside a Studio app.
+    SelectOfficeDockSmart,
     SelectChatSubView(ChatSubView),
     ToggleRightPanel,
     SelectInspectorTab(InspectorTab),
@@ -716,6 +720,10 @@ pub enum SkillHubMessage {
     },
     MarketLoaded(Result<crate::kernel::MarketCatalogResponse, String>),
     MarketQueryChanged(String),
+    QueryChanged(String),
+    ToggleAddPanel,
+    SelectItem(Option<SkillHubSelection>),
+    RevealSkillDir(String),
     InstallMarketSkill(crate::kernel::MarketSkillItem),
     ToggleAddSource,
     NewSourceNameChanged(String),

@@ -3,13 +3,12 @@
 //! task/bullet/numbered lists, blockquotes, tables, and clickable file/URL links
 //! with zero box borders — pure typographic hierarchy and flat tonal fills.
 
-use crate::font_engine::TextSpan;
 use crate::icons::{UiIcon, material_file_icon, ui_icon};
 use crate::kernel::DownloadAssetSource;
 use crate::state::{LightboxItem, Message};
-use crate::text_cache::MacTextCache;
+use crate::text_cache::{MacTextCache, resolve_iced_font};
 use crate::theme::{Palette, flat_button, flat_surface, ghost_button, rgba};
-use crate::widgets::leaf_dot;
+use crate::widgets::{OwnedTextSpan, leaf_dot};
 use cosmic_text::Weight as CosmicWeight;
 use iced::widget::{Id, button, column, container, image, row, space, svg, text};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow, Vector};
@@ -258,7 +257,7 @@ fn render_blocks<'a>(
                 }
             }
             MdBlock::Paragraph(body) => {
-                col = col.push(render_media_inline(&body, body_size, body_height, max_width, body_ink, p, cache, media));
+                col = col.push(render_media_inline(&body, body_size, body_height, max_width, body_ink, p, cache, media, &on_link));
             }
             MdBlock::Quote(q) => {
                 let bar = container(space())
@@ -268,7 +267,7 @@ fn render_blocks<'a>(
                 col = col.push(
                     row![
                         bar,
-                        render_media_inline(&q, 13.5, 22.0, (max_width - 18.0).max(120.0), p.ink_2, p, cache, media),
+                        render_media_inline(&q, 13.5, 22.0, (max_width - 18.0).max(120.0), p.ink_2, p, cache, media, &on_link),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Start),
@@ -340,6 +339,7 @@ fn render_blocks<'a>(
                             p,
                             cache,
                             media,
+                            &on_link,
                         ));
                     }
                     col = col.push(frow);
@@ -372,6 +372,7 @@ fn render_blocks<'a>(
                                 p,
                                 cache,
                                 media,
+                                &on_link,
                             ),
                         ]
                         .spacing(10)
@@ -430,7 +431,7 @@ fn render_blocks<'a>(
             }
             MdBlock::Table { headers, rows } => {
                 col = col.push(table_block::render_table_block(
-                    &headers, rows, max_width, p, surface, cache,
+                    &headers, rows, max_width, p, surface, cache, &on_link,
                 ));
             }
             MdBlock::Rule => {
@@ -483,13 +484,15 @@ fn render_blocks<'a>(
                 .into()
             };
             let msg = on_link(href.clone());
-            let open_pill = crate::widgets::leaf_parallelogram_button(
-                pill_content,
-                p.brand_soft,
-                p.bg_tint_hover,
-            )
-            .padding([4, 13])
-            .on_press(msg);
+            let open_pill = button(pill_content)
+                .padding([4, 12])
+                .style(flat_button(
+                    p.brand_soft,
+                    p.bg_tint_hover,
+                    rgba(p.brand_deep),
+                    999.0.into(),
+                ))
+                .on_press(msg);
             if is_web {
                 lrow = lrow.push(open_pill);
             } else {
@@ -781,12 +784,22 @@ fn thumbnail_limits(reference: &parser::MarkdownImage<'_>, available_width: f32)
     (limit(reference.width, available_width.min(640.0)), limit(reference.height, 280.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_media_inline<'a>(
-    input: &str, font_size: f32, line_height: f32, max_width: f32,
-    base_color: [u8; 4], p: Palette, cache: &MacTextCache, media: MarkdownMedia<'_>,
+    input: &str,
+    font_size: f32,
+    line_height: f32,
+    max_width: f32,
+    base_color: [u8; 4],
+    p: Palette,
+    cache: &MacTextCache,
+    media: MarkdownMedia<'_>,
+    on_link: &impl Fn(String) -> Message,
 ) -> Element<'a, Message> {
     let refs = markdown_images(input);
-    let copy = |text: &str| render_rich_inline(text, font_size, line_height, max_width, base_color, p, cache);
+    let copy = |text: &str| {
+        render_rich_inline(text, font_size, line_height, max_width, base_color, p, cache, on_link)
+    };
     if refs.is_empty() {
         return copy(input);
     }
@@ -853,6 +866,7 @@ fn render_media_inline<'a>(
     parts.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_rich_inline<'a, M: Clone + 'a>(
     input: &str,
     font_size: f32,
@@ -861,25 +875,36 @@ fn render_rich_inline<'a, M: Clone + 'a>(
     base_color: [u8; 4],
     p: Palette,
     cache: &MacTextCache,
+    on_link: &impl Fn(String) -> M,
 ) -> Element<'a, M> {
     let runs = parse_inline_runs(input);
     if runs.is_empty() {
         return space().into();
     }
-    let spans: Vec<TextSpan<'_>> = runs
-        .iter()
-        .map(|r| TextSpan {
-            text: &r.text,
-            color: if r.mono || r.math || r.is_link {
-                p.brand_deep
-            } else {
-                base_color
-            },
-            bold: r.bold,
-            italic: r.italic,
-            mono: r.mono,
-        })
-        .collect();
-    cache.render_selectable_spans(&spans, font_size, line_height, max_width)
+    let mut owned = Vec::with_capacity(runs.len());
+    let mut span_links = Vec::new();
+    for (idx, r) in runs.iter().enumerate() {
+        let w = if r.bold {
+            CosmicWeight::BOLD
+        } else {
+            CosmicWeight::NORMAL
+        };
+        let clickable_href = r
+            .link_href
+            .as_deref()
+            .filter(|h| !h.is_empty() && !h.starts_with('#'));
+        let color = if r.mono || r.math || r.is_link {
+            rgba(p.brand_deep)
+        } else {
+            rgba(base_color)
+        };
+        let mut span = OwnedTextSpan::new(&r.text, color, resolve_iced_font(w, r.italic, r.mono));
+        if let Some(href) = clickable_href {
+            span.underline = true;
+            span_links.push((idx, on_link(href.to_owned())));
+        }
+        owned.push(span);
+    }
+    cache.render_selectable_linked_spans(owned, span_links, font_size, line_height, max_width)
 }
 

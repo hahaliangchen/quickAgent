@@ -67,9 +67,9 @@ const HUB_MODULES: [HubModuleSpec; 9] = [
     },
     HubModuleSpec {
         slot_id: "nes",
-        title: "红白机游戏机",
-        subtitle: "纯 Rust 60 FPS 复古主机、8-bit 音效、即时存档与手机 2P 联机手柄",
-        formats: ".nes / .zip",
+        title: "复古游戏机",
+        subtitle: "纯 Rust 60 FPS 双核主机（FC 红白机 + GBA 掌机）、全游戏持久存档与手机 2P 联机",
+        formats: ".nes / .gba / .zip",
     },
 ];
 
@@ -90,7 +90,30 @@ fn render_module_card<'a>(
         .filter(|d| d.slot_id == spec.slot_id)
         .count();
 
-    let count_badge: Element<'a, Message> = if recent_count > 0 {
+    let running_detail = app.running_office_summary(spec.slot_id);
+    let is_running = running_detail.is_some();
+
+    let count_badge: Element<'a, Message> = if let Some(detail) = running_detail {
+        container(
+            text(format!("● 运行中 · {detail}"))
+                .size(10.6)
+                .font(semibold_font())
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(brand_deep),
+        )
+        .padding([2, 8])
+        .style(move |_| crate::theme::flat_surface(p.brand_soft, 999.0.into()))
+        .into()
+    } else if spec.slot_id == "nes" {
+        text("点击直接进入游戏主机")
+            .size(10.8)
+            .font(ui_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(brand_deep.scale_alpha(0.85))
+            .into()
+    } else if recent_count > 0 {
         text(format!("{recent_count} 个最近文件"))
             .size(10.8)
             .font(ui_font())
@@ -170,8 +193,12 @@ fn render_module_card<'a>(
                 background: Some(if hovered { p.brand_mist } else { p.bg_paper }.into()),
                 text_color: ink1,
                 border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
+                    color: if is_running {
+                        rgba(p.brand).scale_alpha(0.45)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if is_running { 1.2 } else { 0.0 },
                     radius: 16.0.into(),
                 },
                 shadow: Shadow {
@@ -226,8 +253,57 @@ pub fn view_office_hub<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
     .padding(Padding::from([0, 26]))
     .align_y(Alignment::Center);
 
-    // Strictly 3 spacious pure-paper cards per row; pad trailing row for crisp alignment.
+    let running_apps = app.running_office_apps();
     let mut grid = column![].spacing(18).width(Length::Fill);
+
+    if !running_apps.is_empty() {
+        let mut running_row = row![
+            text("正在运行")
+                .size(11.5)
+                .font(bold_font())
+                .wrapping(text::Wrapping::None)
+                .shaping(text::Shaping::Advanced)
+                .color(brand_deep),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        for (dock, slot_id, title, detail) in running_apps {
+            let chip_label = format!("{title} · {detail}");
+            running_row = running_row.push(
+                button(
+                    row![
+                        material_studio_icon(slot_id, 16.0),
+                        text(chip_label)
+                            .size(11.5)
+                            .font(semibold_font())
+                            .wrapping(text::Wrapping::None)
+                            .shaping(text::Shaping::Advanced)
+                            .color(brand_deep),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(flat_button(
+                    p.brand_soft,
+                    p.bg_tint_hover,
+                    brand_deep,
+                    capsule_cut_radius(),
+                ))
+                .on_press(Message::SelectDock(dock)),
+            );
+        }
+
+        grid = grid.push(
+            container(running_row)
+                .width(Length::Fill)
+                .padding(Padding::from([9, 14]))
+                .style(move |_| crate::theme::flat_surface(p.bg_paper, 12.0.into())),
+        );
+    }
+
+    // Strictly 3 spacious pure-paper cards per row; pad trailing row for crisp alignment.
     for chunk in HUB_MODULES.chunks(3) {
         let mut r = row![].spacing(18).width(Length::Fill);
         for spec in chunk {

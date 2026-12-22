@@ -210,6 +210,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arm7tdmi-emu"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,8 +446,18 @@ version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
 dependencies = [
+ "bincode_derive",
  "serde",
  "unty",
+]
+
+[[package]]
+name = "bincode_derive"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
+dependencies = [
+ "virtue",
 ]
 
 [[package]]
@@ -589,6 +610,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "byteorder"
@@ -901,6 +936,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1081,6 +1131,12 @@ dependencies = [
  "pem-rfc7468",
  "zeroize",
 ]
+
+[[package]]
+name = "deranged"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "derive_arbitrary"
@@ -1278,6 +1334,16 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+
+[[package]]
+name = "dsp"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "log",
+ "num",
+]
 
 [[package]]
 name = "ecdsa"
@@ -1784,6 +1850,58 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gb-config"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+]
+
+[[package]]
+name = "gb-core"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "dsp",
+ "gb-config",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+ "rand 0.9.5",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "gba-config"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+]
+
+[[package]]
+name = "gba-core"
+version = "0.1.0"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "arm7tdmi-emu",
+ "bincode",
+ "crc",
+ "dsp",
+ "gb-core",
+ "gba-config",
+ "jgenesis-common",
+ "jgenesis-proc-macros",
+ "log",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2525,6 +2643,30 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jgenesis-common"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "bincode",
+ "bytemuck",
+ "cfg-if",
+ "jgenesis-proc-macros",
+ "js-sys",
+ "log",
+ "time",
+]
+
+[[package]]
+name = "jgenesis-proc-macros"
+version = "0.7.1"
+source = "git+https://github.com/jsgroth/jgenesis.git?tag=v0.11.4#7b3cc06196f9cb9ac5cb067ffb3cdbc8c4efe282"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "jni"
@@ -3313,6 +3455,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-conv"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
 name = "num-derive"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3944,6 +4092,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "powerfmt"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4153,9 +4307,13 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bincode",
  "cpal",
  "futures",
+ "gba-config",
+ "gba-core",
  "image",
+ "jgenesis-common",
  "libc",
  "serde",
  "serde_json",
@@ -4213,6 +4371,7 @@ dependencies = [
  "codex-workspace-mcp",
  "futures",
  "qa-plugin-design",
+ "qa-plugin-nes",
  "reqwest",
  "serde",
  "serde_json",
@@ -5799,6 +5958,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "time"
+version = "0.3.55"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
+dependencies = [
+ "deranged",
+ "num-conv",
+ "powerfmt",
+ "serde_core",
+ "time-core",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
 name = "tiny-keccak"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6487,6 +6665,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "virtue"
+version = "0.0.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vsimd"

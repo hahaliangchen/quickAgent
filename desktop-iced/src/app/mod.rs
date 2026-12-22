@@ -221,7 +221,8 @@ impl QuickAgentApp {
 
 
     pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
-        match msg {
+        let prev_dock = self.state.active_dock;
+        let task = match msg {
             Message::Weather(action) => self.update_weather(action),
             Message::Import(message) => self.update_import(message),
             Message::SkillHub(message) => self.update_skill_hub(message),
@@ -280,6 +281,7 @@ impl QuickAgentApp {
                 | Message::CycleStampLayout
                 | Message::ToggleVeinedLogo
                 | Message::SelectDock(..)
+                | Message::SelectOfficeDockSmart
                 | Message::SelectChatSubView(..)
                 | Message::ToggleRightPanel
                 | Message::SelectInspectorTab(..)
@@ -725,6 +727,22 @@ impl QuickAgentApp {
                 | Message::HistorySelectDate(..)
                 | Message::OpenLightbox { .. }
             ) => self.update_settings(msg),
+        };
+        let new_dock = self.state.active_dock;
+        if new_dock.is_office_studio_app() {
+            self.state.last_office_dock = Some(new_dock);
+        }
+        let mut extra = Vec::new();
+        if prev_dock == ActiveDock::Nes && new_dock != ActiveDock::Nes {
+            extra.push(self.on_leave_nes_dock());
+        } else if prev_dock != ActiveDock::Nes && new_dock == ActiveDock::Nes {
+            extra.push(self.on_enter_nes_dock());
+        }
+        if extra.is_empty() {
+            task
+        } else {
+            extra.insert(0, task);
+            Task::batch(extra)
         }
     }
 }

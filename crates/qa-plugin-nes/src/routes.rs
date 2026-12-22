@@ -44,6 +44,7 @@ pub fn nes_router(console: NesConsole) -> Router {
     let shared = Arc::new(console);
     Router::new()
         .route("/state", get(get_state))
+        .route("/library", get(get_library))
         .route("/action", post(post_action))
         .route("/input", post(post_input))
         .route("/frame.png", get(get_frame_png))
@@ -55,6 +56,13 @@ pub fn nes_router(console: NesConsole) -> Router {
 
 async fn get_state(State(console): State<Arc<NesConsole>>) -> Json<Value> {
     Json(serde_json::to_value(console.snapshot()).unwrap_or_else(|_| json!({})))
+}
+
+async fn get_library(State(console): State<Arc<NesConsole>>) -> Json<Value> {
+    let lib = tokio::task::spawn_blocking(move || console.library_snapshot())
+        .await
+        .unwrap_or_default();
+    Json(serde_json::to_value(lib).unwrap_or_else(|_| json!({ "dir": null, "roms": [] })))
 }
 
 async fn post_action(
@@ -96,7 +104,7 @@ async fn get_frame_png(State(console): State<Arc<NesConsole>>) -> Response {
 }
 
 async fn get_frame_rgba(State(console): State<Arc<NesConsole>>) -> Response {
-    let (seq, rgba) = console.latest_frame_rgba();
+    let (seq, width, height, rgba) = console.latest_frame_rgba();
     (
         StatusCode::OK,
         [
@@ -105,6 +113,14 @@ async fn get_frame_rgba(State(console): State<Arc<NesConsole>>) -> Response {
             (
                 header::HeaderName::from_static("x-nes-frame-seq"),
                 seq.to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-nes-frame-width"),
+                width.to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-nes-frame-height"),
+                height.to_string(),
             ),
         ],
         rgba.as_ref().clone(),

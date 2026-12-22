@@ -19,11 +19,11 @@
   },
   {
     "name": "nes__load_rom",
-    "description": "Insert and boot a local user-provided .nes or .zip NES cartridge file.",
+    "description": "Insert and boot a local user-provided .nes, .zip, or extensionless iNES cartridge file.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "Local path to a .nes or .zip cartridge file" }
+        "path": { "type": "string", "description": "Local path to a .nes, .zip, or extensionless iNES cartridge file" }
       },
       "required": ["path"],
       "additionalProperties": false
@@ -48,7 +48,7 @@
   },
   {
     "name": "nes__save_state",
-    "description": "Save or load an instant NES emulator save-state slot (0..3).",
+    "description": "Save or load a persistent instant NES emulator save-state slot (0..3) stored on disk per cartridge.",
     "inputSchema": {
       "type": "object",
       "properties": {

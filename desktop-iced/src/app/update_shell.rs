@@ -818,6 +818,25 @@ impl QuickAgentApp {
             }
 
             // Navigation
+            Message::SelectOfficeDockSmart => {
+                // Returning from outside Office Studio -> jump straight back into the running /
+                // last-used app (e.g. NES game or Word doc) instead of dropping at the 9-app hub.
+                if !self.state.active_dock.is_office_family() {
+                    if let Some(sub) = self
+                        .state
+                        .last_office_dock
+                        .filter(|d| d.is_office_studio_app())
+                    {
+                        return self.update(Message::SelectDock(sub));
+                    }
+                    if let Some((dock, ..)) = self.state.running_office_apps().into_iter().next() {
+                        return self.update(Message::SelectDock(dock));
+                    }
+                }
+                // Already inside a concrete Studio app (or Studio Start screen) -> show the 9-app
+                // Hub so the user can see running apps and switch freely without losing state.
+                self.update(Message::SelectDock(ActiveDock::Office))
+            }
             Message::SelectDock(dock) => {
                 self.state.active_dock = dock;
                 if dock == ActiveDock::Home {
@@ -1269,7 +1288,19 @@ impl QuickAgentApp {
                 }
             }
             Message::OpenLink(href) => {
-                if let Some((task, artifact)) = crate::markdown_view::visual_artifact_route(&href) {
+                let trimmed = href.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return Task::none();
+                }
+                let local_visual_href = self
+                    .state
+                    .client
+                    .as_ref()
+                    .and_then(|c| trimmed.strip_prefix(c.base_url.trim_end_matches('/')))
+                    .unwrap_or(trimmed);
+                if let Some((task, artifact)) =
+                    crate::markdown_view::visual_artifact_route(local_visual_href)
+                {
                     if self.state.active_task_id.as_deref() != Some(task)
                         && self.state.code_chat.task_id.as_deref() != Some(task) {
                         return self.notify_toast("无法打开其他会话的图片", true);
@@ -1277,7 +1308,7 @@ impl QuickAgentApp {
                     let key = format!("{task}/{artifact}");
                     if let Some(path) = self.state.visual_cache_paths.get(&key).filter(|p| p.is_file()).cloned() {
                         return self.update(Message::OpenLightbox { items: vec![LightboxItem {
-                            title: "图片预览".into(), subtitle: href.clone(), path, task_id: Some(task.to_owned()),
+                            title: "图片预览".into(), subtitle: trimmed.to_owned(), path, task_id: Some(task.to_owned()),
                         }], index: 0 });
                     }
                     let Some(client) = self.state.client.clone() else {
@@ -1294,15 +1325,40 @@ impl QuickAgentApp {
                         (task, key, result)
                     }, |(task, key, result)| Message::OpenVisualLoaded { task, key, result });
                 }
-                let ws = self.state.active_workspace();
-                if let Some(parsed) = parse_local_file_link(&href, &ws) {
+                let ws = self.state.active_session_workspace();
+                if let Some(parsed) = parse_local_file_link(trimmed, &ws) {
+                    let norm_path = strip_verbatim_prefix(&parsed.path).replace('\\', "/");
+                    if matches!(classify_file_open_kind(&norm_path), FileOpenKind::Image { .. }) {
+                        let candidate = if Path::new(&norm_path).is_absolute() || ws.trim().is_empty() {
+                            std::path::PathBuf::from(&norm_path)
+                        } else {
+                            let in_ws = Path::new(&ws).join(&norm_path);
+                            if in_ws.is_file() {
+                                in_ws
+                            } else {
+                                chat_assets_dir().join(&norm_path)
+                            }
+                        };
+                        if candidate.is_file() {
+                            let title = workspace_basename(&norm_path);
+                            return self.update(Message::OpenLightbox {
+                                items: vec![LightboxItem {
+                                    title,
+                                    subtitle: norm_path,
+                                    path: candidate,
+                                    task_id: self.state.active_task_id.clone(),
+                                }],
+                                index: 0,
+                            });
+                        }
+                    }
                     return self.update(Message::PreviewFileAt {
                         path: parsed.path,
                         lines: parsed.lines,
                     });
                 }
-                let _ = open_path_in_os(Path::new(&href));
-                self.notify_toast(format!("打开链接 {href}"), false)
+                let _ = open_path_in_os(Path::new(trimmed));
+                self.notify_toast(format!("打开链接 {trimmed}"), false)
             }
 
             // Sidebar & Session lifecycle

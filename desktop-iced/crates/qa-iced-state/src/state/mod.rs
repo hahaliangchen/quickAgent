@@ -226,6 +226,12 @@ pub struct AppRuntime {
     pub design_studio: DesignStudioState,
     pub medical_studio: MedicalStudioState,
     pub nes_studio: NesStudioState,
+    /// Most recently active concrete Office Studio app (Word/Excel/Design/NES/etc.) so switching
+    /// back from Home/Code/Git resumes where the user left off instead of dropping them at the hub.
+    pub last_office_dock: Option<ActiveDock>,
+    /// True when NES gameplay was automatically paused upon leaving the NES dock so the player
+    /// never dies while working on Home/Code, and seamlessly resumes upon returning.
+    pub nes_auto_paused_on_leave: bool,
     pub external_studio_context: Option<ExternalStudioContext>,
     pub dismissed_external_studio_ctx: Option<String>,
 
@@ -547,6 +553,160 @@ impl AppRuntime {
     /// Derive the live `StudioViewContext` badge & prompt snippet for the active non-chat workbench.
     pub fn active_studio_context(&self) -> Option<StudioContextTag> {
         studio_context::derive_active_studio_context(self)
+    }
+
+    /// Return a short label (current ROM / document / connection name) if the given Office Studio
+    /// app currently has an active in-memory session or open document.
+    pub fn running_office_summary(&self, slot_id: &str) -> Option<String> {
+        fn basename_or(path: Option<&str>, fallback: &str) -> String {
+            if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(name) = std::path::Path::new(p).file_name().and_then(|n| n.to_str()) {
+                    if !name.is_empty() {
+                        return name.to_owned();
+                    }
+                }
+            }
+            let fb = fallback.trim();
+            if fb.is_empty() { "进行中".to_owned() } else { fb.to_owned() }
+        }
+        let is_last = self.last_office_dock.and_then(ActiveDock::office_slot_id) == Some(slot_id);
+        match slot_id {
+            "nes" => {
+                if self.nes_studio.snapshot.loaded {
+                    Some(self.nes_studio.snapshot.rom_name.clone())
+                } else if is_last {
+                    Some("主机待机".into())
+                } else {
+                    None
+                }
+            }
+            "word" => {
+                if self.word_studio.file_path.is_some() || is_last {
+                    Some(basename_or(
+                        self.word_studio.file_path.as_deref(),
+                        &self.word_studio.document.title,
+                    ))
+                } else {
+                    None
+                }
+            }
+            "excel" => {
+                if self.excel_studio.file_path.is_some() || is_last {
+                    Some(basename_or(
+                        self.excel_studio.file_path.as_deref(),
+                        &self.excel_studio.title,
+                    ))
+                } else {
+                    None
+                }
+            }
+            "ppt" => {
+                if self.ppt_studio.current_path.is_some() || is_last {
+                    Some(basename_or(
+                        self.ppt_studio.current_path.as_deref(),
+                        "演示文稿",
+                    ))
+                } else {
+                    None
+                }
+            }
+            "pdf" => {
+                if self.pdf_studio.file_path.is_some() || is_last {
+                    Some(basename_or(
+                        self.pdf_studio.file_path.as_deref(),
+                        &self.pdf_studio.title,
+                    ))
+                } else {
+                    None
+                }
+            }
+            "markdown" => {
+                if self.markdown_studio.file_path.is_some() || is_last {
+                    Some(basename_or(
+                        self.markdown_studio.file_path.as_deref(),
+                        &self.markdown_studio.doc_title,
+                    ))
+                } else {
+                    None
+                }
+            }
+            "database" => {
+                if let Some(ref target) = self.db.target {
+                    match target {
+                        DbTarget::Saved(id) => self
+                            .db
+                            .connections
+                            .iter()
+                            .find(|c| c.id == *id)
+                            .map(|c| c.name.clone())
+                            .or_else(|| Some("已连接数据库".into())),
+                        _ => Some("本地数据库".into()),
+                    }
+                } else if !self.db.tabs.is_empty() || is_last {
+                    Some("查询工作区".into())
+                } else {
+                    None
+                }
+            }
+            "design" => {
+                if self.design_studio.current_path.is_some()
+                    || self.design_studio.dirty
+                    || is_last
+                {
+                    Some(basename_or(
+                        self.design_studio.current_path.as_deref(),
+                        &self.design_studio.doc.artboard.name,
+                    ))
+                } else {
+                    None
+                }
+            }
+            "medical" => {
+                if let Some(ref snap) = self.medical_studio.snapshot {
+                    if snap.studies.is_empty() && snap.loaded_root.is_none() && !is_last {
+                        None
+                    } else {
+                        Some(basename_or(snap.loaded_root.as_deref(), "DICOM 病例"))
+                    }
+                } else if is_last {
+                    Some("医学工作台".into())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// List all currently active/open Office Studio apps, with `last_office_dock` prioritized first.
+    pub fn running_office_apps(&self) -> Vec<(ActiveDock, &'static str, &'static str, String)> {
+        const ORDER: [ActiveDock; 9] = [
+            ActiveDock::Nes,
+            ActiveDock::Word,
+            ActiveDock::Excel,
+            ActiveDock::Ppt,
+            ActiveDock::Pdf,
+            ActiveDock::Markdown,
+            ActiveDock::Database,
+            ActiveDock::Design,
+            ActiveDock::Medical,
+        ];
+        let mut out = Vec::new();
+        for dock in ORDER {
+            if let (Some(slot), Some(title)) = (dock.office_slot_id(), dock.office_app_title())
+                && let Some(detail) = self.running_office_summary(slot)
+            {
+                out.push((dock, slot, title, detail));
+            }
+        }
+        if let Some(last) = self.last_office_dock
+            && let Some(pos) = out.iter().position(|(d, ..)| *d == last)
+            && pos > 0
+        {
+            let item = out.remove(pos);
+            out.insert(0, item);
+        }
+        out
     }
 
     pub fn active_workspace(&self) -> String {

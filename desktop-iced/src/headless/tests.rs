@@ -669,3 +669,86 @@ fn db_diagnosis_graph_renders_checks_proposals_and_previews_rollback_sql() {
         assert!(!session.find_text_nodes("反向回滚 SQL（Rollback）", false).is_empty());
     });
 }
+
+#[test]
+fn inline_markdown_link_opens_lightbox_even_after_earlier_paragraphs() {
+    use crate::kernel::{AgentEventItem, TaskItem};
+    use serde_json::json;
+
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut session = HeadlessSession::new(
+            Size::new(1280.0, 820.0),
+            1.0,
+            Some("tiny-skia"),
+            None,
+            0,
+        )
+        .await
+        .expect("headless tiny-skia session");
+
+        let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/icons/icon.png")
+            .canonicalize()
+            .unwrap();
+        let tid = "task_inline_link_test".to_owned();
+        let route = format!("/agent/tasks/{tid}/visual-artifacts/visual-42/image");
+        session.app.state.hero_mode = false;
+        session.app.state.active_dock = crate::state::ActiveDock::Home;
+        session.app.state.active_task_id = Some(tid.clone());
+        session.app.state.tasks = vec![TaskItem {
+            task_id: tid.clone(),
+            status: "completed".into(),
+            title: Some("行内链接点击测试".into()),
+            prompt: "给我原图".into(),
+            ..Default::default()
+        }];
+        session
+            .app
+            .state
+            .visual_cache_paths
+            .insert(format!("{tid}/visual-42"), icon.clone());
+        session.app.state.apply_chat_events(vec![
+            AgentEventItem {
+                seq: 1,
+                event_type: "user/message".into(),
+                time: 1_796_200_000_000,
+                data: json!({ "text": "给我高清原图" }),
+            },
+            AgentEventItem {
+                seq: 2,
+                event_type: "assistant/message".into(),
+                time: 1_796_200_001_000,
+                data: json!({
+                    "text": format!(
+                        "第一段说明文字，用于确认前面的 SelectableRichText 不会吞掉后面段落的点击释放事件。\n\n[点击查看高清原图]({route})"
+                    )
+                }),
+            },
+        ]);
+
+        assert!(session.app.state.lightbox.is_none());
+        session
+            .exec_action(HeadlessAction::ClickText {
+                text: "点击查看高清原图".into(),
+                index: 0,
+                exact: false,
+            })
+            .await
+            .expect("click inline markdown link");
+
+        let lb = session
+            .app
+            .state
+            .lightbox
+            .as_ref()
+            .expect("clicking inline markdown link must open Lightbox");
+        assert_eq!(lb.items.len(), 1);
+        assert_eq!(lb.items[0].path, icon);
+        assert_eq!(lb.items[0].subtitle, route);
+    });
+}

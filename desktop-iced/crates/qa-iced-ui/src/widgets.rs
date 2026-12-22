@@ -394,6 +394,7 @@ struct SelectableTextState {
     id: u64,
     last_click_time: Option<Instant>,
     last_click_pos: Point,
+    pressed_link_pos: Option<Point>,
     click_count: u8,
     paragraph: NativeParagraph,
     layout: SelectableTextLayout,
@@ -407,6 +408,7 @@ impl Default for SelectableTextState {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             last_click_time: None,
             last_click_pos: Point::ORIGIN,
+            pressed_link_pos: None,
             click_count: 0,
             paragraph: NativeParagraph::default(),
             layout: SelectableTextLayout::default(),
@@ -421,6 +423,7 @@ impl Default for SelectableTextState {
 struct SelectableRichText<Message> {
     on_press: Option<Message>,
     spans: Vec<OwnedTextSpan>,
+    span_links: Vec<(usize, Message)>,
     font_size: f32,
     line_height: f32,
     max_width: f32,
@@ -428,6 +431,25 @@ struct SelectableRichText<Message> {
     default_color: Color,
     selection_color: Color,
     content_hash: u64,
+}
+
+impl<Message> SelectableRichText<Message> {
+    fn span_link_at(&self, paragraph: &NativeParagraph, local: Point) -> Option<&Message> {
+        for (span_idx, msg) in &self.span_links {
+            for region in paragraph.span_bounds(*span_idx) {
+                let hit = Rectangle {
+                    x: region.x - 1.0,
+                    y: region.y - 2.0,
+                    width: region.width + 2.0,
+                    height: region.height + 4.0,
+                };
+                if hit.contains(local) {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub fn selectable_rich_text<'a, M: Clone + 'a>(
@@ -439,7 +461,17 @@ pub fn selectable_rich_text<'a, M: Clone + 'a>(
     default_color: Color,
     selection_color: Color,
 ) -> Element<'a, M> {
-    selectable_rich_text_on_press(spans, font_size, line_height, max_width, base_font, default_color, selection_color, None)
+    selectable_rich_text_with_links(
+        spans,
+        Vec::new(),
+        font_size,
+        line_height,
+        max_width,
+        base_font,
+        default_color,
+        selection_color,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,11 +479,38 @@ pub fn selectable_rich_text_on_press<'a, M: Clone + 'a>(
     spans: Vec<OwnedTextSpan>, font_size: f32, line_height: f32, max_width: f32,
     base_font: Font, default_color: Color, selection_color: Color, on_press: Option<M>,
 ) -> Element<'a, M> {
+    selectable_rich_text_with_links(
+        spans,
+        Vec::new(),
+        font_size,
+        line_height,
+        max_width,
+        base_font,
+        default_color,
+        selection_color,
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_rich_text_with_links<'a, M: Clone + 'a>(
+    spans: Vec<OwnedTextSpan>,
+    span_links: Vec<(usize, M)>,
+    font_size: f32,
+    line_height: f32,
+    max_width: f32,
+    base_font: Font,
+    default_color: Color,
+    selection_color: Color,
+    on_press: Option<M>,
+) -> Element<'a, M> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for s in &spans {
         s.text.hash(&mut h);
         color_to_rgba8(s.color).hash(&mut h);
         format!("{:?}", s.font).hash(&mut h);
+        s.underline.hash(&mut h);
+        s.strikethrough.hash(&mut h);
     }
     (font_size * 10.0).round().to_bits().hash(&mut h);
     (line_height * 10.0).round().to_bits().hash(&mut h);
@@ -460,6 +519,7 @@ pub fn selectable_rich_text_on_press<'a, M: Clone + 'a>(
     Element::new(SelectableRichText {
         on_press,
         spans,
+        span_links,
         font_size,
         line_height,
         max_width,
@@ -560,6 +620,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for SelectableRichText<Mes
                         };
                         state.last_click_time = Some(now);
                         state.last_click_pos = pos;
+                        let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                        state.pressed_link_pos = (!self.span_links.is_empty()
+                            && self.span_link_at(&state.paragraph, local).is_some())
+                        .then_some(pos);
 
                         if let Ok(mut coord) = selection_coordinator().lock() {
                             match state.click_count {
@@ -584,6 +648,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for SelectableRichText<Mes
                         shell.capture_event();
                         shell.request_redraw();
                     } else if let Ok(mut coord) = selection_coordinator().lock() {
+                        state.pressed_link_pos = None;
                         // Clicking outside clears an existing selection (unless another SelectableRichText
                         // just started a new selection at this exact cursor coordinate).
                         if coord.mode != SelectionMode::None && coord.last_press_pos != Some(pos) {
@@ -639,24 +704,39 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for SelectableRichText<Mes
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(start_pos) = state.pressed_link_pos.take()
+                    && state.click_count == 1
+                    && let Some(pos) = cursor.position_over(bounds)
+                    && (pos.x - start_pos.x).hypot(pos.y - start_pos.y) <= 6.0
+                {
+                    let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                    if let Some(msg) = self.span_link_at(&state.paragraph, local) {
+                        shell.publish(msg.clone());
+                        if let Ok(mut coord) = selection_coordinator().lock() {
+                            coord.clear();
+                        }
+                        shell.capture_event();
+                        shell.request_redraw();
+                        return;
+                    }
+                }
                 if let Ok(mut coord) = selection_coordinator().lock()
                     && coord.dragging
+                    && coord.anchor_owner_id == state.id
                 {
-                    if coord.anchor_owner_id == state.id {
-                        if let Some(pos) = cursor.land().position() {
-                            coord.focus_pt = pos;
-                            coord.anchor_bounds = bounds;
-                        }
-                        if let Some((a, b)) =
-                            coord.compute_local_range(state.id, bounds, &state.layout)
-                        {
-                            let slice = state.layout.slice(a, b);
-                            if !slice.is_empty() {
-                                coord.slices.insert(
-                                    state.id,
-                                    (bounds.y, bounds.x, slice.to_string()),
-                                );
-                            }
+                    if let Some(pos) = cursor.land().position() {
+                        coord.focus_pt = pos;
+                        coord.anchor_bounds = bounds;
+                    }
+                    if let Some((a, b)) =
+                        coord.compute_local_range(state.id, bounds, &state.layout)
+                    {
+                        let slice = state.layout.slice(a, b);
+                        if !slice.is_empty() {
+                            coord.slices.insert(
+                                state.id,
+                                (bounds.y, bounds.x, slice.to_string()),
+                            );
                         }
                     }
                     coord.dragging = false;
@@ -714,7 +794,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for SelectableRichText<Mes
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
@@ -723,6 +803,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for SelectableRichText<Mes
         let dragging = selection_coordinator()
             .lock()
             .is_ok_and(|c| c.dragging);
+        if !dragging
+            && !self.span_links.is_empty()
+            && let Some(pos) = cursor.position_over(layout.bounds())
+        {
+            let local = Point::new(pos.x - layout.bounds().x, pos.y - layout.bounds().y);
+            let state = tree.state.downcast_ref::<SelectableTextState>();
+            if self.span_link_at(&state.paragraph, local).is_some() {
+                return mouse::Interaction::Pointer;
+            }
+        }
         if dragging || cursor.is_over(layout.bounds()) {
             mouse::Interaction::Text
         } else {

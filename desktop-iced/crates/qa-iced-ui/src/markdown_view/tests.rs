@@ -451,3 +451,27 @@ fn code_block_resolves_languages_formats_json_and_highlights_code_and_diagrams()
     assert_eq!(arrow_span.color, rgba(p.brand));
     assert_eq!(label_span.color, rgba(p.ink_1));
 }
+
+#[test]
+fn inline_markdown_links_preserve_clickable_hrefs_across_platforms() {
+    let md = concat!(
+        "点击 [查看高清大图](/agent/tasks/t1/visual-artifacts/visual-9/image) ",
+        "或 [本地原图](file:///C:/Users/Admin/a(1).png) ",
+        "或 [反斜杠路径](<\\\\?\\D:\\renders\\hd.png>) ",
+        "以及 [外链](https://example.com/view?a=1&b=2)。"
+    );
+    let runs = parse_inline_runs(md);
+    let links: Vec<(&str, &str)> = runs
+        .iter()
+        .filter_map(|r| r.link_href.as_deref().map(|href| (r.text.as_str(), href)))
+        .collect();
+    assert_eq!(
+        links,
+        vec![
+            ("查看高清大图", "/agent/tasks/t1/visual-artifacts/visual-9/image"),
+            ("本地原图", "file:///C:/Users/Admin/a(1).png"),
+            ("反斜杠路径", r"\\?\D:\renders\hd.png"),
+            ("外链", "https://example.com/view?a=1&b=2"),
+        ]
+    );
+}

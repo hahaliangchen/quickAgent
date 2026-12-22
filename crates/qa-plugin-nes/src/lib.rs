@@ -11,9 +11,12 @@
 pub mod audio;
 pub mod console;
 pub mod demo_rom;
+pub mod gba;
 pub mod model;
 pub mod pad_html;
 pub mod routes;
+pub mod saves;
+pub mod xbrz;
 
 pub use console::NesConsole;
 pub use model::{NES_HEIGHT, NES_WIDTH, NesButton, NesSnapshot};
