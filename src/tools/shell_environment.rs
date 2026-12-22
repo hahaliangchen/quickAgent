@@ -95,12 +95,10 @@ pub(crate) fn validate_bash_path(raw: &str) -> Result<Option<PathBuf>> {
 fn resolve_with_path(configured: Option<&Path>) -> Result<ShellEnvironment> {
     let shell = detect_shell(configured, false)?;
     let executable = shell.executable;
-    let bundled = bundled_rg()?;
+    // ripgrep (rg) is an optional search accelerator: its absence must not block
+    // regular shell execution (e.g. headless Linux servers without bundled rg).
+    let bundled = bundled_rg().unwrap_or(None);
     let rg_directory = bundled.or_else(|| on_path(rg_name()).and_then(parent));
-    ensure!(
-        rg_directory.is_some(),
-        "ripgrep (rg) is missing. Build the desktop app to prepare its verified bundled rg, or install ripgrep and add its directory to PATH"
-    );
     Ok(ShellEnvironment {
         executable,
         rg_directory,
@@ -642,22 +640,20 @@ fn status_json(
     checked_at: Option<u64>,
     validated: bool,
 ) -> Value {
-    let (executable, version, mut error) = match result {
+    let (executable, version, error) = match result {
         Ok(shell) => (Some(shell.executable), shell.version, None),
         Err(error) => (None, None, Some(error)),
     };
     let detected = executable.is_some();
     let rg = bundled_rg().and_then(|directory| {
         directory.or_else(|| on_path(rg_name()).and_then(parent))
-            .context("ripgrep (rg) is missing. Build the desktop app to prepare its verified bundled rg, or install ripgrep in PATH")
+            .context("ripgrep (rg) is missing; search tools degrade gracefully until ripgrep is installed in PATH")
     });
-    if detected {
-        if let Err(rg_error) = &rg {
-            error = Some(format!("{rg_error:#}"));
-        }
-    }
+    let rg_available = rg.is_ok();
+    let rg_warning = rg.as_ref().err().map(|e| format!("{e:#}"));
     json!({
-        "available": detected && rg.is_ok(), "pwsh_detected": cfg!(windows) && detected,
+        "available": detected, "rg_available": rg_available, "rg_warning": rg_warning,
+        "pwsh_detected": cfg!(windows) && detected,
         "platform": {"os":env::consts::OS,"arch":env::consts::ARCH},
         "executable":executable,"version":version,"error":error,
         "rg_directory":rg.ok(),
@@ -1114,6 +1110,29 @@ mod tests {
         );
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0], PathBuf::from(r"C:\Users\Alice\.cargo\bin\"));
+    }
+
+    #[test]
+    fn shell_environment_allows_missing_rg_and_preserves_status_available() {
+        let base = env::temp_dir().join("quickagent-no-rg-test");
+        let shell = ShellEnvironment {
+            executable: base.join("bin/bash"),
+            rg_directory: None,
+            node_directory: None,
+        };
+        let mut command = tokio::process::Command::new(&shell.executable);
+        shell.apply_environment(&mut command).unwrap();
+        let status = status_json(
+            Ok(DetectedShell {
+                executable: shell.executable.clone(),
+                version: None,
+            }),
+            false,
+            Some(1),
+            true,
+        );
+        assert_eq!(status["available"], Value::Bool(true));
+        assert!(status.get("rg_available").and_then(Value::as_bool).is_some());
     }
 
     #[test]
