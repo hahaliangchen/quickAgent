@@ -1,0 +1,406 @@
+{
+  "relations": [
+    {
+      "id": "rel-0935e615",
+      "invariant": null,
+      "label": "真实天气联动时按预报切换背景",
+      "provenance": [],
+      "relation": "reads",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.desktop_iced.weather.WeatherAmbience",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.weather.WeatherForecastState",
+      "target_port": ""
+    },
+    {
+      "id": "rel-a6bbbb5b",
+      "invariant": null,
+      "label": "GPU 模式动态降雨，CPU 兼容模式显示静态雨丝",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.desktop_iced.gpu_guard.WindowsGpuGuard",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.weather.WeatherAmbience",
+      "target_port": ""
+    },
+    {
+      "id": "rel-e7ade3db",
+      "invariant": null,
+      "label": "「一叶 Q」沿用叶片，评估时需区分叶片与风车的寓意",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.brand.QLeafIconProposal",
+      "source_port": "",
+      "target_entity": "js:decision.brand.FourLeafPinwheelMeaning",
+      "target_port": ""
+    },
+    {
+      "id": "rel-49f59f3e",
+      "invariant": null,
+      "label": "「微风」保留叶片的轻松惬意与四叶风车的自由感",
+      "provenance": [],
+      "relation": "derived_from",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.brand.BreezeIconProposal",
+      "source_port": "",
+      "target_entity": "js:decision.brand.FourLeafPinwheelMeaning",
+      "target_port": ""
+    },
+    {
+      "id": "rel-4bc8be64",
+      "invariant": null,
+      "label": "侧边栏平铺后，内容仍须跟随当前会话切换",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.AgentPaperLayout",
+      "source_port": "",
+      "target_entity": "js:decision.agent_ui.SessionSidebarScope",
+      "target_port": ""
+    },
+    {
+      "id": "rel-97b3a415",
+      "invariant": null,
+      "label": "桌面图标由「乘风」B1 换为「一叶 Q」",
+      "provenance": [
+        {
+          "note": "用户改选「一叶 Q」作为桌面图标。",
+          "seq": 3127,
+          "task_id": "task_ba9849ac0e1d33fd6abac9ba99d5e659",
+          "turn": 8,
+          "updated_at": ""
+        }
+      ],
+      "relation": "supersedes",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.brand.QLeafIconProposal",
+      "source_port": "",
+      "target_entity": "js:decision.brand.BreezeIconProposal",
+      "target_port": ""
+    },
+    {
+      "id": "rel-33f8ef3a",
+      "invariant": null,
+      "label": "本地图片相对文档解析且不得越出工作区",
+      "provenance": [],
+      "relation": "guards",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.desktop_iced.markdown_view.MarkdownImagePathGuard",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.markdown_view.MarkdownImageParsing",
+      "target_port": ""
+    },
+    {
+      "id": "rel-3e32773b",
+      "invariant": null,
+      "label": "仅保留右键下载时也要过滤回复末尾的图片及来源链接",
+      "provenance": [],
+      "relation": "must_sync",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.desktop_iced.image_menu.ImageContextMenu",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.markdown_view.MarkdownImageParsing",
+      "target_port": ""
+    },
+    {
+      "id": "rel-b3a95481",
+      "invariant": null,
+      "label": "同一作品的独立版本：V2 用多尺度笔触重绘，旧版保留 SVG 分阶段绘制流程",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:domain.procedural_illustration.ReferenceMeasuredPortrait",
+      "source_port": "",
+      "target_entity": "js:domain.vector_illustration.StagedCodePortrait",
+      "target_port": ""
+    },
+    {
+      "id": "rel-c57f2a11",
+      "invariant": null,
+      "label": "两者均关注分阶段工程与源码绑定；原生实测不采样参考图",
+      "provenance": [
+        {
+          "note": "两种分阶段绘画流程对参考图采样的要求不同。",
+          "seq": 1377,
+          "task_id": "task_f6601a00f53cb8c11f73b561648948a4",
+          "turn": 1,
+          "updated_at": ""
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:domain.native_brush.NativeBatchPortrait",
+      "source_port": "",
+      "target_entity": "js:domain.procedural_illustration.ReferenceMeasuredPortrait",
+      "target_port": ""
+    },
+    {
+      "id": "rel-9ebc6197",
+      "invariant": null,
+      "label": "均以目测参考图纠偏；纯线稿不含位图层，原生笔刷版允许位图笔刷层但不贴图",
+      "provenance": [
+        {
+          "note": "纯矢量线稿与原生笔刷绘制的图层验收标准不同。",
+          "seq": 1418,
+          "task_id": "task_9e70acd5756a6e1cbe2063689923a5e9",
+          "turn": 1,
+          "updated_at": ""
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:domain.vector_illustration.StagedCodePortrait",
+      "source_port": "",
+      "target_entity": "js:domain.native_brush.NativeBatchPortrait",
+      "target_port": ""
+    },
+    {
+      "id": "rel-a0b95a11",
+      "invariant": null,
+      "label": "均保留原生笔刷工程和绘画源码；水彩另用试色纸验证洗色",
+      "provenance": [
+        {
+          "note": "原生笔刷实测均保留工程和源码。",
+          "seq": 743,
+          "task_id": "task_0382d7e5db16d9c7fc9480ba6f211cf9",
+          "turn": 1,
+          "updated_at": ""
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:domain.native_brush.watercolor.WatercolorStrokeValidation",
+      "source_port": "",
+      "target_entity": "js:domain.native_brush.NativeBatchPortrait",
+      "target_port": ""
+    },
+    {
+      "id": "rel-f2ca3f8c",
+      "invariant": null,
+      "label": "便携包需随包带上 cores/fbneo_libretro.dll 与 neogeo.zip 才能启用街机核心",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_plugin_nes.windows_packaging.WindowsArcadePackaging",
+      "source_port": "",
+      "target_entity": "js:code.qa_plugin_nes.multicore_console.MultiCoreConsoleRuntime",
+      "target_port": ""
+    },
+    {
+      "id": "rel-de53b88b",
+      "invariant": null,
+      "label": "后台归档任务把文件预览轮次的结论写入 decision.agent_ui 模块（异步延迟）",
+      "provenance": [],
+      "relation": "writes",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "source_port": "",
+      "target_entity": "js:decision.agent_ui.AgentPaperLayout",
+      "target_port": ""
+    },
+    {
+      "id": "rel-ac678e2d",
+      "invariant": null,
+      "label": "同为模型调用/路由运维事实，排查归档模型时先与主对话模型路由区分",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "source_port": "",
+      "target_entity": "js:ops.prompt_cache.PromptCacheDiagnosis",
+      "target_port": ""
+    },
+    {
+      "id": "rel-e38b2442",
+      "invariant": null,
+      "label": "两者都是模型侧运维事实：归档输入受证据卡裁剪限制，排查前先取全链路证据",
+      "provenance": [],
+      "relation": "must_sync",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "source_port": "",
+      "target_entity": "js:ops.prompt_cache.PromptCacheDiagnosis",
+      "target_port": ""
+    },
+    {
+      "id": "rel-fed5b8db",
+      "invariant": null,
+      "label": "同为便携包打包+完整性校验交付流程，Linux 免安装包与 Windows 便携 ZIP 仅平台不同",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.release_delivery.LinuxPortablePackageDelivery",
+      "source_port": "",
+      "target_entity": "js:code.qa_plugin_nes.windows_packaging.WindowsArcadePackaging",
+      "target_port": ""
+    },
+    {
+      "id": "rel-7b410f76",
+      "invariant": null,
+      "label": "重启可能中断后台归档；恢复前先核对是否已经尝试写入",
+      "provenance": [
+        {
+          "note": "按恢复流程修正旧关系描述",
+          "seq": null,
+          "task_id": "task_9fa7a292cca0248695110733ac4c5792",
+          "turn": 10,
+          "updated_at": "2026-12-23T07:39:33.638Z"
+        }
+      ],
+      "relation": "causes",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.release_delivery.LinuxPortablePackageDelivery",
+      "source_port": "",
+      "target_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "target_port": ""
+    },
+    {
+      "id": "rel-cd7289a6",
+      "invariant": null,
+      "label": "交付知识只保留可复用的打包和复核流程，运行数据留在证据卡",
+      "provenance": [
+        {
+          "note": "按恢复流程修正旧关系描述",
+          "seq": null,
+          "task_id": "task_9fa7a292cca0248695110733ac4c5792",
+          "turn": 10,
+          "updated_at": "2026-12-23T07:39:33.638Z"
+        }
+      ],
+      "relation": "writes",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "source_port": "",
+      "target_entity": "js:ops.release_delivery.LinuxPortablePackageDelivery",
+      "target_port": ""
+    },
+    {
+      "id": "rel-80f639c7",
+      "invariant": null,
+      "label": "后台归档写入前由 quality::validate 拦截运行数据、冲突限值与示例关系",
+      "provenance": [],
+      "relation": "guards",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.blueprint_archivist.ArchivistQualityGate",
+      "source_port": "",
+      "target_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "target_port": ""
+    },
+    {
+      "id": "rel-d0c30953",
+      "invariant": null,
+      "label": "重启后核对中断归档任务，仅对未尝试写入的最新轮补跑",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.blueprint_archivist.ArchivistRecovery",
+      "source_port": "",
+      "target_entity": "js:ops.blueprint_archivist.BlueprintArchivistModel",
+      "target_port": ""
+    },
+    {
+      "id": "rel-3829be1b",
+      "invariant": null,
+      "label": "目录与 404 的具体点击分派实现，支撑预览降级规则",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.desktop_iced.preview_fallback.PreviewLinkDispatch",
+      "source_port": "",
+      "target_entity": "js:decision.agent_ui.AgentPaperLayout",
+      "target_port": ""
+    },
+    {
+      "id": "rel-f801ba35",
+      "invariant": null,
+      "label": "提案针对单语句限制与只读执行路径的缺口设计",
+      "provenance": [],
+      "relation": "derived_from",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.db_workbench.SqlEditorExecutionProposal",
+      "source_port": "",
+      "target_entity": "js:code.db_workbench.SqlExecutionGuard",
+      "target_port": ""
+    },
+    {
+      "id": "rel-3282a33d",
+      "invariant": null,
+      "label": "统一展示阶段计划让聊天、执行流和蓝图共享同一事件树；现有执行流轮次视图是待接入的展示面之一",
+      "provenance": [],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.session_event_tree.SessionEventTreeArchitectureProposal",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.FlowGraphTurnStrip",
+      "target_port": ""
+    },
+    {
+      "id": "rel-15168ffd",
+      "invariant": null,
+      "label": "SQL 编辑器只作为最后手段；数据库写操作应经统一操作层的权限校验与变更预览",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 13187,
+          "task_id": "task_9fa7a292cca0248695110733ac4c5792",
+          "turn": 18,
+          "updated_at": "2026-12-23T09:07:27.162888416+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.db_workbench.capability_principle.DatabaseCapabilityPrinciple",
+      "source_port": "",
+      "target_entity": "js:code.db_workbench.SqlExecutionGuard",
+      "target_port": ""
+    },
+    {
+      "id": "rel-04b008a4",
+      "invariant": null,
+      "label": "SQL 编辑器执行机制改造按此原则落地：按 SQL 类型路由同一操作层，保留只读与生产环境限制并做二次确认",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 13187,
+          "task_id": "task_9fa7a292cca0248695110733ac4c5792",
+          "turn": 18,
+          "updated_at": "2026-12-23T09:07:27.162899396+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.db_workbench.capability_principle.DatabaseCapabilityPrinciple",
+      "source_port": "",
+      "target_entity": "js:decision.db_workbench.SqlEditorExecutionProposal",
+      "target_port": ""
+    }
+  ]
+}
