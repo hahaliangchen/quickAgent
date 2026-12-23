@@ -6120,6 +6120,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "glam",
+ "half",
  "image",
  "serde",
  "serde_json",

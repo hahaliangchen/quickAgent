@@ -7,7 +7,7 @@ use qa_3d_core::{
     Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl,
     import_glb_scene_assets, import_obj_meshes, workstation_lab_scene,
 };
-use qa_3d_renderer::render_scene_offscreen_rgba;
+use qa_3d_renderer::{EXPORT_SAMPLES, Offscreen3DRenderer, render_scene_offscreen_rgba};
 
 use crate::QuickAgentApp;
 use crate::kernel::{pick_local_file_dialog_with_filter, strip_verbatim_prefix};
@@ -57,6 +57,7 @@ impl QuickAgentApp {
                 return Task::none();
             }
             Studio3DMessage::LoadPreset(key) => {
+                self.state.studio3d.env_request = self.state.studio3d.env_request.wrapping_add(1);
                 self.state.studio3d.push_undo();
                 if key == "default_cube" {
                     self.state.studio3d.scene = default_cube_scene();
@@ -252,10 +253,77 @@ impl QuickAgentApp {
                     }
                 }
             }
+            Studio3DMessage::PickEnvironment => {
+                let state = &mut self.state.studio3d;
+                state.env_request = state.env_request.wrapping_add(1);
+                let request = state.env_request;
+                state.error = None;
+                state.notice = Some("选择 2:1 HDR / EXR 全景图，后台预计算环境光…".into());
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            pick_local_file_dialog_with_filter("载入环境全景图", "HDRI", &["hdr", "exr"])
+                                .map(|path| qa_3d_core::Environment::load(Path::new(&path)).map(std::sync::Arc::new))
+                                .transpose()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| v.map_err(|e| format!("{e:#}")))
+                    },
+                    move |r| Message::Studio3D(Studio3DMessage::EnvironmentLoaded(request, r)),
+                );
+            }
+            Studio3DMessage::EnvironmentLoaded(request, result) => {
+                let state = &mut self.state.studio3d;
+                if request != state.env_request { return Task::none(); }
+                state.notice = None;
+                match result {
+                    Ok(Some(env)) => {
+                        state.push_undo();
+                        state.notice = Some(format!("已载入环境光：{}", env.name));
+                        state.scene.environment = Some(env);
+                        state.scene.environment_yaw = 0.0;
+                        state.error = None;
+                    }
+                    Ok(None) => return Task::none(),
+                    Err(e) => {
+                        state.error = Some(format!("环境图加载失败：{e}"));
+                        return Task::none();
+                    }
+                }
+            }
+            Studio3DMessage::ClearEnvironment => {
+                let state = &mut self.state.studio3d;
+                state.env_request = state.env_request.wrapping_add(1);
+                state.push_undo();
+                state.scene.environment = None;
+                state.scene.environment_yaw = 0.0;
+                state.notice = Some("已恢复默认环境光".into());
+            }
+            Studio3DMessage::RotateEnvironment(degrees) => {
+                let state = &mut self.state.studio3d;
+                state.push_undo();
+                state.scene.environment_yaw = (state.scene.environment_yaw + degrees).rem_euclid(360.0);
+            }
+            Studio3DMessage::SetRectLight(light) => {
+                self.state.studio3d.push_undo();
+                self.state.studio3d.scene.rect_light = light;
+            }
+            Studio3DMessage::SetReflection(v) => {
+                self.state.studio3d.push_undo();
+                self.state.studio3d.scene.reflection_strength = v.clamp(0.0, 1.0);
+            }
+            Studio3DMessage::SetBounce(v) => {
+                self.state.studio3d.push_undo();
+                self.state.studio3d.scene.bounce_strength = v.clamp(0.0, 2.0);
+            }
             Studio3DMessage::SetSunIntensity(v) => {
                 if let Some(sun) = self.state.studio3d.scene.lights.first_mut() {
                     sun.intensity = v.clamp(0.0, 5.0);
                 }
+            }
+            Studio3DMessage::SetSunDiameter(v) => {
+                self.state.studio3d.scene.sun_diameter_deg = v.clamp(0.0, 12.0);
             }
             Studio3DMessage::RotateSun(delta_deg) => {
                 if let Some(sun) = self.state.studio3d.scene.lights.first_mut() {
@@ -268,7 +336,7 @@ impl QuickAgentApp {
                 }
             }
             Studio3DMessage::SetAmbientIntensity(v) => {
-                self.state.studio3d.scene.ambient_intensity = v.clamp(0.05, 1.5);
+                self.state.studio3d.scene.ambient_intensity = v.clamp(0.0, 1.5);
             }
             Studio3DMessage::Undo => {
                 if self.state.studio3d.undo() {
@@ -317,15 +385,13 @@ impl QuickAgentApp {
                     match imported {
                         Ok((items, textures)) => {
                             self.state.studio3d.push_undo();
-                            let tex_base = self.state.studio3d.scene.textures.len() as u32;
+                            let tex_base = self.state.studio3d.scene.textures.len();
                             let tex_count = textures.len();
                             self.state.studio3d.scene.textures.extend(textures);
                             let count = items.len();
                             let mut last_id = None;
                             for (name, mesh, mut mat) in items {
-                                if let Some(slot) = mat.base_color_tex {
-                                    mat.base_color_tex = Some(tex_base + slot);
-                                }
+                                mat.relocate_textures(tex_base, tex_count);
                                 let id = self.state.studio3d.scene.add_node(
                                     name,
                                     "导入资产",
@@ -396,35 +462,51 @@ impl QuickAgentApp {
                 }
             }
             Studio3DMessage::ExportPng => {
+                if self.state.studio3d.exporting_png {
+                    return Task::none();
+                }
+                let scene = self.state.studio3d.scene.clone();
                 let dir = self.state.effective_download_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join("quickagent-3d-render.png");
-                let (w, h) = (1600u32, 900u32);
-                match render_scene_offscreen_rgba(&self.state.studio3d.scene, w, h).and_then(
-                    |rgba| {
-                        image::save_buffer_with_format(
-                            &out,
-                            &rgba,
-                            w,
-                            h,
-                            image::ColorType::Rgba8,
-                            image::ImageFormat::Png,
-                        )?;
-                        Ok(strip_verbatim_prefix(&out.to_string_lossy()).replace('\\', "/"))
+                self.state.studio3d.exporting_png = true;
+                self.state.studio3d.error = None;
+                self.state.studio3d.notice = Some(format!("正在后台渲染 PNG · {EXPORT_SAMPLES} 次采样…"));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                            std::fs::create_dir_all(&dir)?;
+                            let out = dir.join("quickagent-3d-render.png");
+                            let (w, h) = (1600, 900);
+                            // A private renderer keeps the software preview mutex free.
+                            let rgba = Offscreen3DRenderer::new()?.render_samples(&scene, w, h, EXPORT_SAMPLES)?;
+                            image::save_buffer_with_format(
+                                &out, &rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png,
+                            )?;
+                            Ok(out)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
                     },
-                ) {
-                    Ok(saved) => {
-                        let msg = format!("已导出 1600×900 高清渲染图：{saved}");
+                    |r| Message::Studio3D(Studio3DMessage::PngFinished(r)),
+                );
+            }
+            Studio3DMessage::PngFinished(result) => {
+                self.state.studio3d.exporting_png = false;
+                return match result {
+                    Ok(out) => {
+                        let saved = strip_verbatim_prefix(&out.to_string_lossy()).replace('\\', "/");
+                        let msg = format!("已导出 1600×900 渲染图（{EXPORT_SAMPLES} 次采样）：{saved}");
                         self.state.studio3d.notice = Some(msg.clone());
                         self.state.studio3d.error = None;
-                        task = self.notify_toast_with_dir(msg, dir);
+                        self.notify_toast_with_dir(msg, out.parent().unwrap_or(Path::new(".")).to_owned())
                     }
                     Err(err) => {
-                        let msg = format!("导出 PNG 渲染图失败：{err:#}");
+                        let msg = format!("导出 PNG 渲染图失败：{err}");
+                        self.state.studio3d.notice = None;
                         self.state.studio3d.error = Some(msg.clone());
-                        task = self.notify_toast(msg, true);
+                        self.notify_toast(msg, true)
                     }
-                }
+                };
             }
             Studio3DMessage::RefreshOffscreen => {}
         }

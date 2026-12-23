@@ -58,7 +58,11 @@ impl Offscreen3DRenderer {
         let (device, queue) = block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("qa_3d_offscreen_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            // Match Iced's two-group device even on adapters allowing more.
+            required_limits: wgpu::Limits {
+                max_bind_groups: 2,
+                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+            },
             ..Default::default()
         }))
         .context("创建 WGPU 离屏设备失败")?;
@@ -72,6 +76,29 @@ impl Offscreen3DRenderer {
     }
 
     pub fn render_rgba(&mut self, scene: &Scene3D, width: u32, height: u32) -> Result<Vec<u8>> {
+        self.render_samples(scene, width, height, 1)
+    }
+
+    /// Independent frames: never blend across export calls or software previews.
+    pub fn render_samples(
+        &mut self, scene: &Scene3D, width: u32, height: u32, samples: u32,
+    ) -> Result<Vec<u8>> {
+        self.render_frame(scene, width, height, samples, None)
+    }
+
+    /// Render a camera trajectory with the native viewport's temporal resolve.
+    /// Change content_key whenever anything other than camera pose changes.
+    pub fn render_interactive(
+        &mut self, scene: &Scene3D, width: u32, height: u32, content_key: u64,
+    ) -> Result<Vec<u8>> {
+        self.render_frame(scene, width, height, 1, Some(content_key))
+    }
+
+    fn render_frame(
+        &mut self, scene: &Scene3D, width: u32, height: u32, samples: u32, motion: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let samples = samples.clamp(1, 64);
+        self.pipeline.reset_samples();
         let w = width.clamp(64, 3840);
         let h = height.clamp(64, 2160);
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -90,8 +117,22 @@ impl Offscreen3DRenderer {
         });
         let color_view = color_tex.create_view(&Default::default());
 
-        self.pipeline
-            .prepare(&self.device, &self.queue, scene, w, h, w as f32 / h as f32);
+        let aspect = w as f32 / h as f32;
+        let limit = if samples == 1 { 0 } else { samples };
+        // A submit separates uniform writes. A single combined command buffer
+        // would make every pass see the last jitter. Only read back the final image.
+        for _ in 1..samples {
+            self.pipeline.prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            self.pipeline.render_scene(&mut encoder);
+            self.pipeline.accumulate(&mut encoder);
+            self.queue.submit(Some(encoder.finish()));
+        }
+        if let Some(key) = motion {
+            self.pipeline.prepare_interactive(&self.device, &self.queue, scene, (w,h), aspect, key);
+        } else {
+            self.pipeline.prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
+        }
 
         let mut encoder = self
             .device
@@ -171,6 +212,302 @@ pub fn render_scene_offscreen_rgba(scene: &Scene3D, width: u32, height: u32) -> 
 mod tests {
     use super::*;
     use qa_3d_core::workstation_lab_scene;
+
+    #[test]
+    fn reflection_requires_visible_geometry_and_a_smooth_receiver() {
+        use qa_3d_core::{PbrMaterial, Transform3D, mesh::{box_mesh, plane_mesh}};
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut scene = Scene3D::new("mirror");
+        scene.lights.clear();
+        scene.ambient_intensity = 0.0;
+        scene.show_gizmo = false;
+        scene.camera.target = [0.0, 0.12, 0.0];
+        scene.camera.yaw_deg = 0.0;
+        scene.camera.pitch_deg = 19.0;
+        let floor = PbrMaterial { base_color: [1.0; 4], metallic: 1.0, roughness: 0.1, ..Default::default() };
+        scene.add_node("mirror", "test", Transform3D::from_pos(0.0,0.0,0.0), floor, plane_mesh(8.0,8.0,1.0));
+        let light = PbrMaterial { emissive: [1.0,0.0,0.0], ..Default::default() };
+        scene.add_node("source", "test", Transform3D::from_pos(0.0,0.45,0.0), light, box_mesh(0.7,0.8,0.4));
+        scene.selected_id = None;
+        let mut reds = |s: &Scene3D| gpu.render_rgba(s,320,180).unwrap().chunks_exact(4)
+            .skip(120*320).filter(|c| c[0] > 50 && c[1] < 5).count();
+        scene.reflection_strength = 0.0;
+        assert_eq!(reds(&scene), 0);
+        scene.reflection_strength = 1.0;
+        let reflected = reds(&scene);
+        assert!(reflected > 100, "missing projected red source: {reflected}");
+        scene.nodes[0].material.roughness = 0.96;
+        assert_eq!(reds(&scene), 0);
+        scene.nodes[0].material.roughness = 0.1;
+        scene.nodes[1].visible = false;
+        assert_eq!(reds(&scene), 0);
+    }
+
+    #[test]
+    fn motion_reprojects_but_resets_on_edits_cuts_resize_and_export() {
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut s = workstation_lab_scene();
+        let mut reference = Offscreen3DRenderer::new().unwrap();
+        gpu.render_interactive(&s, 256, 144, 1).unwrap();
+        s.camera.yaw_deg += 0.15;
+        let moving = gpu.render_interactive(&s, 256, 144, 1).unwrap();
+        let first = reference.render_interactive(&s, 256, 144, 1).unwrap();
+        assert!(moving != first);
+        assert!(gpu.render_interactive(&s, 256, 144, 2).unwrap() == first);
+        s.camera.yaw_deg += 75.0;
+        let cut = gpu.render_interactive(&s, 256, 144, 2).unwrap();
+        assert!(cut == reference.render_interactive(&s, 256, 144, 3).unwrap());
+        let resized = gpu.render_interactive(&s, 320, 180, 2).unwrap();
+        assert!(resized == reference.render_interactive(&s, 320, 180, 4).unwrap());
+        let export = gpu.render_samples(&s, 320, 180, 4).unwrap();
+        assert!(export == reference.render_samples(&s, 320, 180, 4).unwrap());
+        assert!(resized == gpu.render_interactive(&s, 320, 180, 2).unwrap());
+    }
+
+    #[test]
+    fn panel_shadow_environment_and_bounce_are_independent() {
+        use qa_3d_core::{Environment, RectLight};
+        use std::sync::Arc;
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut scene = workstation_lab_scene();
+        scene.bounce_strength = 0.0;
+        let mut render = |s: &Scene3D| gpu.render_samples(s, 384, 216, 4).unwrap();
+        let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4))
+            .filter(|(x,y)| x[0].abs_diff(y[0]) > 1).count();
+        let base = render(&scene);
+        scene.bounce_strength = 1.5;
+        assert!(changed(&base, &render(&scene)) > 50);
+        scene.bounce_strength = 0.0;
+        scene.rect_light = Some(RectLight::default());
+        let lit = render(&scene);
+        assert!(changed(&base, &lit) > 500);
+        scene.rect_light.as_mut().unwrap().shadows = false;
+        assert!(changed(&lit, &render(&scene)) > 50);
+        scene.rect_light = None;
+        let mut rgb = vec![0.0; 64*32*3];
+        for row in rgb.chunks_exact_mut(64*3) { row[..32*3].fill(3.0); }
+        scene.environment = Some(Arc::new(Environment::bake("test".into(),64,32,&rgb).unwrap()));
+        let first = render(&scene);
+        scene.environment_yaw = 180.0;
+        assert!(changed(&first, &render(&scene)) > 1000);
+        scene.environment = None;
+        assert!(base == render(&scene));
+    }
+
+    #[test]
+    fn material_maps_match_scalar_factors_and_refresh_without_mesh_changes() {
+        use qa_3d_core::{PbrMaterial, Transform3D, mesh::plane_mesh, scene::TextureImage};
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut scene = Scene3D::new("material maps");
+        scene.camera.target = [0.0; 3];
+        scene.camera.pitch_deg = 40.0;
+        scene.show_gizmo = false;
+        let plain = PbrMaterial {
+            base_color: [1.0; 4], metallic: 1.0, roughness: 0.9,
+            ..Default::default()
+        };
+        scene.add_node("plane", "test", Transform3D::from_pos(0.0, 0.0, 0.0), plain, plane_mesh(12.0, 12.0, 1.0));
+        scene.selected_id = None;
+        let mut draw = |s: &mut Scene3D, mat| {
+            s.nodes[0].material = mat;
+            let frame = gpu.render_rgba(s, 96, 96).unwrap();
+            let i = (48 * 96 + 48) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+        let close = |a: [u8; 3], b: [u8; 3]| {
+            assert!(a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= 3), "{a:?} vs {b:?}");
+        };
+        for rgba in [[128, 64, 192, 255], [0, 128, 32, 255], [255, 128, 144, 255]] {
+            scene.textures.push(TextureImage { width: 1, height: 1, rgba: rgba.to_vec() });
+        }
+        let mapped = PbrMaterial {
+            base_color_tex: Some(0), metallic_roughness_tex: Some(1), ..plain
+        };
+        let expected = PbrMaterial {
+            base_color: [128.0/255.0, 64.0/255.0, 192.0/255.0, 1.0],
+            metallic: 32.0/255.0, roughness: 0.9 * 128.0/255.0, ..plain
+        };
+        let lit = draw(&mut scene, mapped);
+        close(lit, draw(&mut scene, expected));
+        let normal = PbrMaterial { normal_tex: Some(2), normal_scale: 1.0, ..mapped };
+        assert_ne!(lit, draw(&mut scene, normal));
+        assert_eq!(lit, draw(&mut scene, PbrMaterial { normal_scale: 0.0, ..normal }));
+        scene.lights.clear();
+        let ao = PbrMaterial { occlusion_tex: Some(1), occlusion_strength: 1.0, ..mapped };
+        close(draw(&mut scene, ao), [0; 3]);
+        let ambient = draw(&mut scene, mapped);
+        assert!(ambient[2] > 10);
+        close(ambient, draw(&mut scene, PbrMaterial { occlusion_strength: 0.0, ..ao }));
+        // Same image in a color slot and a data slot: emission is sRGB-decoded,
+        // its factor is linear, and AO must not attenuate it.
+        let glow = PbrMaterial { emissive_tex: Some(1), emissive: [0.5; 3], ..ao };
+        scene.ambient_intensity = 0.0;
+        close(draw(&mut scene, glow), draw(&mut scene, PbrMaterial {
+            emissive: [0.0, 0.10793, 0.00722], ..plain
+        }));
+        scene.textures[1].rgba.copy_from_slice(&[255, 0, 0, 255]);
+        let red = draw(&mut scene, glow);
+        assert!(red[0] > 100 && red[1] <= 1);
+        scene.textures[1].rgba.clear();
+        close(draw(&mut scene, glow), draw(&mut scene, PbrMaterial {
+            emissive: [0.5; 3], normal_tex: Some(999), ..plain
+        }));
+    }
+
+    #[test]
+    fn minified_checker_is_stable_during_slow_orbit() {
+        use qa_3d_core::{PbrMaterial, Transform3D, ShadingMode, mesh::plane_mesh, scene::TextureImage};
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut s = Scene3D::new("moving grid");
+        s.shading = ShadingMode::Material;
+        s.camera.target = [0.0;3];
+        s.camera.pitch_deg = 24.0;
+        let mut rgba = Vec::new();
+        for i in 0..256*256 {
+            let c = if (i%256 + i/256)%2 == 0 { 16 } else { 232 };
+            rgba.extend_from_slice(&[c,c,c,255]);
+        }
+        s.textures.push(TextureImage { width: 256, height: 256, rgba });
+        let mat = PbrMaterial { base_color_tex: Some(0), ..Default::default() };
+        s.add_node("grid", "test", Transform3D::from_pos(0.0,0.0,0.0), mat, plane_mesh(8.0,8.0,24.0));
+        let mut previous = None;
+        for _ in 0..12 {
+            let pixels = gpu.render_rgba(&s, 320, 180).unwrap();
+            let center = pixels.chunks_exact(320*4).skip(80).take(20)
+                .flat_map(|row| row[120*4..200*4].chunks_exact(4).map(|p| p[0])).collect::<Vec<_>>();
+            assert!(center.iter().all(|&c| c > 50 && c < 220));
+            if let Some(old) = previous {
+                let delta: u32 = center.iter().zip(old).map(|(&a,b)| a.abs_diff(b) as u32).sum();
+                assert!(delta < center.len() as u32 * 2, "unexpected shimmer: {delta}");
+            }
+            previous = Some(center);
+            s.camera.yaw_deg += 0.15;
+        }
+    }
+
+    #[test]
+    fn progressive_history_stops_resets_and_does_not_leak_into_exports() {
+        use crate::PREVIEW_SAMPLES;
+        let mut r = Offscreen3DRenderer::new().unwrap();
+        let mut s = workstation_lab_scene();
+        let (w, h) = (256, 144);
+        let aspect = w as f32 / h as f32;
+        let single = r.render_rgba(&s, w, h).unwrap();
+        let refined = r.render_samples(&s, w, h, 8).unwrap();
+        assert!(refined != single);
+        s.camera.orbit(24.0, 6.0);
+        let other = r.render_samples(&s, w, h, 4).unwrap();
+        assert!(other != refined);
+        s = workstation_lab_scene();
+        assert!(refined == r.render_samples(&s, w, h, 8).unwrap());
+        assert!(single == r.render_rgba(&s, w, h).unwrap());
+
+        let p = &mut r.pipeline;
+        for i in 1..=PREVIEW_SAMPLES {
+            let n = p.prepare_progressive(&r.device, &r.queue, &s, (w, h), aspect, 123);
+            assert_eq!(n, i);
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            p.render_scene(&mut encoder);
+            p.accumulate(&mut encoder);
+            r.queue.submit(Some(encoder.finish()));
+        }
+        assert_eq!(p.prepare_progressive(&r.device, &r.queue, &s, (w, h), aspect, 123), PREVIEW_SAMPLES);
+        assert_eq!(p.prepare_progressive(&r.device, &r.queue, &s, (w, h), aspect, 124), 1);
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        p.render_scene(&mut encoder);
+        p.accumulate(&mut encoder);
+        r.queue.submit(Some(encoder.finish()));
+        assert_eq!(p.prepare_progressive(&r.device, &r.queue, &s, (w * 2, h * 2), aspect, 124), 1);
+    }
+
+    #[test]
+    fn sun_aperture_changes_penumbra_but_not_disabled_light() {
+        let mut r = Offscreen3DRenderer::new().unwrap();
+        let mut s = workstation_lab_scene();
+        s.lights.truncate(1);
+        let mut frame = |scene: &mut Scene3D, diameter| {
+            scene.sun_diameter_deg = diameter;
+            r.render_samples(scene, 320, 180, 8).unwrap()
+        };
+        let hard = frame(&mut s, 0.0);
+        let soft = frame(&mut s, 8.0);
+        let changed = hard.chunks_exact(4).zip(soft.chunks_exact(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 8).count();
+        assert!(changed > 100, "only {changed} pixels changed");
+        s.lights[0].intensity = 0.0;
+        assert!(frame(&mut s, 0.0) == frame(&mut s, 8.0));
+    }
+
+    #[test]
+    fn shallow_silhouette_keeps_subpixel_coverage() {
+        let mut scene = workstation_lab_scene();
+        scene.show_gizmo = false;
+        scene.shading = qa_3d_core::ShadingMode::Material;
+        scene.sky_top = [1.0; 3];
+        scene.sky_horizon = [1.0; 3];
+        for n in &mut scene.nodes {
+            n.visible = n.name == "原木桌面";
+            n.material.base_color = [0.0, 0.0, 0.0, 1.0];
+            n.material.tex = qa_3d_core::ProceduralTex::None;
+        }
+        let frame = render_scene_offscreen_rgba(&scene, 1600, 900).unwrap();
+        // Fit the 50% transition along the straight span, excluding corners.
+        let mut edge = Vec::new();
+        for x in 566..1010 {
+            let value = |y: usize| frame[(y * 1600 + x) * 4] as f64;
+            let y = (350..530).rev().find(|&y| value(y) < 128.0).unwrap();
+            assert!(value(y - 3) < 8.0 && value(y + 4) > 247.0, "blur at {x}");
+            edge.push(y as f64 + (128.0 - value(y)) / (value(y + 1) - value(y)));
+        }
+        let count = edge.len() as f64;
+        let mean = edge.iter().sum::<f64>() / count;
+        let centered = |i: usize| i as f64 - (count - 1.0) * 0.5;
+        let slope = edge.iter().enumerate().map(|(i, y)| centered(i) * (y - mean)).sum::<f64>()
+            / (0..edge.len()).map(|i| centered(i).powi(2)).sum::<f64>();
+        let variance = edge.iter().enumerate()
+            .map(|(i, y)| (y - mean - slope * centered(i)).powi(2))
+            .sum::<f64>() / count;
+        assert!(variance.sqrt() < 0.09, "edge RMS: {} px", variance.sqrt());
+    }
+
+    #[test]
+    fn thin_pad_casts_a_shadow_and_switches_remove_it() {
+        let mut scene = workstation_lab_scene();
+        for node in &mut scene.nodes {
+            node.visible = matches!(node.name.as_str(), "原木桌面" | "浅灰棕桌垫");
+            node.cast_shadow = node.name == "浅灰棕桌垫";
+        }
+        let render = |s: &Scene3D| render_scene_offscreen_rgba(s, 960, 540).unwrap();
+        let on = render(&scene);
+        scene.lights[0].cast_shadows = false;
+        let off = render(&scene);
+        let pixels = off.chunks_exact(4).zip(on.chunks_exact(4))
+            .filter(|(a, b)| a[0].saturating_sub(b[0]) > 3).count();
+        assert!(pixels > 20, "5 mm pad shadow only darkened {pixels} pixels");
+        scene.lights[0].cast_shadows = true;
+        for node in &mut scene.nodes {
+            node.cast_shadow = false;
+        }
+        assert!(render(&scene) == off, "disabled casters must leave no stale shadow");
+    }
+
+    #[test]
+    fn no_light_or_emission_means_no_surface_radiance() {
+        let mut scene = workstation_lab_scene();
+        scene.lights.clear();
+        scene.ambient_intensity = 0.0;
+        scene.sky_top = [0.0; 3];
+        scene.sky_horizon = [0.0; 3];
+        scene.show_grid = false;
+        scene.show_gizmo = false;
+        scene.selected_id = None;
+        for node in &mut scene.nodes {
+            node.material.emissive = [0.0; 3];
+        }
+        let frame = render_scene_offscreen_rgba(&scene, 480, 270).unwrap();
+        let peak = frame.chunks_exact(4).flat_map(|px| &px[..3]).max().unwrap();
+        assert!(*peak <= 1, "unexpected light source: peak {peak}");
+    }
 
     #[test]
     fn offscreen_wgpu_renders_workstation_lab_scene_with_rich_pbr_colors() {

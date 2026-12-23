@@ -4,6 +4,8 @@ pub mod io_glb;
 pub mod io_obj;
 pub mod math;
 pub mod mesh;
+pub mod lighting;
+pub use lighting::{Environment, RectLight};
 pub mod presets;
 pub mod scene;
 

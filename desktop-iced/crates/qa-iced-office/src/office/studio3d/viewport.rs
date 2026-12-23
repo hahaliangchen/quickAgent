@@ -6,7 +6,9 @@ use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
 use iced::widget::{container, image, stack, text};
 use iced::{Alignment, Color, Element, Event, Length, Point, Rectangle, mouse};
 use qa_3d_core::Scene3D;
-use qa_3d_renderer::Studio3DPipeline;
+use qa_3d_renderer::{PREVIEW_SAMPLES, Studio3DPipeline};
+use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+use std::time::{Duration, Instant};
 
 use crate::state::{AppRuntime, Message, Studio3DMessage};
 use crate::theme::{Palette, flat_surface, rgba};
@@ -27,6 +29,10 @@ impl Pipeline for Studio3DGpuPipeline {
 #[derive(Debug)]
 pub struct Studio3DPrimitive {
     scene: Scene3D,
+    signature: u64,
+    content_key: u64,
+    refine: bool,
+    progress: Arc<AtomicU32>,
 }
 
 impl Primitive for Studio3DPrimitive {
@@ -44,9 +50,15 @@ impl Primitive for Studio3DPrimitive {
         let vp_w = (bounds.width * scale).round().max(1.0) as u32;
         let vp_h = (bounds.height * scale).round().max(1.0) as u32;
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
-        pipeline
-            .0
-            .prepare(device, queue, &self.scene, vp_w, vp_h, aspect);
+        let count = if self.refine {
+            pipeline.0.prepare_progressive(
+                device, queue, &self.scene, (vp_w, vp_h), aspect, self.signature,
+            )
+        } else {
+            pipeline.0.prepare_interactive(device, queue, &self.scene, (vp_w, vp_h), aspect, self.content_key);
+            0
+        };
+        self.progress.store(count, Ordering::Relaxed);
     }
 
     fn render(
@@ -81,10 +93,15 @@ pub struct ViewportInteractionState {
     press_pos: Point,
     last_pos: Point,
     moved: bool,
+    idle: Option<((u64, u32, u32), Instant)>,
+    refine: bool,
+    progress: Arc<AtomicU32>,
 }
 
 pub struct Studio3DViewportProgram {
     scene: Scene3D,
+    signature: u64,
+    content_key: u64,
 }
 
 impl shader::Program<Message> for Studio3DViewportProgram {
@@ -98,6 +115,37 @@ impl shader::Program<Message> for Studio3DViewportProgram {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            if self.scene.shading != qa_3d_core::ShadingMode::Rendered {
+                state.idle = None;
+                state.refine = false;
+                return None;
+            }
+            let key = (self.signature, bounds.width.to_bits(), bounds.height.to_bits());
+            let deadline = match state.idle {
+                Some((last, deadline)) if last == key => deadline,
+                _ => {
+                    let deadline = *now + Duration::from_millis(200);
+                    state.idle = Some((key, deadline));
+                    state.progress = Arc::default();
+                    deadline
+                }
+            };
+            state.refine = *now >= deadline;
+            // A fully clipped shader may receive redraw events without a GPU prepare.
+            // Stop self-waking if the renderer never consumes our requests.
+            if state.refine && now.saturating_duration_since(deadline) > Duration::from_secs(5)
+                && state.progress.load(Ordering::Relaxed) == 0
+            {
+                return None;
+            }
+            if !state.refine {
+                return Some(Action::request_redraw_at(deadline));
+            }
+            // The GPU primitive reports actual prepared samples, not UI event counts.
+            return (state.progress.load(Ordering::Relaxed) < PREVIEW_SAMPLES)
+                .then(Action::request_redraw);
+        }
         let Event::Mouse(me) = event else {
             return None;
         };
@@ -185,12 +233,16 @@ impl shader::Program<Message> for Studio3DViewportProgram {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         _cursor: mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
         Studio3DPrimitive {
             scene: self.scene.clone(),
+            signature: self.signature,
+            content_key: self.content_key,
+            refine: state.refine && state.idle.is_some_and(|(key, _)| key.0 == self.signature),
+            progress: Arc::clone(&state.progress),
         }
     }
 
@@ -215,8 +267,10 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     let proj_label = if st.scene.camera.orthographic { "正交" } else { "透视" };
     let backend_label = if app.graphics.software() {
         "WGPU 1.5×SSAA + 4×MSAA 离屏 PBR"
+    } else if st.scene.shading == qa_3d_core::ShadingMode::Rendered {
+        "WGPU · 静止后 16 次采样"
     } else {
-        "WGPU 1.5×SSAA + 4×MSAA + FXAA · 60 FPS"
+        "WGPU · 4×MSAA + FXAA"
     };
 
     let main_view: Element<'a, Message> = if app.graphics.software() {
@@ -251,6 +305,8 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     } else {
         iced::widget::shader(Studio3DViewportProgram {
             scene: st.scene.clone(),
+            signature: st.visual_signature(),
+            content_key: st.content_signature(),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -303,4 +359,42 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         .clip(true)
         .style(move |_| flat_surface(Color::from_rgb8(20, 24, 30), 10.0.into()))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::shader::Program;
+
+    #[test]
+    fn idle_preview_waits_stops_and_restarts_on_edit_or_resize() {
+        let mut program = Studio3DViewportProgram {
+            scene: qa_3d_core::workstation_lab_scene(),
+            signature: 1,
+            content_key: 1,
+        };
+        let mut state = ViewportInteractionState::default();
+        let start = Instant::now();
+        let tick = |program: &Studio3DViewportProgram, state: &mut ViewportInteractionState, ms, w| {
+            let at = start + Duration::from_millis(ms);
+            let event = Event::Window(iced::window::Event::RedrawRequested(at));
+            let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(w, 360.0));
+            program.update(state, &event, bounds, mouse::Cursor::Unavailable).is_some()
+        };
+        assert!(tick(&program, &mut state, 0, 640.0));
+        assert!(tick(&program, &mut state, 199, 640.0));
+        assert!(!state.refine);
+        assert!(tick(&program, &mut state, 200, 640.0));
+        assert!(state.refine);
+        state.progress.store(PREVIEW_SAMPLES, Ordering::Relaxed);
+        assert!(!tick(&program, &mut state, 500, 640.0));
+        program.signature += 1;
+        assert!(tick(&program, &mut state, 510, 640.0));
+        assert!(!state.refine);
+        assert!(tick(&program, &mut state, 730, 640.0));
+        assert!(tick(&program, &mut state, 750, 720.0));
+        assert!(!state.refine);
+        program.scene.shading = qa_3d_core::ShadingMode::Clay;
+        assert!(!tick(&program, &mut state, 990, 720.0));
+    }
 }

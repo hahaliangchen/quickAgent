@@ -9,6 +9,14 @@ struct FrameUniforms {
     render_flags: vec4<f32>, // .x = target_is_srgb, .y = inv_w, .z = inv_h
     light_pos_dir: array<vec4<f32>, 4>,
     light_color_int: array<vec4<f32>, 4>,
+    shadow_params: vec4<f32>, // light index + 1 (0 = disabled), texel size, depth span, texel / span
+    inv_vp: mat4x4<f32>,
+    env: vec4<f32>, // cos, sin, last mip (negative if absent), bounce strength
+    irradiance: array<vec4<f32>, 9>,
+    panel_vp: mat4x4<f32>,
+    panel_center: vec4<f32>,
+    panel_normal: vec4<f32>,
+    panel_emission: vec4<f32>,
 };
 
 struct ObjectUniforms {
@@ -17,6 +25,7 @@ struct ObjectUniforms {
     base_color: vec4<f32>,
     pbr_params: vec4<f32>,
     emissive_sel: vec4<f32>,
+    map_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -32,11 +41,15 @@ struct GbufVertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
+    @location(2) @interpolate(flat) diffuse: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) index: u32,
 };
 
 struct GbufFragOut {
     @location(0) world_pos_depth: vec4<f32>,
     @location(1) world_norm_mask: vec4<f32>,
+    @location(2) reflectance: vec4<f32>,
 };
 
 @vertex
@@ -48,15 +61,49 @@ fn vs_gbuf(in: VertexIn, @builtin(instance_index) inst: u32) -> GbufVertOut {
     out.clip_pos = frame.view_proj * wp;
     out.world_pos = wp.xyz;
     out.world_normal = wn;
+    out.diffuse = obj.base_color.xyz * sqrt(max(0.0, 1.0-obj.pbr_params.x));
+    out.uv = in.uv * obj.pbr_params.w;
+    out.index = inst;
     return out;
+}
+
+// Resources for the geometry entry point only. Other entry points use the
+// SSAO group instead. Base and ORM share the main pass's UV0 and sampler.
+@group(1) @binding(0) var surface_color: texture_2d<f32>;
+@group(1) @binding(2) var surface_mr: texture_2d<f32>;
+@group(1) @binding(5) var surface_sampler: sampler;
+
+fn reflectance(in: GbufVertOut) -> vec4<f32> {
+    let obj = objects[in.index];
+    let uv = in.uv;
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    var metal = obj.pbr_params.x;
+    var rough = obj.pbr_params.y;
+    let mask = u32(obj.map_params.z);
+    if (mask & 4u) != 0u {
+        let mr = textureSampleGrad(surface_mr, surface_sampler, uv, dx, dy);
+        metal *= mr.b;
+        rough *= mr.g;
+    }
+    var base = pow(max(obj.base_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    if metal > 0.0 && (mask & 1u) != 0u {
+        base *= textureSampleGrad(surface_color, surface_sampler, uv, dx, dy).rgb;
+    }
+    return vec4<f32>(mix(vec3<f32>(0.04), base, metal), rough);
 }
 
 @fragment
 fn fs_gbuf(in: GbufVertOut) -> GbufFragOut {
     let dist = length(in.world_pos - frame.camera_pos.xyz);
     var out: GbufFragOut;
+    out.reflectance = reflectance(in);
     out.world_pos_depth = vec4<f32>(in.world_pos, dist);
-    out.world_norm_mask = vec4<f32>(normalize(in.world_normal), 1.0);
+    // Keep the foreground mask in [1,2) and use the ten exact FP16 mantissa
+    // bits for the receiver's diffuse tint. No additional full-size G-buffer.
+    let c = vec3<u32>(round(clamp(in.diffuse, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(7.0,15.0,7.0)));
+    let code = c.x | (c.y << 3u) | (c.z << 7u);
+    out.world_norm_mask = vec4<f32>(normalize(in.world_normal), 1.0 + f32(code)/1024.0);
     return out;
 }
 
@@ -125,7 +172,7 @@ fn fs_ssao(in: FullOut) -> @location(0) vec4<f32> {
             let d = length(diff);
             if d > 0.004 && d < 0.16 {
                 let vn = dot(n, diff / d);
-                let w = smoothstep(0.16, 0.02, d) * max(vn - 0.08, 0.0);
+                let w = (1.0 - smoothstep(0.02, 0.16, d)) * max(vn - 0.08, 0.0);
                 occ_micro += w;
             }
         }
@@ -140,7 +187,7 @@ fn fs_ssao(in: FullOut) -> @location(0) vec4<f32> {
             let d = length(diff);
             if d > 0.015 && d < 0.62 {
                 let vn = dot(n, diff / d);
-                let w = smoothstep(0.62, 0.06, d) * max(vn - 0.10, 0.0);
+                let w = (1.0 - smoothstep(0.06, 0.62, d)) * max(vn - 0.10, 0.0);
                 occ_macro += w;
             }
         }
@@ -179,7 +226,7 @@ fn fs_ssao_blur(in: FullOut) -> @location(0) vec4<f32> {
             let spatial = exp(-f32(dx * dx + dy * dy) * 0.22);
             let depth_w = exp(-abs(s_d - d0) * 8.0);
             let norm_w = pow(max(dot(n0, normalize(s_nm.xyz)), 0.0), 6.0);
-            let w = spatial * depth_w * norm_w * s_nm.w;
+            let w = spatial * depth_w * norm_w * min(s_nm.w, 1.0);
             sum += s_ao * w;
             wsum += w;
         }

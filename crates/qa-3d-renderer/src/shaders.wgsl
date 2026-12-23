@@ -1,6 +1,6 @@
 // QuickAgent 建模工厂 — Modern PBR Renderer:
 // 4× MSAA + Dual-Radius SSAO + Micro-Surface Bump Normals + Indoor Studio Window IBL
-// + Warm Bounce Light + Botanical Subsurface Scattering + Imported GLB Image Texture Support.
+// + Botanical Subsurface Scattering + Imported GLB Image Texture Support.
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -11,6 +11,14 @@ struct FrameUniforms {
     render_flags: vec4<f32>,    // .x = target_is_srgb, .y = inv_w, .z = inv_h
     light_pos_dir: array<vec4<f32>, 4>,
     light_color_int: array<vec4<f32>, 4>,
+    shadow_params: vec4<f32>, // light index + 1 (0 = disabled), texel size, depth span, texel / span
+    inv_vp: mat4x4<f32>,
+    env: vec4<f32>, // cos, sin, last mip (negative if absent), bounce strength
+    irradiance: array<vec4<f32>, 9>,
+    panel_vp: mat4x4<f32>,
+    panel_center: vec4<f32>,
+    panel_normal: vec4<f32>,
+    panel_emission: vec4<f32>,
 };
 
 struct ObjectUniforms {
@@ -19,6 +27,7 @@ struct ObjectUniforms {
     base_color: vec4<f32>,
     pbr_params: vec4<f32>,      // .x = metallic, .y = roughness, .z = tex_id, .w = uv_scale
     emissive_sel: vec4<f32>,    // .xyz = emissive, .w = selected (0.0 or 1.0)
+    map_params: vec4<f32>,      // normal scale (0 if absent), AO strength, presence bits, reserved
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -28,15 +37,62 @@ struct ObjectUniforms {
 @group(0) @binding(4) var ssao_tex: texture_2d<f32>;
 @group(0) @binding(5) var ssao_sampler: sampler;
 
-// Per-object imported GLB baseColor image texture (binds 1×1 white fallback when unused)
+// Hardware decodes base color and emission from sRGB. ORM and normals are UNORM.
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
-@group(1) @binding(1) var albedo_sampler: sampler;
+@group(1) @binding(1) var normal_tex: texture_2d<f32>;
+@group(1) @binding(2) var metallic_roughness_tex: texture_2d<f32>;
+@group(1) @binding(3) var occlusion_tex: texture_2d<f32>;
+@group(1) @binding(4) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(5) var albedo_sampler: sampler;
 
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lo = clamped * 12.92;
-    let hi = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
-    return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+@group(0) @binding(6) var panorama: texture_2d<f32>;
+@group(0) @binding(7) var longitude: sampler;
+@group(0) @binding(8) var panel_depth: texture_depth_2d;
+
+fn rotated(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(d.x*frame.env.x - d.z*frame.env.y, d.y, d.z*frame.env.x + d.x*frame.env.y);
+}
+
+fn hdr(d: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let r = rotated(d);
+    let uv = vec2<f32>(atan2(r.z, r.x) / 6.2831853 + 0.5, acos(clamp(r.y,-1.0,1.0)) / 3.14159265);
+    return textureSampleLevel(panorama, longitude, uv, roughness * frame.env.z).rgb;
+}
+
+fn diffuse_hdr(normal: vec3<f32>) -> vec3<f32> {
+    let n = rotated(normal);
+    let s = frame.irradiance;
+    let c = s[0] + s[1]*n.x + s[2]*n.y + s[3]*n.z + s[4]*n.x*n.y + s[5]*n.y*n.z
+        + s[6]*n.z*n.x + s[7]*(n.x*n.x-n.z*n.z) + s[8]*(3.0*n.y*n.y-1.0);
+    return max(c.rgb, vec3<f32>(0.0));
+}
+
+fn panel_visibility(pos: vec3<f32>, normal: vec3<f32>, l: vec3<f32>) -> f32 {
+    if frame.panel_normal.w < 0.5 { return 1.0; }
+    let slope = 1.0 - clamp(dot(normal,l),0.0,1.0);
+    let p = frame.panel_vp * vec4<f32>(pos + normal * (0.00045 + 0.002 * slope), 1.0);
+    if p.w <= 0.0 { return 0.0; }
+    let ndc = p.xyz / p.w;
+    if any(abs(ndc.xy) > vec2<f32>(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 { return 1.0; }
+    let uv = ndc.xy * vec2<f32>(0.5,-0.5) + 0.5;
+    return textureSampleCompareLevel(panel_depth, shadow_sampler, uv, ndc.z);
+}
+
+// Bound the influence of a tiny HDR highlight on a partially covered pixel.
+// Inverted in sample_ssaa after both the hardware and spatial resolves. Use
+// a single weight for RGB to preserve hue, never average sRGB bytes.
+fn pack_radiance(rgb: vec3<f32>) -> vec3<f32> {
+    let peak = max(max(rgb.r, rgb.g), rgb.b);
+    return rgb / (1.0 + 6.0 * peak);
+}
+
+// The sky, wireframe and editor overlays are specified in display sRGB.
+// Invert the composite's fitted ACES curve for these colors only.
+fn display_to_scene(srgb: vec3<f32>) -> vec3<f32> {
+    let y = srgb_to_linear(srgb);
+    let a = 2.51 - 2.43 * y;
+    let b = 0.03 - 0.59 * y;
+    return pack_radiance((sqrt(b * b + 0.56 * a * y) - b) / (2.0 * a));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -71,11 +127,18 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let mode = u32(frame.camera_pos.w + 0.5);
     if mode == 0u {
-        return vec4<f32>(0.11, 0.13, 0.16, 1.0);
+        return vec4<f32>(display_to_scene(vec3<f32>(0.11, 0.13, 0.16)), 1.0);
+    }
+    if frame.env.z >= 0.0 && mode == 3u {
+        let ndc = in.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+        let a = frame.inv_vp * vec4<f32>(ndc, 0.0, 1.0);
+        let b = frame.inv_vp * vec4<f32>(ndc, 1.0, 1.0);
+        let ray = normalize(b.xyz / b.w - a.xyz / a.w);
+        return vec4<f32>(pack_radiance(hdr(ray, 0.0) * frame.sky_top.w), 1.0);
     }
     let t = clamp(1.0 - in.uv.y, 0.0, 1.0);
     let col = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, pow(t, 0.85));
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(display_to_scene(col), 1.0);
 }
 
 // ── 2. Shadow Map Depth Pass ─────────────────────────────────────────────────
@@ -98,8 +161,8 @@ fn vs_shadow(in: VertexIn, @builtin(instance_index) inst: u32) -> @builtin(posit
 struct MainOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
+    @location(1) @interpolate(perspective, centroid) world_normal: vec3<f32>,
+    @location(2) @interpolate(perspective, centroid) uv: vec2<f32>,
     @location(3) @interpolate(flat) obj_idx: u32,
 };
 
@@ -134,12 +197,19 @@ fn noise2(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// Fade unresolved frequencies toward their mean, not black. Apply the same
+// filtering to height and color so a vanishing texture cannot leave sparkles.
+fn filtered_noise(p: vec2<f32>) -> f32 {
+    let footprint = max(length(dpdx(p)), length(dpdy(p)));
+    return mix(noise2(p), 0.5, smoothstep(0.35, 1.2, footprint));
+}
+
 fn fbm(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var v = 0.0;
     var amp = 0.5;
     for (var i = 0; i < 4; i++) {
-        v += amp * noise2(p);
+        v += amp * filtered_noise(p);
         p = p * 2.03 + vec2<f32>(17.1, 31.7);
         amp *= 0.5;
     }
@@ -166,17 +236,20 @@ fn eval_procedural_surface(
     var out = SurfaceEval(base_col, 0.0, 0.0, 0.0, 0.0, 0.0);
 
     if tex_id == 1u {
-        // WoodOak: fwidth-bandlimited oak cathedral grain & plank seams (zero shallow-angle aliasing)
+        // Filter oak grain and keep subpixel plank seams energy-bounded.
         let p = vec2<f32>(world_pos.x * 2.3, world_pos.z * 13.0);
         let warp = fbm(vec2<f32>(p.x * 1.35, p.y * 0.34)) * 2.15;
-        let rings = sin(p.y * 2.85 + warp * 4.3) * 0.5 + 0.5;
-        let pores = noise2(vec2<f32>(world_pos.x * 22.0, world_pos.z * 64.0));
+        let phase = p.y * 2.85 + warp * 4.3;
+        let rings = 0.5 + 0.5 * sin(phase) * (1.0 - smoothstep(1.6, 4.0, fwidth(phase)));
+        let pores = filtered_noise(world_pos.xz * vec2<f32>(22.0, 64.0));
         let plank_pos = (world_pos.z + 2.0) * 7.5;
         let plank = floor(plank_pos);
-        let fw_plank = max(fwidth(plank_pos) * 1.4, 0.045);
-        let f_plank = fract(plank_pos);
-        let seam = smoothstep(0.0, fw_plank, f_plank) * smoothstep(1.0, 1.0 - fw_plank, f_plank);
-        let plank_tint = (hash21(vec2<f32>(plank, 3.1)) - 0.5) * 0.070;
+        let footprint = fwidth(plank_pos);
+        let seam_width = max(footprint, 0.045);
+        let seam_dist = abs(fract(plank_pos + 0.5) - 0.5);
+        let seam = 1.0 - (1.0 - smoothstep(0.0, seam_width, seam_dist)) * (0.045 / seam_width);
+        let plank_tint = (hash21(vec2<f32>(plank, 3.1)) - 0.5) * 0.070
+            * smoothstep(0.0, seam_width, seam_dist) * (1.0 - smoothstep(0.25, 0.75, footprint));
         let grain = (mix(0.85, 1.08, rings * 0.72 + pores * 0.28) + plank_tint) * mix(0.91, 1.0, seam);
         out.albedo_srgb = clamp(base_col * grain, vec3<f32>(0.0), vec3<f32>(1.0));
         out.height = rings * 0.45 + pores * 0.35 + seam * 0.20;
@@ -188,8 +261,8 @@ fn eval_procedural_surface(
         // OfficeCarpet: dense multi-scale speckled salt-and-pepper office carpet + tactile bump + wool sheen
         let p = world_pos.xz * 18.0;
         let broad = fbm(p * 0.55);
-        let tuft1 = noise2(p * 3.1 + vec2<f32>(4.1, 8.7));
-        let tuft2 = noise2(p * 7.6 + vec2<f32>(13.2, 2.9));
+        let tuft1 = filtered_noise(p * 3.1 + vec2<f32>(4.1, 8.7));
+        let tuft2 = filtered_noise(p * 7.6 + vec2<f32>(13.2, 2.9));
         let dist_fade = clamp(1.0 - length(frame.camera_pos.xyz - world_pos) * 0.12, 0.30, 1.0);
         let grain = mix(0.5, tuft1 * 0.55 + tuft2 * 0.45, dist_fade);
         let fleck = mix(0.72, 1.28, broad * 0.38 + grain * 0.62);
@@ -292,10 +365,10 @@ fn eval_procedural_surface(
         let cell = fract(uv);
         let hole = smoothstep(0.18, 0.42, length(cell - vec2<f32>(0.5)));
         let weave = sin(uv.x * 6.28318) * sin(uv.y * 6.28318) * 0.5 + 0.5;
-        let dist_fade = clamp(1.0 - length(frame.camera_pos.xyz - world_pos) * 0.16, 0.25, 1.0);
+        let dist_fade = 1.0 - smoothstep(0.25, 0.75, max(length(dpdx(uv)), length(dpdy(uv))));
         let shade = mix(0.76, 1.12, mix(0.5, hole * 0.7 + weave * 0.3, dist_fade));
         out.albedo_srgb = clamp(base_col * shade, vec3<f32>(0.0), vec3<f32>(1.0));
-        out.height = hole * 0.65 + weave * 0.35;
+        out.height = mix(0.5, hole * 0.65 + weave * 0.35, dist_fade);
         out.bump_strength = 0.009 * dist_fade;
         out.sheen = 0.28;
         return out;
@@ -325,13 +398,13 @@ fn perturb_normal_from_height(n: vec3<f32>, world_pos: vec3<f32>, height: f32, s
     return normalize(n - clamped_grad);
 }
 
-// Analytic Physical Indoor Studio & Tall Sunlit Window HDRI Environment Reflection (IBL)
+// Analytic studio environment
 fn sample_room_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let d = normalize(dir);
     let sky_l = srgb_to_linear(frame.sky_top.xyz);
     let wall_l = srgb_to_linear(vec3<f32>(0.86, 0.86, 0.84));
     let floor_l = srgb_to_linear(vec3<f32>(0.24, 0.23, 0.22));
-    let desk_bounce_l = srgb_to_linear(vec3<f32>(0.72, 0.54, 0.34));
+
 
     // Base vertical studio gradient (floor -> wall -> ceiling)
     var env = mix(floor_l, wall_l, smoothstep(-0.35, 0.15, d.y));
@@ -339,17 +412,14 @@ fn sample_room_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
 
     // Tall sunlit frosted window panel on the -X side (bright HDR area reflection!)
     let win_sharp = mix(8.0, 1.4, roughness);
-    let win_x = smoothstep(-0.15, -0.78, d.x);
-    let win_y = smoothstep(-0.25, 0.15, d.y) * smoothstep(0.95, 0.35, d.y);
-    let win_z = smoothstep(0.95, 0.15, abs(d.z));
+    let win_x = (1.0 - smoothstep(-0.78, -0.15, d.x));
+    let win_y = smoothstep(-0.25, 0.15, d.y) * (1.0 - smoothstep(0.35, 0.95, d.y));
+    let win_z = 1.0 - smoothstep(0.15, 0.95, abs(d.z));
     let win_mask = pow(clamp(win_x * win_y * win_z, 0.0, 1.0), 1.0 / max(roughness * 2.2 + 0.55, 0.55));
     // Subtle dark window mullion reflection strips on crisp chrome
-    let mullion_ref = 1.0 - (1.0 - roughness) * 0.45 * exp(-pow((d.z + 0.18) * win_sharp, 2.0));
+    let mullion_ref = 1.0 - (1.0 - roughness) * 0.45 * exp(-pow(abs(d.z + 0.18) * win_sharp, 2.0));
     env += vec3<f32>(2.4, 2.34, 2.18) * win_mask * mullion_ref * mix(1.0, 0.55, roughness);
 
-    // Subtle warm bounce from the sunlit natural-oak desk below
-    let bounce_mask = smoothstep(0.2, -0.65, d.y) * smoothstep(-0.8, 0.4, d.x);
-    env = mix(env, desk_bounce_l * 0.72, bounce_mask * 0.38);
 
     // Overhead soft studio fill panel
     let top_panel = pow(max(d.y, 0.0), mix(12.0, 2.0, roughness));
@@ -358,16 +428,50 @@ fn sample_room_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return env;
 }
 
-// 16-tap rotated Poisson disk PCF soft shadows
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, light_dir: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
-    let ndotl = max(dot(world_normal, light_dir), 0.0);
-    let bias_world = world_pos + world_normal * (0.005 + 0.014 * (1.0 - ndotl));
-    let lp = frame.light_view_proj * vec4<f32>(bias_world, 1.0);
-    let ndc = lp.xyz / lp.w;
-    let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if suv.x < 0.01 || suv.x > 0.99 || suv.y < 0.01 || suv.y > 0.99 || ndc.z < 0.0 || ndc.z > 1.0 {
+// Directional contact hardening. Use a fixed light-space kernel, not a
+// screen-space random rotation: moving the camera must not move the penumbra.
+fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>) -> f32 {
+    let p = frame.shadow_params;
+    let ndc = (frame.light_view_proj * vec4<f32>(world_pos, 1.0)).xyz;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 {
         return 1.0;
     }
+    let dim = vec2<f32>(textureDimensions(shadow_map));
+    // Receiver plane gradient per shadow texel. Correct each tap for slope
+    // instead of moving every receiver several millimeters off its surface.
+    let projected_n = (frame.light_view_proj * vec4<f32>(normal, 0.0)).xy;
+    let slope = projected_n * vec2<f32>(0.5, -0.5) * dim * p.y / max(dot(normal, light_dir), 0.12);
+    let grad = slope * p.w;
+    let depth = ndc.z - (0.18 + 0.36 * length(slope)) * p.w;
+    // Preview estimates the penumbra with PCSS. During accumulation each map
+    // already represents a different point on the sun: do not soften it twice.
+    let angular_radius = frame.render_flags.w;
+    if angular_radius <= 0.0 {
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+    }
+    let center = uv * dim;
+    var search = array<vec2<f32>, 9>(
+        vec2<f32>(0.0), vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+        vec2<f32>(3.0, 3.0), vec2<f32>(-3.0, 3.0),
+        vec2<f32>(3.0, -3.0), vec2<f32>(-3.0, -3.0)
+    );
+    var separation = 0.0;
+    var blockers = 0.0;
+    for (var i = 0; i < 9; i++) {
+        let xy = clamp(floor(center + search[i]), vec2<f32>(0.0), dim - 1.0);
+        let blocker = textureLoad(shadow_map, vec2<i32>(xy), 0);
+        let gap = depth + dot(grad, xy + 0.5 - center) - blocker;
+        if gap > 0.0 && blocker < 1.0 {
+            separation += gap;
+            blockers += 1.0;
+        }
+    }
+    // Orthographic depth is linear. Convert the mean separation to world
+    // units and then to texels using the user-selected angular radius.
+    let gap_world = p.z * separation / max(blockers, 1.0);
+    let radius = clamp(0.55 + angular_radius * gap_world / p.y, 0.55, 5.0);
     var disk = array<vec2<f32>, 16>(
         vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
         vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),
@@ -378,18 +482,13 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, light_dir: v
         vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),
         vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790)
     );
-    let ang = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let ca = cos(ang);
-    let sa = sin(ang);
-    // Wider penumbra radius mimics a large sunlit window rather than a tiny pinhole laser
-    let radius = 3.6 / 2048.0;
-    var sum = 0.0;
+    var visibility = 0.0;
     for (var i = 0; i < 16; i++) {
-        let d = disk[i];
-        let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-        sum += textureSampleCompare(shadow_map, shadow_sampler, suv + rot * radius, ndc.z - 0.0010);
+        let offset = disk[i] * radius;
+        visibility += textureSampleCompareLevel(shadow_map, shadow_sampler,
+            uv + offset / dim, depth + dot(grad, offset));
     }
-    return sum / 16.0;
+    return visibility / 16.0;
 }
 
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
@@ -407,14 +506,26 @@ fn geometry_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
     return gv * gl;
 }
 
-// ACES Narkowicz with crisp photographic highlight roll-off
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+
+// Invert the UV Jacobian up to a positive scale. Keep both signs for mirrored
+// islands; a collapsed UV chart or a cancelling filtered normal is neutral.
+fn mapped_normal(n: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3<f32> {
+    let px = dpdx(pos);
+    let py = dpdy(pos);
+    let ux = dpdx(uv);
+    let uy = dpdy(uv);
+    let det = ux.x * uy.y - uy.x * ux.y;
+    if scale == 0.0 || abs(det) <= 1e-6 * length(ux) * length(uy) { return n; }
+    let du = (px * uy.y - py * ux.y) * sign(det);
+    let dv = (py * ux.x - px * uy.x) * sign(det);
+    let tangent = du - n * dot(n, du);
+    if dot(tangent, tangent) < 1e-30 { return n; }
+    let t = normalize(tangent);
+    let b = cross(n, t) * sign(dot(cross(n, t), dv));
+    let m = textureSampleGrad(normal_tex, albedo_sampler, uv, ux, uy).rgb * 2.0 - 1.0;
+    let perturbed = (t * m.x + b * m.y) * scale + n * m.z;
+    if dot(perturbed, perturbed) < 1e-8 { return n; }
+    return normalize(perturbed);
 }
 
 @fragment
@@ -431,7 +542,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         if obj.emissive_sel.w > 0.5 {
             col = mix(col, vec3<f32>(0.98, 0.56, 0.14), 0.35);
         }
-        return vec4<f32>(col, 1.0);
+        return vec4<f32>(display_to_scene(col), 1.0);
     }
 
     // Sample screen-space blurred dual-radius SSAO
@@ -439,57 +550,96 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let ssao = textureSample(ssao_tex, ssao_sampler, screen_uv).r;
 
     // Combine base color with imported GLB image texture (1×1 white when unused) & procedural surface
-    let tex_sample = textureSample(albedo_tex, albedo_sampler, in.uv * obj.pbr_params.w);
-    let base_rgb = obj.base_color.xyz * tex_sample.rgb;
+    let uv = in.uv * obj.pbr_params.w;
+    let ux = dpdx(uv);
+    let uy = dpdy(uv);
+    let maps = u32(obj.map_params.z);
+    var tex_sample = vec4<f32>(1.0);
+    var mr = vec4<f32>(1.0);
+    var material_ao = 1.0;
+    var emission = vec3<f32>(1.0);
+    if (maps & 1u) != 0u {
+        tex_sample = textureSampleGrad(albedo_tex, albedo_sampler, uv, ux, uy);
+    }
+    if (maps & 4u) != 0u {
+        mr = textureSampleGrad(metallic_roughness_tex, albedo_sampler, uv, ux, uy);
+    }
+    if (maps & 8u) != 0u && mode != 1u {
+        let ao_sample = textureSampleGrad(occlusion_tex, albedo_sampler, uv, ux, uy).r;
+        material_ao = 1.0 + obj.map_params.y * (ao_sample - 1.0);
+    }
+    if (maps & 16u) != 0u {
+        emission = textureSampleGrad(emissive_tex, albedo_sampler, uv, ux, uy).rgb;
+    }
+    let emissive = obj.emissive_sel.xyz * select(emission, vec3<f32>(1.0), mode == 1u);
+    let mapped_n = mapped_normal(geom_n, in.world_pos, uv, obj.map_params.x);
+    let base_rgb = obj.base_color.xyz;
     let tex_id = u32(obj.pbr_params.z + 0.5);
     let surf = eval_procedural_surface(tex_id, base_rgb, in.uv, in.world_pos, obj.pbr_params.w);
 
     let albedo_srgb = select(surf.albedo_srgb, vec3<f32>(0.76, 0.77, 0.79), mode == 1u);
-    let albedo = srgb_to_linear(albedo_srgb);
+    let albedo = srgb_to_linear(albedo_srgb) * select(tex_sample.rgb, vec3<f32>(1.0), mode == 1u);
 
     if mode == 2u {
-        let hemi = mix(0.55, 1.0, geom_n.y * 0.5 + 0.5) * mix(0.55, 1.0, ssao);
-        var col = albedo * hemi + obj.emissive_sel.xyz;
+        let hemi = mix(0.55, 1.0, mapped_n.y * 0.5 + 0.5) * mix(0.55, 1.0, ssao);
+        var col = albedo * hemi * material_ao + emissive;
         if obj.emissive_sel.w > 0.5 {
             let rim = pow(1.0 - geom_ndotv, 2.6);
             col = mix(col, vec3<f32>(1.0, 0.52, 0.08), rim * 0.85);
         }
-        return vec4<f32>(linear_to_srgb(aces_tonemap(col)), 1.0);
+        return vec4<f32>(pack_radiance(col), 1.0);
     }
 
     // Perturb shading normal with procedural micro-surface bump map (disabled in clay mode)
     let n = select(
-        perturb_normal_from_height(geom_n, in.world_pos, surf.height, surf.bump_strength),
+        perturb_normal_from_height(mapped_n, in.world_pos, surf.height, surf.bump_strength),
         geom_n,
         mode == 1u
     );
     let ndotv = max(dot(n, v), 0.001);
 
     // Specular anti-aliasing floor
-    let dndx = dpdx(geom_n);
-    let dndy = dpdy(geom_n);
+    let dndx = dpdx(n);
+    let dndy = dpdy(n);
     let geom_var = clamp(dot(dndx, dndx) + dot(dndy, dndy), 0.0, 0.22);
-    let metallic = select(obj.pbr_params.x, 0.0, mode == 1u);
-    let base_rough = select(clamp(obj.pbr_params.y + surf.roughness_delta, 0.06, 0.98), 0.62, mode == 1u);
+    let metallic = select(obj.pbr_params.x * mr.b, 0.0, mode == 1u);
+    let base_rough = select(clamp(obj.pbr_params.y * mr.g + surf.roughness_delta, 0.06, 0.98), 0.62, mode == 1u);
     let roughness = clamp(sqrt(base_rough * base_rough + geom_var * 0.30), 0.06, 0.99);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     let light_count = min(u32(frame.sky_horizon.w + 0.5), 4u);
     var lo = vec3<f32>(0.0);
 
-    for (var i = 0u; i < light_count; i++) {
-        let l_pd = frame.light_pos_dir[i];
-        let l_ci = frame.light_color_int[i];
-        var l_dir = normalize(l_pd.xyz);
+    let panel_count = select(0u, 1u, frame.panel_center.w > 0.0);
+    for (var i = 0u; i < light_count + panel_count; i++) {
+        let is_panel = i == light_count;
+        let slot = min(i, 3u);
+        let l_pd = select(frame.light_pos_dir[slot], vec4<f32>(frame.panel_center.xyz, 1.0), is_panel);
+        let l_ci = select(frame.light_color_int[slot], vec4<f32>(frame.panel_emission.rgb, 1.0), is_panel);
+        var l_dir = l_pd.xyz / max(length(l_pd.xyz), 1e-6);
         var atten = 1.0;
         if l_pd.w > 0.5 {
             let to_l = l_pd.xyz - in.world_pos;
             let dist = max(length(to_l), 0.1);
             l_dir = to_l / dist;
-            atten = 1.0 / (1.0 + 0.35 * dist * dist);
+            if is_panel {
+                let facing = max(dot(frame.panel_normal.xyz, -l_dir), 0.0);
+                atten = facing * frame.panel_center.w / max(dist*dist, 0.01);
+                atten *= panel_visibility(in.world_pos, geom_n, l_dir);
+            } else {
+                atten = 1.0 / (1.0 + 0.35 * dist * dist);
+            }
         }
         let ndotl = max(dot(n, l_dir), 0.0);
-        let radiance = l_ci.xyz * l_ci.w * atten;
+        if l_pd.w < 0.5 && dot(l_pd.xyz, l_pd.xyz) < 1e-12 {
+            continue;
+        }
+        var shadow = 1.0;
+        if f32(i + 1u) == frame.shadow_params.x && (ndotl > 0.0 || surf.sss > 0.01) {
+            let face = select(-geom_n, geom_n, dot(geom_n, l_dir) >= 0.0);
+            shadow = sample_shadow_pcf(in.world_pos, face, l_dir);
+        }
+        let radiance = l_ci.xyz * l_ci.w * atten * shadow;
 
         // Translucent botanical Subsurface Scattering (SSS) when sunlight backlights leaves
         if surf.sss > 0.01 && mode != 1u && i == 0u {
@@ -499,10 +649,6 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
 
         if ndotl <= 0.0 {
             continue;
-        }
-        var shadow = 1.0;
-        if i == 0u && l_pd.w < 0.5 {
-            shadow = sample_shadow_pcf(in.world_pos, geom_n, l_dir, in.clip_pos.xy);
         }
 
         let h = normalize(v + l_dir);
@@ -515,7 +661,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
         // Micro-shadowing from SSAO softly attenuates direct light inside tight crevices
         let micro_shadow = mix(0.65, 1.0, ssao);
-        lo += (kd * albedo / 3.14159265 + spec) * radiance * ndotl * mix(0.20, 1.0, shadow) * micro_shadow;
+        lo += (kd * albedo / 3.14159265 + spec) * radiance * ndotl * micro_shadow;
     }
 
     // Physical Indoor Studio Window IBL (Diffuse Irradiance + Glossy Specular Reflection)
@@ -523,30 +669,34 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let fresnel_ibl = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
     let kd_ibl = (vec3<f32>(1.0) - fresnel_ibl) * (1.0 - metallic);
 
-    let irr_env = sample_room_ibl(n, 0.92);
-    let spec_env = sample_room_ibl(refl_dir, roughness);
+    var irr_env: vec3<f32>;
+    var spec_env: vec3<f32>;
+    if frame.env.z >= 0.0 {
+        irr_env = diffuse_hdr(n);
+        spec_env = hdr(refl_dir, roughness);
+    } else {
+        irr_env = sample_room_ibl(n, 0.92);
+        spec_env = sample_room_ibl(refl_dir, roughness);
+    }
     // Specular occlusion (Lagarde formula) prevents glossy corners from glowing unrealistically
     let spec_ao = clamp(pow(ndotv + ssao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ssao, 0.0, 1.0);
 
     // Subtle velvet/fabric grazing sheen for carpet, mesh backrest, and terracotta
     let sheen_col = vec3<f32>(0.90, 0.92, 0.95) * pow(1.0 - ndotv, 4.0) * surf.sheen * ssao * 0.35;
 
-    let ibl_diffuse = kd_ibl * albedo * irr_env * ssao * (frame.sky_top.w * 1.18);
+    // Both the fallback studio and the imported panorama are fully
+    // controlled by ambient intensity, including reflections and fabric sheen.
+    let ibl_diffuse = kd_ibl * albedo * irr_env * ssao * 1.18;
     let ibl_spec = fresnel_ibl * spec_env * spec_ao * mix(0.95, 0.25, roughness);
-
-    // Warm indirect oak desk bounce onto nearby back wall / monitor / props
-    let desk_prox = exp(-length(in.world_pos - vec3<f32>(0.0, 0.80, -0.34)) * 1.15);
-    let bounce_warm = vec3<f32>(0.24, 0.16, 0.08) * desk_prox * max(dot(n, normalize(vec3<f32>(0.0, -0.7, 0.7))), 0.0) * ssao * 0.45;
-
-    let screen_glow = select(vec3<f32>(0.0), albedo * 0.92, tex_id == 5u && mode != 1u);
-    var color = ibl_diffuse + ibl_spec + sheen_col + bounce_warm * albedo + lo + obj.emissive_sel.xyz + screen_glow;
+    let indirect = (ibl_diffuse + ibl_spec + sheen_col) * max(frame.sky_top.w, 0.0);
+    var color = indirect * material_ao + lo + emissive;
 
     if obj.emissive_sel.w > 0.5 {
         let rim = pow(1.0 - geom_ndotv, 2.5);
         color = mix(color, vec3<f32>(1.0, 0.48, 0.06) * 1.30, rim * 0.72);
     }
 
-    return vec4<f32>(linear_to_srgb(aces_tonemap(color)), obj.base_color.w);
+    return vec4<f32>(pack_radiance(color), obj.base_color.w * select(tex_sample.a, 1.0, mode == 1u));
 }
 
 // ── 4. 3D Grid, Wireframe & Transform Gizmo Line Pass (4× MSAA) ──────────────
@@ -571,5 +721,5 @@ fn vs_line(in: LineIn) -> LineOut {
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(display_to_scene(in.color.rgb), in.color.a);
 }

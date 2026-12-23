@@ -46,6 +46,7 @@ pub fn workstation_lab_scene() -> Scene3D {
     s.sky_top = [0.91, 0.94, 0.97];
     s.sky_horizon = [0.97, 0.96, 0.94];
     s.ambient_intensity = 0.44;
+    s.bounce_strength = 0.8;
     s.camera = Camera3D {
         target: [0.04, 0.66, -0.06],
         yaw_deg: 21.0,

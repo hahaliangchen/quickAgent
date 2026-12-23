@@ -1,0 +1,79 @@
+//! One directional shadow map. Fit casters in XY, but include receivers in Z:
+//! a large non-casting floor should neither steal texels nor clip its shadows.
+use crate::sampling::Sample;
+use glam::{Mat4, Vec3};
+use qa_3d_core::{Aabb3, LightKind, Scene3D};
+
+pub(super) fn projection(
+    scene: &Scene3D, resolution: u32, sample: Sample,
+) -> Option<(Mat4, [f32; 4])> {
+    let (slot, toward) = scene.lights.iter().take(4).enumerate().find_map(|(i, l)| {
+        if l.kind != LightKind::Directional || !l.cast_shadows || l.intensity <= 0.0 {
+            return None;
+        }
+        sample.sun(Vec3::from_array(l.position_or_dir), scene.sun_diameter_deg)
+            .try_normalize()
+            .map(|d| (i, d))
+    })?;
+    let up = if toward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view = Mat4::look_to_rh(Vec3::ZERO, -toward, up);
+    let mut casters = Aabb3::empty();
+    let mut receivers = Aabb3::empty();
+    for node in scene.nodes.iter().filter(|n| n.visible && !n.mesh.indices.is_empty()) {
+        let bounds = node.mesh.aabb.transformed(view * node.transform.matrix());
+        receivers.merge(&bounds);
+        if node.cast_shadow {
+            casters.merge(&bounds);
+        }
+    }
+    if !casters.is_valid() {
+        return None;
+    }
+    // Reserve a border for the widest penumbra. Snap the light-space center
+    // rather than the world-space camera to keep stationary edges stable.
+    let size = casters.max - casters.min;
+    let texel = size.x.max(size.y).max(0.05) / (resolution - 24) as f32;
+    let half = texel * resolution as f32 * 0.5;
+    let center = (casters.center() / texel).round() * texel;
+    let pad = (texel * 12.0).max(0.01);
+    let near = -receivers.max.z - pad;
+    let far = -receivers.min.z + pad;
+    let proj = Mat4::orthographic_rh(
+        center.x - half, center.x + half, center.y - half, center.y + half, near, far,
+    );
+    let span = far - near;
+    Some((proj * view, [(slot + 1) as f32, texel, span, texel / span]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qa_3d_core::workstation_lab_scene;
+
+    #[test]
+    fn fits_translated_casters_and_handles_overhead_sun() {
+        let mut s = workstation_lab_scene();
+        s.lights[0].cast_shadows = false;
+        assert!(projection(&s, 2048, Sample::default()).is_none());
+        s.lights[1].cast_shadows = true;
+        for n in &mut s.nodes {
+            n.transform.position[0] += 23.0;
+        }
+        for direction in [Vec3::Y, Vec3::new(-0.74, 0.56, 0.37)] {
+            s.lights[1].position_or_dir = direction.to_array();
+            let (matrix, params) = projection(&s, 2048, Sample::default()).unwrap();
+            assert_eq!(params[0], 2.0);
+            assert!(matrix.is_finite());
+            let ray = matrix.transform_vector3(direction);
+            assert!(ray.truncate().length() < 1e-5 && ray.z < 0.0);
+            for n in &s.nodes {
+                let b = n.mesh.aabb.transformed(matrix * n.transform.matrix());
+                assert!(b.min.z >= 0.0 && b.max.z <= 1.0);
+                if n.cast_shadow {
+                    assert!(b.min.truncate().min_element() >= -1.0);
+                    assert!(b.max.truncate().max_element() <= 1.0);
+                }
+            }
+        }
+    }
+}

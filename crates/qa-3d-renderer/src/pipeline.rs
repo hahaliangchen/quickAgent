@@ -1,24 +1,26 @@
 //! Reusable WGPU 27 Modern PBR Rendering Pipeline:
-//! 1. 2048×2048 Shadow Map (16-tap rotated Poisson PCF soft shadows)
+//! 1. 2048×2048 Shadow Map (blocker search and contact-hardening PCF)
 //! 2. G-Buffer Prepass (world-pos/depth + world-normal)
 //! 3. Dual-Radius World-Space SSAO + 5×5 Edge-Preserving Bilateral Blur
 //! 4. 4× MSAA PBR (Procedural Bump Normals, Indoor Window IBL, Subsurface Foliage, Imported GLB Image Textures)
-//! 5. FXAA 3.11 + Soft Daylight Bloom + Filmic Vignette Composite
+//! 5. Linear HDR resolve, tone mapping and edge filtering
 
+use crate::sampling::Sample;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+#[path = "temporal.rs"]
+mod temporal;
 use qa_3d_core::{LightKind, Scene3D, ShadingMode, Vertex3D};
 use wgpu::util::DeviceExt;
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MSAA_SAMPLES: u32 = 4;
-/// 1.5× internal supersampling (SSAA) stacked on top of 4× hardware MSAA = 9× effective samples/px,
-/// eliminating shallow-angle desk/monitor edge staircases and 1× G-Buffer SSAO edge steps.
+/// Internal raster scale. MSAA coverage samples are not independent shading samples.
 const SSAA_SCALE_NUM: u32 = 3;
 const SSAA_SCALE_DEN: u32 = 2;
-const SCENE_MSAA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SCENE_MSAA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
@@ -32,6 +34,11 @@ struct FrameUniforms {
     render_flags: [f32; 4],
     light_pos_dir: [[f32; 4]; 4],
     light_color_int: [[f32; 4]; 4],
+    shadow_params: [f32; 4],
+    inv_vp: [[f32; 4]; 4],
+    env: [f32; 4],
+    irradiance: [[f32; 4]; 9],
+    panel: crate::lighting::Panel,
 }
 
 #[repr(C)]
@@ -42,15 +49,21 @@ struct ObjectUniforms {
     base_color: [f32; 4],
     pbr_params: [f32; 4],
     emissive_sel: [f32; 4],
+    map_params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FxaaParams {
     target_is_srgb: f32,
-    inv_w: f32,
-    inv_h: f32,
-    _pad: f32,
+    inv_output_w: f32,
+    inv_output_h: f32,
+    sample_weight: f32,
+    gi: [f32; 4],
+    vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    eye: [f32; 4],
+    prev_eye: [f32; 4],
 }
 
 #[repr(C)]
@@ -70,10 +83,24 @@ struct PreparedDraw {
     node_id: u64,
     obj_index: u32,
     cast_shadow: bool,
-    tex_slot: Option<usize>,
+    material: wgpu::BindGroup,
+}
+
+struct History {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+    present: wgpu::BindGroup,
+    key: (u64, u32),
+    completed: std::sync::atomic::AtomicU32,
 }
 
 pub struct Studio3DPipeline {
+    motion_pipeline: wgpu::RenderPipeline,
+    motion: Option<temporal::Motion>,
+    maps: crate::lighting::Maps,
+    panel_buf: wgpu::Buffer,
+    panel_bg: wgpu::BindGroup,
+    panel_shadows: bool,
     sky_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     gbuf_pipeline: wgpu::RenderPipeline,
@@ -82,6 +109,11 @@ pub struct Studio3DPipeline {
     main_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
+    accumulate_pipeline: wgpu::RenderPipeline,
+    present_pipeline: wgpu::RenderPipeline,
+    history: Option<History>,
+    sample: Sample,
+    present_only: bool,
 
     bind_group_layout: wgpu::BindGroupLayout,
     shadow_bind_group_layout: wgpu::BindGroupLayout,
@@ -105,12 +137,12 @@ pub struct Studio3DPipeline {
     shadow_sampler: wgpu::Sampler,
     linear_clamp_sampler: wgpu::Sampler,
     albedo_sampler: wgpu::Sampler,
-    default_white_tex_bg: wgpu::BindGroup,
-    scene_tex_bgs: Vec<wgpu::BindGroup>,
+    materials: crate::material::Materials,
 
     vp_size: (u32, u32),
     gbuf_pos_view: wgpu::TextureView,
     gbuf_norm_view: wgpu::TextureView,
+    gbuf_spec_view: wgpu::TextureView,
     gbuf_depth_view: wgpu::TextureView,
     ssao_raw_view: wgpu::TextureView,
     ssao_blur_view: wgpu::TextureView,
@@ -120,6 +152,7 @@ pub struct Studio3DPipeline {
 
     meshes: HashMap<u64, GpuMesh>,
     cached_revision: u64,
+    shadow_enabled: bool,
     draws: Vec<PreparedDraw>,
     line_buf: Option<wgpu::Buffer>,
     line_vertex_count: u32,
@@ -196,31 +229,36 @@ impl Studio3DPipeline {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let tex_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("qa_3d_tex_bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let tex_bind_group_layout = crate::material::layout(device);
 
         let sky_line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("qa_3d_sky_line_layout"),
@@ -250,7 +288,7 @@ impl Studio3DPipeline {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
@@ -293,6 +331,16 @@ impl Studio3DPipeline {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -380,11 +428,21 @@ impl Studio3DPipeline {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let fxaa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("qa_3d_fxaa_pipeline_layout"),
-            bind_group_layouts: &[&fxaa_bind_group_layout],
+            bind_group_layouts: &[&fxaa_bind_group_layout, &ssao_gbuf_bgl],
             push_constant_ranges: &[],
         });
 
@@ -470,7 +528,7 @@ impl Studio3DPipeline {
                 stencil: Default::default(),
                 bias: wgpu::DepthBiasState {
                     constant: 2,
-                    slope_scale: 2.0,
+                    slope_scale: 0.75,
                     clamp: 0.0,
                 },
             }),
@@ -479,9 +537,14 @@ impl Studio3DPipeline {
             cache: None,
         });
 
+        let geometry_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qa_3d_geometry_layout"),
+            bind_group_layouts: &[&shadow_bind_group_layout, &tex_bind_group_layout],
+            push_constant_ranges: &[],
+        });
         let gbuf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qa_3d_gbuf_pipeline"),
-            layout: Some(&shadow_layout),
+            layout: Some(&geometry_layout),
             vertex: wgpu::VertexState {
                 module: &ssao_shader,
                 entry_point: Some("vs_gbuf"),
@@ -500,6 +563,11 @@ impl Studio3DPipeline {
                     }),
                     Some(wgpu::ColorTargetState {
                         format: GBUF_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
@@ -662,7 +730,8 @@ impl Studio3DPipeline {
             cache: None,
         });
 
-        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+
+        let composite = |entry: &str, format, blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qa_3d_fxaa_composite_pipeline"),
             layout: Some(&fxaa_layout),
             vertex: wgpu::VertexState {
@@ -673,11 +742,11 @@ impl Studio3DPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fxaa_shader,
-                entry_point: Some("fs_fxaa"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    format,
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -687,6 +756,12 @@ impl Studio3DPipeline {
             multiview: None,
             cache: None,
         });
+        let fxaa_pipeline = composite("fs_fxaa", target_format, wgpu::BlendState::REPLACE);
+        let accumulate_pipeline = composite(
+            "fs_accumulate", SCENE_MSAA_FORMAT, wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let present_pipeline = composite("fs_present", target_format, wgpu::BlendState::REPLACE);
+        let motion_pipeline = composite("fs_motion", SCENE_MSAA_FORMAT, wgpu::BlendState::REPLACE);
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("qa_3d_shadow_map"),
@@ -720,6 +795,8 @@ impl Studio3DPipeline {
         });
         let albedo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("qa_3d_albedo_sampler"),
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -727,36 +804,6 @@ impl Studio3DPipeline {
             ..Default::default()
         });
 
-        // 1×1 white fallback texture for materials without imported GLB images
-        let white_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("qa_3d_white_fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let white_view = white_tex.create_view(&Default::default());
-        let default_white_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("qa_3d_white_tex_bg"),
-            layout: &tex_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&white_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&albedo_sampler),
-                },
-            ],
-        });
 
         let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qa_3d_frame_uniforms"),
@@ -780,6 +827,14 @@ impl Studio3DPipeline {
         });
 
         let targets = Self::create_viewport_targets(device, 64, 64);
+        let maps = crate::lighting::Maps::new(device);
+        let panel_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect_shadow_uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let panel_bg = Self::create_shadow_bind_group(device, &shadow_bind_group_layout, &panel_buf, &object_buf);
 
         let bind_group = Self::create_bind_group(
             device,
@@ -790,6 +845,7 @@ impl Studio3DPipeline {
             &shadow_sampler,
             &targets.ssao_blur_view,
             &linear_clamp_sampler,
+            &maps,
         );
         let shadow_bind_group = Self::create_shadow_bind_group(
             device,
@@ -802,6 +858,7 @@ impl Studio3DPipeline {
             &ssao_gbuf_bgl,
             &targets.gbuf_pos_view,
             &targets.gbuf_norm_view,
+            &targets.gbuf_spec_view,
             &linear_clamp_sampler,
         );
         let ssao_blur_bg = Self::create_ssao_blur_bg(
@@ -823,6 +880,10 @@ impl Studio3DPipeline {
         // We'll upload the 1x1 white texel on the first `prepare()` call using `queue`
         Self {
             sky_pipeline,
+            maps,
+            panel_buf,
+            panel_bg,
+            panel_shadows: false,
             shadow_pipeline,
             gbuf_pipeline,
             ssao_pipeline,
@@ -830,6 +891,13 @@ impl Studio3DPipeline {
             main_pipeline,
             line_pipeline,
             fxaa_pipeline,
+            motion_pipeline,
+            motion: None,
+            accumulate_pipeline,
+            present_pipeline,
+            history: None,
+            sample: Sample::default(),
+            present_only: false,
             bind_group_layout,
             shadow_bind_group_layout,
             ssao_gbuf_bgl,
@@ -849,11 +917,11 @@ impl Studio3DPipeline {
             shadow_sampler,
             linear_clamp_sampler,
             albedo_sampler,
-            default_white_tex_bg,
-            scene_tex_bgs: Vec::new(),
+            materials: Default::default(),
             vp_size: (64, 64),
             gbuf_pos_view: targets.gbuf_pos_view,
             gbuf_norm_view: targets.gbuf_norm_view,
+            gbuf_spec_view: targets.gbuf_spec_view,
             gbuf_depth_view: targets.gbuf_depth_view,
             ssao_raw_view: targets.ssao_raw_view,
             ssao_blur_view: targets.ssao_blur_view,
@@ -862,6 +930,7 @@ impl Studio3DPipeline {
             resolve_color_view: targets.resolve_color_view,
             meshes: HashMap::new(),
             cached_revision: 0,
+            shadow_enabled: false,
             draws: Vec::new(),
             line_buf: None,
             line_vertex_count: 0,
@@ -869,50 +938,6 @@ impl Studio3DPipeline {
         }
     }
 
-    fn upload_rgba_tex_bg(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> wgpu::BindGroup {
-        let tex = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("qa_3d_imported_albedo"),
-                size: wgpu::Extent3d {
-                    width: width.max(1),
-                    height: height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            rgba,
-        );
-        let view = tex.create_view(&Default::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("qa_3d_imported_tex_bg"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn create_bind_group(
@@ -924,6 +949,7 @@ impl Studio3DPipeline {
         shadow_sampler: &wgpu::Sampler,
         ssao_view: &wgpu::TextureView,
         ssao_sampler: &wgpu::Sampler,
+        maps: &crate::lighting::Maps,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("qa_3d_bg"),
@@ -953,6 +979,9 @@ impl Studio3DPipeline {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(ssao_sampler),
                 },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&maps.environment) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&maps.sampler) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&maps.rect_depth) },
             ],
         })
     }
@@ -984,6 +1013,7 @@ impl Studio3DPipeline {
         layout: &wgpu::BindGroupLayout,
         pos_view: &wgpu::TextureView,
         norm_view: &wgpu::TextureView,
+        spec_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1001,6 +1031,10 @@ impl Studio3DPipeline {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(spec_view),
                 },
             ],
         })
@@ -1045,6 +1079,17 @@ impl Studio3DPipeline {
         resolve_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
+        Self::create_motion_group(device, layout, fxaa_buf, resolve_view, sampler, resolve_view)
+    }
+
+    fn create_motion_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        fxaa_buf: &wgpu::Buffer,
+        resolve_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        previous: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("qa_3d_fxaa_bg"),
             layout,
@@ -1060,6 +1105,10 @@ impl Studio3DPipeline {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(previous),
                 },
             ],
         })
@@ -1089,6 +1138,7 @@ impl Studio3DPipeline {
         ViewportTargets {
             gbuf_pos_view: mk_2d("qa_3d_gbuf_pos", GBUF_FORMAT, 1, rt_tex),
             gbuf_norm_view: mk_2d("qa_3d_gbuf_norm", GBUF_FORMAT, 1, rt_tex),
+            gbuf_spec_view: mk_2d("qa_3d_reflectance", wgpu::TextureFormat::Rgba8Unorm, 1, rt_tex),
             gbuf_depth_view: mk_2d(
                 "qa_3d_gbuf_depth",
                 wgpu::TextureFormat::Depth32Float,
@@ -1122,12 +1172,93 @@ impl Studio3DPipeline {
         viewport_h: u32,
         viewport_aspect: f32,
     ) {
+        self.prepare_sample(device, queue, scene, viewport_w, viewport_h, viewport_aspect, 0, 0);
+    }
+
+    /// `signature` must change for every visible edit, including non-mesh edits.
+    /// The returned count is valid once `render` has encoded this frame.
+    pub fn prepare_progressive(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
+        size: (u32, u32), aspect: f32, signature: u64,
+    ) -> u32 {
+        self.prepare_sample(device, queue, scene, size.0, size.1, aspect, signature, crate::PREVIEW_SAMPLES);
+        self.sample.index
+    }
+
+    pub(crate) fn prepare_sample(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
+        viewport_w: u32, viewport_h: u32, viewport_aspect: f32, signature: u64, limit: u32,
+    ) {
+        self.prepare_frame(device, queue, scene, viewport_w, viewport_h, viewport_aspect, signature, limit, None);
+    }
+
+    /// The key covers everything except camera pose. Never mix motion history
+    /// with progressive samples, exports, or model/lighting edits.
+    pub fn prepare_interactive(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
+        size: (u32,u32), aspect: f32, content_key: u64,
+    ) {
+        let temporal = (scene.shading == ShadingMode::Rendered).then_some(content_key);
+        self.prepare_frame(device, queue, scene, size.0, size.1, aspect, 0, 0, temporal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_frame(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
+        viewport_w: u32, viewport_h: u32, viewport_aspect: f32, signature: u64, limit: u32,
+        motion_key: Option<u64>,
+    ) {
+        let size = (viewport_w.max(1), viewport_h.max(1));
+        if motion_key.is_none() {
+            self.motion = None;
+        } else {
+            self.history = None;
+
+        }
+        let key = (signature, viewport_aspect.to_bits());
+        self.present_only = false;
+        self.sample = Sample::default();
+        if self.history.as_ref().is_some_and(|h| h.size != size) {
+            self.history = None;
+        }
+        if limit == 0 {
+            self.reset_samples();
+        } else {
+            if self.history.is_none() {
+                let view = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("qa_3d_linear_history"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: SCENE_MSAA_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }).create_view(&Default::default());
+                let present = Self::create_fxaa_bind_group(
+                    device, &self.fxaa_bind_group_layout, &self.fxaa_buf, &view, &self.linear_clamp_sampler,
+                );
+                self.history = Some(History { size, view, present, key, completed: Default::default() });
+            }
+            let h = self.history.as_mut().unwrap();
+            if h.key != key {
+                h.key = key;
+                *h.completed.get_mut() = 0;
+            }
+            let count = *h.completed.get_mut();
+            self.sample = Sample::new((count + 1).min(limit));
+            if count >= limit {
+                self.present_only = true;
+                return;
+            }
+        }
         let vw = ((viewport_w.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 3840);
         let vh = ((viewport_h.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 2880);
         if self.vp_size != (vw, vh) {
             let t = Self::create_viewport_targets(device, vw, vh);
             self.gbuf_pos_view = t.gbuf_pos_view;
             self.gbuf_norm_view = t.gbuf_norm_view;
+            self.gbuf_spec_view = t.gbuf_spec_view;
             self.gbuf_depth_view = t.gbuf_depth_view;
             self.ssao_raw_view = t.ssao_raw_view;
             self.ssao_blur_view = t.ssao_blur_view;
@@ -1144,12 +1275,14 @@ impl Studio3DPipeline {
                 &self.shadow_sampler,
                 &self.ssao_blur_view,
                 &self.linear_clamp_sampler,
+                &self.maps,
             );
             self.ssao_gbuf_bg = Self::create_ssao_gbuf_bg(
                 device,
                 &self.ssao_gbuf_bgl,
                 &self.gbuf_pos_view,
                 &self.gbuf_norm_view,
+                &self.gbuf_spec_view,
                 &self.linear_clamp_sampler,
             );
             self.ssao_blur_bg = Self::create_ssao_blur_bg(
@@ -1169,47 +1302,13 @@ impl Studio3DPipeline {
             );
             self.vp_size = (vw, vh);
         }
+        // Iced exposes two groups. Bind history together with the current
+        // resolve texture, after both have been resized to the new viewport.
+        if motion_key.is_some() && self.motion.as_ref().is_none_or(|h| h.size() != size) {
+            self.motion = Some(temporal::Motion::new(self, device, size));
+        }
 
         if self.cached_revision != scene.revision {
-            // Ensure 1×1 pure-white fallback texture has exact [255,255,255,255] texel
-            self.default_white_tex_bg = Self::upload_rgba_tex_bg(
-                device,
-                queue,
-                &self.tex_bind_group_layout,
-                &self.albedo_sampler,
-                1,
-                1,
-                &[255, 255, 255, 255],
-            );
-
-            // Upload imported GLB textures
-            self.scene_tex_bgs.clear();
-            for tex in &scene.textures {
-                if tex.width > 0
-                    && tex.height > 0
-                    && tex.rgba.len() == (tex.width as usize) * (tex.height as usize) * 4
-                {
-                    self.scene_tex_bgs.push(Self::upload_rgba_tex_bg(
-                        device,
-                        queue,
-                        &self.tex_bind_group_layout,
-                        &self.albedo_sampler,
-                        tex.width,
-                        tex.height,
-                        &tex.rgba,
-                    ));
-                } else {
-                    self.scene_tex_bgs.push(Self::upload_rgba_tex_bg(
-                        device,
-                        queue,
-                        &self.tex_bind_group_layout,
-                        &self.albedo_sampler,
-                        1,
-                        1,
-                        &[255, 255, 255, 255],
-                    ));
-                }
-            }
 
             self.meshes
                 .retain(|id, _| scene.nodes.iter().any(|n| n.id == *id));
@@ -1241,6 +1340,11 @@ impl Studio3DPipeline {
 
         let mut obj_uniforms = Vec::with_capacity(scene.nodes.len().max(1));
         self.draws.clear();
+        // An unchanged viewport content key guarantees identical texture bytes.
+        // Avoid hashing every imported image again on every camera drag.
+        let reuse_maps = self.motion.as_mut().zip(motion_key)
+            .is_some_and(|(motion, key)| motion.matches(key));
+        self.materials.begin(!reuse_maps && self.sample.index <= 1);
         for node in &scene.nodes {
             if !node.visible || !self.meshes.contains_key(&node.id) {
                 continue;
@@ -1249,7 +1353,12 @@ impl Studio3DPipeline {
             let normal_mat = model.inverse().transpose();
             let obj_index = obj_uniforms.len() as u32;
             let selected = if scene.selected_id == Some(node.id) { 1.0 } else { 0.0 };
+            let (material, map_params) = self.materials.bind(
+                device, queue, &self.tex_bind_group_layout, &self.albedo_sampler,
+                &scene.textures, &node.material,
+            );
             obj_uniforms.push(ObjectUniforms {
+                map_params,
                 model: model.to_cols_array_2d(),
                 normal_mat: normal_mat.to_cols_array_2d(),
                 base_color: node.material.base_color,
@@ -1270,9 +1379,10 @@ impl Studio3DPipeline {
                 node_id: node.id,
                 obj_index,
                 cast_shadow: node.cast_shadow,
-                tex_slot: node.material.base_color_tex.map(|s| s as usize),
+                material,
             });
         }
+        self.materials.finish();
         if obj_uniforms.is_empty() {
             obj_uniforms.push(ObjectUniforms::zeroed());
         }
@@ -1284,6 +1394,9 @@ impl Studio3DPipeline {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.panel_bg = Self::create_shadow_bind_group(
+                device, &self.shadow_bind_group_layout, &self.panel_buf, &self.object_buf,
+            );
             self.bind_group = Self::create_bind_group(
                 device,
                 &self.bind_group_layout,
@@ -1293,6 +1406,7 @@ impl Studio3DPipeline {
                 &self.shadow_sampler,
                 &self.ssao_blur_view,
                 &self.linear_clamp_sampler,
+                &self.maps,
             );
             self.shadow_bind_group = Self::create_shadow_bind_group(
                 device,
@@ -1303,35 +1417,49 @@ impl Studio3DPipeline {
         }
         queue.write_buffer(&self.object_buf, 0, bytemuck::cast_slice(&obj_uniforms));
 
-        let view_proj = scene.camera.view_proj(viewport_aspect.max(0.1));
-        let key_dir = scene
-            .lights
-            .first()
-            .map(|l| Vec3::from_array(l.position_or_dir).normalize_or_zero())
-            .filter(|v| v.length_squared() > 0.01)
-            .unwrap_or_else(|| Vec3::new(-0.7, 0.6, 0.4).normalize());
-        let shadow_eye = key_dir * 6.5;
-        let light_view = Mat4::look_at_rh(shadow_eye, Vec3::new(0.0, 0.45, 0.0), Vec3::Y);
-        let light_proj = Mat4::orthographic_rh(-3.2, 3.2, -2.6, 2.6, 0.2, 16.0);
-        let light_view_proj = light_proj * light_view;
+        let view_proj = self.sample.jitter(vw, vh) * scene.camera.view_proj(viewport_aspect.max(0.1));
+        let mut previous = (view_proj, scene.camera.eye(), false);
+        if let (Some(history), Some(key)) = (&mut self.motion, motion_key) {
+            previous = history.begin(key, &scene.camera);
+            history.vp = view_proj;
+            history.eye = scene.camera.eye();
+        }
+        let (light_view_proj, shadow_params) = crate::shadow::projection(scene, SHADOW_MAP_SIZE, self.sample)
+            .unwrap_or((Mat4::IDENTITY, [0.0; 4]));
 
+        self.shadow_enabled = shadow_params[0] != 0.0;
         let mut light_pos_dir = [[0.0f32; 4]; 4];
         let mut light_color_int = [[0.0f32; 4]; 4];
         let light_count = scene.lights.len().min(4);
+        let primary = scene.lights.iter().take(4).position(|l| {
+            l.kind == LightKind::Directional && l.intensity > 0.0 && l.cast_shadows
+                && Vec3::from_array(l.position_or_dir).try_normalize().is_some()
+        }).or_else(|| scene.lights.iter().take(4).position(|l| l.kind == LightKind::Directional));
         for (i, l) in scene.lights.iter().take(4).enumerate() {
             let kind_f = match l.kind {
                 LightKind::Directional => 0.0,
                 LightKind::Point => 1.0,
             };
-            light_pos_dir[i] = [
-                l.position_or_dir[0],
-                l.position_or_dir[1],
-                l.position_or_dir[2],
-                kind_f,
-            ];
+            let mut pos = Vec3::from_array(l.position_or_dir);
+            if Some(i) == primary {
+                pos = self.sample.sun(pos, scene.sun_diameter_deg);
+            }
+            light_pos_dir[i] = pos.extend(kind_f).to_array();
             light_color_int[i] = [l.color[0], l.color[1], l.color[2], l.intensity];
         }
         let eye = scene.camera.eye();
+        let env = scene.environment.as_deref();
+        if self.maps.update(device, queue, env) {
+            self.bind_group = Self::create_bind_group(
+                device, &self.bind_group_layout, &self.frame_buf, &self.object_buf,
+                &self.shadow_view, &self.shadow_sampler, &self.ssao_blur_view,
+                &self.linear_clamp_sampler, &self.maps,
+            );
+        }
+        let (sin, cos) = scene.environment_yaw.to_radians().sin_cos();
+        let panel = crate::lighting::Panel::sample(scene.rect_light, self.sample.index);
+        self.panel_shadows = panel.normal_shadow[3] > 0.0;
+        let bounce = if scene.shading == ShadingMode::Rendered { scene.bounce_strength.clamp(0.0, 2.0) } else { 0.0 };
         let frame_u = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -1352,17 +1480,35 @@ impl Studio3DPipeline {
                 if self.target_is_srgb { 1.0 } else { 0.0 },
                 1.0 / (vw as f32),
                 1.0 / (vh as f32),
-                0.0,
+                if self.sample.index == 0 {
+                    (scene.sun_diameter_deg.clamp(0.0, 12.0).to_radians() * 0.5).tan()
+                } else { 0.0 },
             ],
             light_pos_dir,
             light_color_int,
+            shadow_params,
+            inv_vp: view_proj.inverse().to_cols_array_2d(),
+            env: [cos, sin, env.map_or(-1.0, |e| (e.levels - 1) as f32), bounce],
+            irradiance: env.map_or([[0.0; 4]; 9], |e| e.diffuse),
+            panel,
         };
+        if self.panel_shadows {
+            let shadow_frame = FrameUniforms { light_view_proj: panel.vp, ..frame_u };
+            queue.write_buffer(&self.panel_buf, 0, bytemuck::bytes_of(&shadow_frame));
+        }
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_u));
         let fxaa_u = FxaaParams {
             target_is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-            inv_w: 1.0 / (vw as f32),
-            inv_h: 1.0 / (vh as f32),
-            _pad: 0.0,
+            inv_output_w: 1.0 / viewport_w.max(1) as f32,
+            inv_output_h: 1.0 / viewport_h.max(1) as f32,
+            sample_weight: 1.0 / self.sample.index.max(1) as f32,
+            gi: [bounce, self.sample.index as f32 * 2.399963, 0.0, 0.0],
+            vp: frame_u.view_proj,
+            prev_vp: previous.0.to_cols_array_2d(),
+            eye: eye.extend(if scene.shading == ShadingMode::Rendered && !scene.camera.orthographic {
+                scene.reflection_strength.clamp(0.0, 1.0)
+            } else { 0.0 }).to_array(),
+            prev_eye: previous.1.extend(if previous.2 { 1.0 } else { 0.0 }).to_array(),
         };
         queue.write_buffer(&self.fxaa_buf, 0, bytemuck::bytes_of(&fxaa_u));
 
@@ -1392,13 +1538,35 @@ impl Studio3DPipeline {
             return;
         }
 
-        // 1. Directional Sun Shadow Map Pass (2048×2048)
-        {
+        if !self.present_only {
+            self.render_scene(encoder);
+            if let Some(motion) = &self.motion {
+                motion.resolve(self, encoder);
+            } else if self.sample.index > 0 {
+                self.accumulate(encoder);
+            }
+        }
+        self.present(encoder, target, clip_x, clip_y, clip_w, clip_h);
+    }
+
+    pub(crate) fn reset_samples(&mut self) {
+        if let Some(h) = self.history.as_mut() {
+            *h.completed.get_mut() = 0;
+        }
+    }
+
+    pub(crate) fn render_scene(&self, encoder: &mut wgpu::CommandEncoder) {
+        // 1. Directional shadow pass
+        for (enabled, view, group) in [
+            (self.shadow_enabled, &self.shadow_view, &self.shadow_bind_group),
+            (self.panel_shadows, &self.maps.rect_depth, &self.panel_bg),
+        ] {
+            if !enabled { continue; }
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("qa_3d_shadow_pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
+                    view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1409,7 +1577,7 @@ impl Studio3DPipeline {
                 occlusion_query_set: None,
             });
             spass.set_pipeline(&self.shadow_pipeline);
-            spass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            spass.set_bind_group(0, group, &[]);
             for draw in &self.draws {
                 if !draw.cast_shadow {
                     continue;
@@ -1445,6 +1613,15 @@ impl Studio3DPipeline {
                             store: wgpu::StoreOp::Store,
                         },
                     }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.gbuf_spec_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.gbuf_depth_view,
@@ -1461,6 +1638,7 @@ impl Studio3DPipeline {
             gpass.set_bind_group(0, &self.shadow_bind_group, &[]);
             for draw in &self.draws {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
+                    gpass.set_bind_group(1, &draw.material, &[]);
                     gpass.set_vertex_buffer(0, m.vb.slice(..));
                     gpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     gpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
@@ -1547,11 +1725,7 @@ impl Studio3DPipeline {
             rpass.set_bind_group(0, &self.bind_group, &[]);
             for draw in &self.draws {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
-                    let tex_bg = draw
-                        .tex_slot
-                        .and_then(|s| self.scene_tex_bgs.get(s))
-                        .unwrap_or(&self.default_white_tex_bg);
-                    rpass.set_bind_group(1, tex_bg, &[]);
+                    rpass.set_bind_group(1, &draw.material, &[]);
                     rpass.set_vertex_buffer(0, m.vb.slice(..));
                     rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
@@ -1568,7 +1742,40 @@ impl Studio3DPipeline {
             }
         }
 
-        // 5. FXAA 3.11 + Soft Daylight Bloom + Vignette Composite onto target within clip_bounds
+    }
+
+    pub(crate) fn accumulate(&self, encoder: &mut wgpu::CommandEncoder) {
+        let h = self.history.as_ref().expect("prepare an accumulation sample first");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("qa_3d_accumulate"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &h.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if self.sample.index == 1 {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.accumulate_pipeline);
+        pass.set_bind_group(0, &self.fxaa_bind_group, &[]);
+        pass.set_bind_group(1, &self.ssao_gbuf_bg, &[]);
+        pass.draw(0..3, 0..1);
+        h.completed.store(self.sample.index, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn present(
+        &self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView,
+        clip_x: u32, clip_y: u32, clip_w: u32, clip_h: u32,
+    ) {
         {
             let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("qa_3d_fxaa_composite_pass"),
@@ -1594,8 +1801,17 @@ impl Studio3DPipeline {
                 1.0,
             );
             cpass.set_scissor_rect(clip_x, clip_y, clip_w, clip_h);
-            cpass.set_pipeline(&self.fxaa_pipeline);
-            cpass.set_bind_group(0, &self.fxaa_bind_group, &[]);
+            if let Some(motion) = &self.motion {
+                cpass.set_pipeline(&self.present_pipeline);
+                cpass.set_bind_group(0, motion.present(), &[]);
+            } else if self.sample.index > 0 {
+                cpass.set_pipeline(&self.present_pipeline);
+                cpass.set_bind_group(0, &self.history.as_ref().unwrap().present, &[]);
+            } else {
+                cpass.set_pipeline(&self.fxaa_pipeline);
+                cpass.set_bind_group(0, &self.fxaa_bind_group, &[]);
+            }
+            cpass.set_bind_group(1, &self.ssao_gbuf_bg, &[]);
             cpass.draw(0..3, 0..1);
         }
     }
@@ -1604,6 +1820,7 @@ impl Studio3DPipeline {
 struct ViewportTargets {
     gbuf_pos_view: wgpu::TextureView,
     gbuf_norm_view: wgpu::TextureView,
+    gbuf_spec_view: wgpu::TextureView,
     gbuf_depth_view: wgpu::TextureView,
     ssao_raw_view: wgpu::TextureView,
     ssao_blur_view: wgpu::TextureView,

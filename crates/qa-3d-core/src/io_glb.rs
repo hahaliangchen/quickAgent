@@ -19,7 +19,15 @@ const GLB_VERSION: u32 = 2;
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 
-/// Export all visible nodes in `scene` as a standard glTF 2.0 binary (`.glb`) file.
+fn linear_to_srgb(v: f32) -> f32 {
+    if v >= 1.0 { 1.0 } else if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Export all visible nodes in `scene` as a standard glTF 2.0 binary file.
 pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<Value> = Vec::new();
@@ -28,6 +36,10 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
     let mut meshes: Vec<Value> = Vec::new();
     let mut nodes: Vec<Value> = Vec::new();
     let mut root_nodes: Vec<usize> = Vec::new();
+    let mut images = Vec::new();
+    let mut textures = Vec::new();
+    let mut exported = std::collections::HashMap::<u32, usize>::new();
+    let mut uses_emissive_strength = false;
 
     let push_bytes = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
         while bin.len() % 4 != 0 {
@@ -122,16 +134,70 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
 
         let mat_idx = materials.len();
         let m = node.material;
-        materials.push(json!({
+        let mut base = m.base_color.map(|v| v.clamp(0.0, 1.0));
+        for c in &mut base[..3] {
+            *c = srgb_to_linear(*c);
+        }
+        let strength = m.emissive.into_iter().fold(1.0_f32, f32::max);
+        let mut mat = json!({
             "name": format!("mat_{mat_idx}"),
             "pbrMetallicRoughness": {
-                "baseColorFactor": m.base_color,
-                "metallicFactor": m.metallic,
-                "roughnessFactor": m.roughness,
+                "baseColorFactor": base,
+                "metallicFactor": m.metallic.clamp(0.0, 1.0),
+                "roughnessFactor": m.roughness.clamp(0.0, 1.0),
             },
-            "emissiveFactor": m.emissive,
+            "emissiveFactor": m.emissive.map(|v| v.max(0.0) / strength),
             "doubleSided": true,
-        }));
+        });
+        if strength > 1.0 {
+            uses_emissive_strength = true;
+            mat["extensions"]["KHR_materials_emissive_strength"] = json!({"emissiveStrength": strength});
+        }
+        if base[3] < 1.0 {
+            mat["alphaMode"] = json!("BLEND");
+        }
+        // Reuse one PNG and texture per scene slot, including packed ORM images.
+        let mut texture = |slot: Option<u32>| -> Result<Option<usize>> {
+            use image::ImageEncoder;
+            let Some(slot) = slot else { return Ok(None) };
+            if let Some(&index) = exported.get(&slot) {
+                return Ok(Some(index));
+            }
+            let Some(img) = scene.textures.get(slot as usize) else { return Ok(None) };
+            let size = (img.width as usize).checked_mul(img.height as usize)
+                .and_then(|n| n.checked_mul(4));
+            if img.rgba.is_empty() || size != Some(img.rgba.len()) {
+                return Ok(None);
+            }
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(
+                &img.rgba, img.width, img.height, image::ExtendedColorType::Rgba8,
+            )?;
+            let (offset, len) = push_bytes(&mut bin, &png);
+            let index = textures.len();
+            textures.push(json!({"source": images.len()}));
+            images.push(json!({"bufferView": buffer_views.len(), "mimeType": "image/png"}));
+            buffer_views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": len}));
+            exported.insert(slot, index);
+            Ok(Some(index))
+        };
+        let pbr = &mut mat["pbrMetallicRoughness"];
+        if let Some(i) = texture(m.base_color_tex)? {
+            pbr["baseColorTexture"] = json!({"index": i});
+        }
+        if let Some(i) = texture(m.metallic_roughness_tex)? {
+            pbr["metallicRoughnessTexture"] = json!({"index": i});
+        }
+        if let Some(i) = texture(m.normal_tex)? {
+            mat["normalTexture"] = json!({"index": i, "scale": m.normal_scale});
+        }
+        if let Some(i) = texture(m.occlusion_tex)? {
+            mat["occlusionTexture"] = json!({"index": i, "strength": m.occlusion_strength.clamp(0.0, 1.0)});
+        }
+        if let Some(i) = texture(m.emissive_tex)? {
+            mat["emissiveTexture"] = json!({"index": i});
+        }
+        materials.push(mat);
 
         let mesh_idx = meshes.len();
         meshes.push(json!({
@@ -156,7 +222,7 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
         bin.push(0);
     }
 
-    let doc = json!({
+    let mut doc = json!({
         "asset": { "version": "2.0", "generator": "QuickAgent 3D Studio" },
         "scene": 0,
         "scenes": [{ "name": scene.title, "nodes": root_nodes }],
@@ -167,6 +233,13 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
         "bufferViews": buffer_views,
         "buffers": [{ "byteLength": bin.len() }],
     });
+    if !images.is_empty() {
+        doc["images"] = Value::Array(images);
+        doc["textures"] = Value::Array(textures);
+    }
+    if uses_emissive_strength {
+        doc["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+    }
     let mut json_bytes = serde_json::to_vec(&doc)?;
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
@@ -194,10 +267,14 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
 
 /// Import all mesh primitives from a standard glTF 2.0 binary (`.glb`) file (discarding textures).
 pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMaterial)>> {
-    Ok(import_glb_scene_assets(glb_path)?.0)
+    let (mut meshes, _) = import_glb_scene_assets(glb_path)?;
+    for (_, _, material) in &mut meshes {
+        material.relocate_textures(0, 0);
+    }
+    Ok(meshes)
 }
 
-/// Import all mesh primitives AND embedded baseColor image textures from a standard glTF 2.0 `.glb`.
+/// Import all mesh primitives and embedded PBR images from a glTF 2.0 binary file.
 pub fn import_glb_scene_assets(
     glb_path: &Path,
 ) -> Result<(Vec<(String, MeshData, PbrMaterial)>, Vec<TextureImage>)> {
@@ -251,7 +328,8 @@ pub fn import_glb_scene_assets(
         {
             let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
             let len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
-            if off + len <= bin.len()
+            if bv["buffer"].as_u64().unwrap_or(0) == 0
+                && off.checked_add(len).is_some_and(|end| end <= bin.len())
                 && let Ok(dyn_img) = image::load_from_memory(&bin[off..off + len])
             {
                 let rgba_img = if dyn_img.width() > 2048 || dyn_img.height() > 2048 {
@@ -342,12 +420,12 @@ pub fn import_glb_scene_assets(
                 .as_u64()
                 .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
                 .unwrap_or_default();
-            let indices = if let Some(ia) = prim["indices"].as_u64() {
+            let mut indices = if let Some(ia) = prim["indices"].as_u64() {
                 read_indices_accessor(accessors, buffer_views, bin, ia as usize)
             } else {
                 (0..positions.len() as u32).collect()
             };
-            if indices.len() < 3 {
+            if indices.len() < 3 || indices.iter().any(|&i| i as usize >= positions.len()) {
                 continue;
             }
 
@@ -382,24 +460,13 @@ pub fn import_glb_scene_assets(
                     flat_idx.extend_from_slice(&[base, base + 1, base + 2]);
                 }
                 verts = flat_verts;
-                let mat = parse_glb_material(
-                materials,
-                prim["material"].as_u64().map(|v| v as usize),
-                &resolve_tex_slot,
-            );
-                let label = if prims.len() > 1 {
-                    format!("{node_name}_{pi}")
-                } else {
-                    node_name.to_owned()
-                };
-                out.push((label, MeshData::from_parts(verts, flat_idx), mat));
-                continue;
+                indices = flat_idx;
             }
 
             let mat = parse_glb_material(
                 materials,
                 prim["material"].as_u64().map(|v| v as usize),
-                &resolve_tex_slot,
+                &|i| (uvs.len() == positions.len()).then(|| resolve_tex_slot(i)).flatten(),
             );
             let label = if prims.len() > 1 {
                 format!("{node_name}_{pi}")
@@ -484,40 +551,36 @@ fn parse_glb_material(
     idx: Option<usize>,
     resolve_tex: &dyn Fn(usize) -> Option<u32>,
 ) -> PbrMaterial {
-    let Some(m) = idx.and_then(|i| materials.get(i)) else {
-        return PbrMaterial::default();
-    };
+    let m = idx.and_then(|i| materials.get(i)).unwrap_or(&Value::Null);
     let pbr = &m["pbrMetallicRoughness"];
-    let mut base = [0.78f32, 0.78, 0.80, 1.0];
-    if let Some(arr) = pbr["baseColorFactor"].as_array()
-        && arr.len() >= 3
-    {
-        base[0] = arr[0].as_f64().unwrap_or(0.78) as f32;
-        base[1] = arr[1].as_f64().unwrap_or(0.78) as f32;
-        base[2] = arr[2].as_f64().unwrap_or(0.80) as f32;
-        if let Some(a) = arr.get(3).and_then(Value::as_f64) {
-            base[3] = a as f32;
+    let factor = |v: &Value| v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    let texture = |info: &Value| {
+        // Don't silently substitute UV0 for a different coordinate set.
+        if info["texCoord"].as_u64().unwrap_or(0) != 0 {
+            return None;
         }
+        resolve_tex(usize::try_from(info["index"].as_u64()?).ok()?)
+    };
+    let mut base: [f32; 4] = std::array::from_fn(|i| factor(&pbr["baseColorFactor"][i]));
+    for c in &mut base[..3] {
+        *c = linear_to_srgb(*c).clamp(0.0, 1.0);
     }
-    let metallic = pbr["metallicFactor"].as_f64().unwrap_or(0.0) as f32;
-    let roughness = pbr["roughnessFactor"].as_f64().unwrap_or(0.55) as f32;
-    let base_color_tex = pbr["baseColorTexture"]["index"]
-        .as_u64()
-        .and_then(|ti| resolve_tex(ti as usize));
-    let mut emissive = [0.0f32; 3];
-    if let Some(arr) = m["emissiveFactor"].as_array()
-        && arr.len() == 3
-    {
-        emissive[0] = arr[0].as_f64().unwrap_or(0.0) as f32;
-        emissive[1] = arr[1].as_f64().unwrap_or(0.0) as f32;
-        emissive[2] = arr[2].as_f64().unwrap_or(0.0) as f32;
-    }
+    let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"]
+        .as_f64().unwrap_or(1.0).max(0.0) as f32;
     PbrMaterial {
         base_color: base,
-        metallic: metallic.clamp(0.0, 1.0),
-        roughness: roughness.clamp(0.04, 1.0),
-        emissive,
-        base_color_tex,
+        metallic: factor(&pbr["metallicFactor"]),
+        roughness: factor(&pbr["roughnessFactor"]),
+        emissive: std::array::from_fn(|i| {
+            m["emissiveFactor"][i].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32 * strength
+        }),
+        base_color_tex: texture(&pbr["baseColorTexture"]),
+        metallic_roughness_tex: texture(&pbr["metallicRoughnessTexture"]),
+        normal_tex: texture(&m["normalTexture"]),
+        normal_scale: m["normalTexture"]["scale"].as_f64().unwrap_or(1.0) as f32,
+        occlusion_tex: texture(&m["occlusionTexture"]),
+        occlusion_strength: factor(&m["occlusionTexture"]["strength"]),
+        emissive_tex: texture(&m["emissiveTexture"]),
         ..PbrMaterial::default()
     }
 }
@@ -536,11 +599,15 @@ fn accessor_slice<'a>(
     let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
     let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
     let stride = bv["byteStride"].as_u64().unwrap_or(0) as usize;
-    let start = bv_off + acc_off;
-    if start >= bin.len() {
+    if bv["buffer"].as_u64().unwrap_or(0) != 0 {
         return None;
     }
-    Some((&bin[start..], count, stride, comp))
+    let end = bv_off.checked_add(bv["byteLength"].as_u64()? as usize)?;
+    let slice = bin.get(bv_off.checked_add(acc_off)?..end)?;
+    if count > slice.len() || stride > 252 {
+        return None;
+    }
+    Some((slice, count, stride, comp))
 }
 
 fn read_vec3_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize) -> Vec<[f32; 3]> {
@@ -569,21 +636,27 @@ fn read_vec2_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize
     let Some((slice, count, stride, comp)) = accessor_slice(accessors, bvs, bin, idx) else {
         return Vec::new();
     };
-    if comp != 5126 {
+    let acc = &accessors[idx];
+    if acc["type"] != "VEC2" {
         return Vec::new();
     }
-    let step = stride.max(8);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let o = i * step;
-        if o + 8 > slice.len() {
-            break;
-        }
-        let u = f32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
-        let v = f32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap());
-        out.push([u, v]);
+    let normalized = acc["normalized"].as_bool().unwrap_or(false);
+    let width = match (comp, normalized) {
+        (5126, false) => 4,
+        (5123, true) => 2,
+        (5121, true) => 1,
+        _ => return Vec::new(),
+    };
+    let step = if stride == 0 { width * 2 } else { stride };
+    if step < width * 2 || slice.len() < width * 2 || count > 1 + (slice.len() - width * 2) / step {
+        return Vec::new();
     }
-    out
+    let read = |offset: usize| match width {
+        1 => slice[offset] as f32 / 255.0,
+        2 => u16::from_le_bytes(slice[offset..offset + 2].try_into().unwrap()) as f32 / 65535.0,
+        _ => f32::from_le_bytes(slice[offset..offset + 4].try_into().unwrap()),
+    };
+    (0..count).map(|i| [read(i * step), read(i * step + width)]).collect()
 }
 
 fn read_indices_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize) -> Vec<u32> {
@@ -625,4 +698,93 @@ fn read_indices_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: us
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_material_and_gltf_defaults() {
+        let old: PbrMaterial = serde_json::from_value(json!({"base_color_tex": 3})).unwrap();
+        assert_eq!(old, PbrMaterial { base_color_tex: Some(3), ..Default::default() });
+        let material = json!({
+            "normalTexture": {"index": 1, "texCoord": 1},
+            "emissiveTexture": {"index": 0}
+        });
+        let m = parse_glb_material(&[material], Some(0), &|i| Some(i as u32));
+        assert_eq!(m.base_color, [1.0; 4]);
+        assert_eq!((m.metallic, m.roughness), (1.0, 1.0));
+        assert_eq!(m.normal_tex, None);
+        assert_eq!(m.emissive_tex, Some(0));
+        assert_eq!(m.emissive, [0.0; 3]);
+        assert_eq!((m.normal_scale, m.occlusion_strength), (1.0, 1.0));
+    }
+
+    #[test]
+    fn normalized_texcoord_offsets_and_stride() {
+        let views = [json!({"byteOffset": 4, "byteLength": 16, "byteStride": 8})];
+        let mut acc = [json!({"bufferView": 0, "byteOffset": 4, "type": "VEC2",
+            "componentType": 5121, "normalized": true, "count": 2})];
+        let mut bytes = [0; 20];
+        bytes[8..12].copy_from_slice(&[255, 255, 0, 0]);
+        bytes[16..20].copy_from_slice(&[0, 128, 255, 255]);
+        let uv = read_vec2_accessor(&acc, &views, &bytes, 0);
+        assert_eq!(uv, vec![[1.0, 1.0], [0.0, 128.0 / 255.0]]);
+        acc[0]["componentType"] = json!(5123);
+        let uv = read_vec2_accessor(&acc, &views, &bytes, 0);
+        assert_eq!(uv, vec![[1.0, 0.0], [32768.0 / 65535.0, 1.0]]);
+        assert!(read_vec2_accessor(&acc, &views, &bytes[..19], 0).is_empty());
+    }
+
+    #[test]
+    fn glb_pbr_png_roundtrip_and_relocation() -> Result<()> {
+        let mut scene = Scene3D::new("test");
+        scene.add_primitive(crate::PrimitiveKind::Cube);
+        scene.textures = (0..5).map(|i| TextureImage {
+            width: 1, height: 1, rgba: vec![i, 64, 128, 255],
+        }).collect();
+        scene.nodes[0].mesh.vertices[0].uv = [0.25, 0.75];
+        scene.nodes[0].material = PbrMaterial {
+            base_color: [0.5, 0.02, 1.0, 0.6], metallic: 0.25, roughness: 0.0,
+            emissive: [2.0, 0.5, 0.0], normal_scale: 1.5, occlusion_strength: 0.4,
+            base_color_tex: Some(4), normal_tex: Some(2), metallic_roughness_tex: Some(3),
+            occlusion_tex: Some(3), emissive_tex: Some(1), ..Default::default()
+        };
+        scene.duplicate_selected();
+        let path = std::env::temp_dir().join(format!("qa-pbr-{}.glb", std::process::id()));
+        export_scene_glb(&scene, &path)?;
+        let bytes = std::fs::read(&path)?;
+        let imported = import_glb_scene_assets(&path);
+        std::fs::remove_file(path)?;
+        let (meshes, images) = imported?;
+        let len = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..20 + len])?;
+        let base = &doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"];
+        assert!((base[0].as_f64().unwrap() - 0.21404114).abs() < 1e-6);
+        assert_eq!(doc["textures"].as_array().unwrap().len(), 4);
+        assert_eq!(images.len(), 4);
+        for image in doc["images"].as_array().unwrap() {
+            assert_eq!(image["mimeType"], "image/png");
+            let view = &doc["bufferViews"][image["bufferView"].as_u64().unwrap() as usize];
+            assert_eq!(view["byteOffset"].as_u64().unwrap() % 4, 0);
+            assert!(view.get("target").is_none());
+        }
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].1.vertices[0].uv, [0.25, 0.75]);
+        let mut m = meshes[0].2;
+        assert_eq!(m, meshes[1].2);
+        for (a, b) in m.base_color.into_iter().zip(scene.nodes[0].material.base_color) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        assert_eq!(m.emissive, [2.0, 0.5, 0.0]);
+        assert_eq!((m.metallic, m.roughness), (0.25, 0.0));
+        assert_eq!((m.normal_scale, m.occlusion_strength), (1.5, 0.4));
+        m.relocate_textures(7, images.len());
+        for (slot, source) in [(m.base_color_tex, 4), (m.normal_tex, 2),
+            (m.metallic_roughness_tex, 3), (m.occlusion_tex, 3), (m.emissive_tex, 1)] {
+            assert_eq!(images[slot.unwrap() as usize - 7].rgba, scene.textures[source].rgba);
+        }
+        Ok(())
+    }
 }

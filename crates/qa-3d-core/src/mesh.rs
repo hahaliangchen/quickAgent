@@ -456,20 +456,34 @@ pub fn tube_mesh(points: &[Vec3], r_start: f32, r_end: f32, radial_segs: u32) ->
 /// Analytically smooth beveled box centered at origin with continuous rounded edges & corners.
 /// Eliminates harsh 90-degree CG edges so real physical rim specular highlights appear on every edge.
 pub fn beveled_box_mesh(sx: f32, sy: f32, sz: f32, bevel: f32, segs: u32) -> MeshData {
-    let hx = (sx * 0.5).max(1e-4);
-    let hy = (sy * 0.5).max(1e-4);
-    let hz = (sz * 0.5).max(1e-4);
-    let r = bevel.clamp(1e-4, hx.min(hy).min(hz) * 0.48);
-    let inner = Vec3::new((hx - r).max(0.0), (hy - r).max(0.0), (hz - r).max(0.0));
+    rounded_box_grid(Vec3::new(sx, sy, sz), bevel, segs, 1)
+}
+
+// A face covers half of each adjoining fillet (0..45 degrees). Parameterize
+// the flat span separately so even a very long, thin board has tangent rows
+// exactly one radius from each edge. Deformed cushions also need interior rows.
+fn rounded_box_grid(size: Vec3, bevel: f32, segs: u32, flat_steps: u32) -> MeshData {
+    let half = (size * 0.5).max(Vec3::splat(1e-4));
+    let r = bevel.max(1e-5).min(half.min_element() * 0.98);
+    let inner = half - Vec3::splat(r);
     let n = segs.clamp(2, 12);
-    let mut ts = Vec::with_capacity((n * 2 + 2) as usize);
-    for i in 0..=n {
-        let a = (i as f32 / n as f32) * (PI * 0.5);
-        ts.push(-1.0 + (1.0 - a.cos()) * 0.28);
+    // (position on the inner box, slope of the outward normal)
+    let mut ts = Vec::new();
+    let slope = |i: u32| {
+        if i == n {
+            1.0 // Identical seam positions and normals on both adjacent faces.
+        } else {
+            (i as f32 / n as f32 * (PI * 0.25)).tan()
+        }
+    };
+    for i in (1..=n).rev() {
+        ts.push((-1.0, -slope(i)));
     }
-    for i in (0..=n).rev() {
-        let a = (i as f32 / n as f32) * (PI * 0.5);
-        ts.push(1.0 - (1.0 - a.cos()) * 0.28);
+    for i in 0..=flat_steps {
+        ts.push((2.0 * i as f32 / flat_steps as f32 - 1.0, 0.0));
+    }
+    for i in 1..=n {
+        ts.push((1.0, slope(i)));
     }
     let grid = ts.len();
     let mut vertices = Vec::with_capacity(6 * grid * grid);
@@ -486,19 +500,16 @@ pub fn beveled_box_mesh(sx: f32, sy: f32, sz: f32, bevel: f32, segs: u32) -> Mes
 
     for (axis_n, axis_u, axis_v) in face_axes {
         let base = vertices.len() as u32;
-        for &tv in &ts {
-            for &tu in &ts {
-                let raw = axis_n + axis_u * tu + axis_v * tv;
-                let p_box = Vec3::new(raw.x * hx, raw.y * hy, raw.z * hz);
-                let clamped = p_box.clamp(-inner, inner);
-                let delta = p_box - clamped;
-                let dir = if delta.length_squared() > 1e-10 {
-                    delta.normalize()
-                } else {
-                    axis_n
-                };
-                let pos = clamped + dir * r;
-                let uv = [tu * 0.5 + 0.5, 0.5 - tv * 0.5];
+        let u_half = half.dot(axis_u.abs());
+        let v_half = half.dot(axis_v.abs());
+        for &(tv, sv) in &ts {
+            for &(tu, su) in &ts {
+                let center = inner * (axis_n + axis_u * tu + axis_v * tv);
+                let dir = (axis_n + axis_u * su + axis_v * sv).normalize();
+                let pos = center + dir * r;
+                let u = (tu * (u_half - r) + r * su) / u_half;
+                let v = (tv * (v_half - r) + r * sv) / v_half;
+                let uv = [u * 0.5 + 0.5, 0.5 - v * 0.5];
                 vertices.push(Vertex3D::new(pos.to_array(), dir.to_array(), uv));
             }
         }
@@ -519,7 +530,7 @@ pub fn beveled_box_mesh(sx: f32, sy: f32, sz: f32, bevel: f32, segs: u32) -> Mes
 
 /// Sculpted S-curve ergonomic office chair backrest with lumbar arch and side wrap-around bolsters.
 pub fn curved_ergonomic_backrest_mesh(w: f32, h: f32, thickness: f32) -> MeshData {
-    let mut m = beveled_box_mesh(w, h, thickness, (thickness * 0.42).min(0.028), 4);
+    let mut m = rounded_box_grid(Vec3::new(w, h, thickness), (thickness * 0.42).min(0.028), 4, 8);
     for v in &mut m.vertices {
         let nx = (v.pos[0] / (w * 0.5)).clamp(-1.0, 1.0);
         let ny = (v.pos[1] / (h * 0.5)).clamp(-1.0, 1.0);
@@ -537,7 +548,7 @@ pub fn curved_ergonomic_backrest_mesh(w: f32, h: f32, thickness: f32) -> MeshDat
 
 /// Sculpted ergonomic seat cushion with waterfall front lip and soft contoured depression.
 pub fn curved_seat_cushion_mesh(w: f32, d: f32, thickness: f32) -> MeshData {
-    let mut m = beveled_box_mesh(w, thickness, d, (thickness * 0.45).min(0.032), 4);
+    let mut m = rounded_box_grid(Vec3::new(w, thickness, d), (thickness * 0.45).min(0.032), 4, 8);
     for v in &mut m.vertices {
         let nx = (v.pos[0] / (w * 0.5)).clamp(-1.0, 1.0);
         let nz = (v.pos[2] / (d * 0.5)).clamp(-1.0, 1.0);
@@ -572,6 +583,34 @@ fn recompute_smooth_normals(mesh: &mut MeshData) {
         let unit = n.normalize_or_zero();
         if unit.length_squared() > 1e-6 {
             v.normal = unit.to_array();
+        }
+    }
+}
+
+#[cfg(test)]
+mod bevel_tests {
+    use super::*;
+
+    #[test]
+    fn thin_board_has_tangent_rows_and_uniform_angular_steps() {
+        let board = beveled_box_mesh(1.56, 0.042, 0.74, 0.007, 3);
+        let inner = Vec3::new(0.773, 0.014, 0.363);
+        for v in &board.vertices {
+            let p = Vec3::from_array(v.pos);
+            let n = Vec3::from_array(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-5);
+            assert!((p - p.clamp(-inner, inner) - n * 0.007).length() < 1e-6);
+        }
+        for axis in [Vec3::X, Vec3::Z] {
+            for i in 0..=3 {
+                let angle = i as f32 * PI / 12.0;
+                let expected = Vec3::Y * angle.cos() + axis * angle.sin();
+                assert!(board.vertices.iter().any(|v| {
+                    let p = Vec3::from_array(v.pos);
+                    (Vec3::from_array(v.normal) - expected).length() < 1e-5
+                        && ((p - inner).dot(axis) - angle.sin() * 0.007).abs() < 1e-6
+                }));
+            }
         }
     }
 }

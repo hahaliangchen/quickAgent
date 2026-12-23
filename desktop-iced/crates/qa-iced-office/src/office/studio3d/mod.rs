@@ -203,7 +203,10 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             toolbar_pill("重做", !st.redo_stack.is_empty(), p, Message::Studio3D(Studio3DMessage::Redo)),
             toolbar_pill("导入 .glb/.obj", false, p, Message::Studio3D(Studio3DMessage::ImportAssetPick)),
             toolbar_pill("导出 GLB", false, p, Message::Studio3D(Studio3DMessage::ExportGlb)),
-            toolbar_pill("导出 PNG", true, p, Message::Studio3D(Studio3DMessage::ExportPng)),
+            toolbar_pill(
+                if st.exporting_png { "渲染中…" } else { "导出 PNG" },
+                true, p, Message::Studio3D(Studio3DMessage::ExportPng),
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center),

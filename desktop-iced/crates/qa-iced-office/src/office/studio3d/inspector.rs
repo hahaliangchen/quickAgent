@@ -70,6 +70,18 @@ fn axis_row<'a>(
     .into()
 }
 
+fn light_step<'a>(
+    label: &str, value: f32, p: Palette, change: impl Fn(f32) -> Studio3DMessage,
+) -> Element<'a, Message> {
+    row![
+        text(format!("{label}  {value:.2}")).size(11).font(ui_font())
+            .shaping(text::Shaping::Advanced).color(rgba(p.ink_2)),
+        space::horizontal(),
+        mini_btn("−", false, p, Message::Studio3D(change(-1.0))),
+        mini_btn("+", false, p, Message::Studio3D(change(1.0))),
+    ].spacing(6).align_y(Alignment::Center).into()
+}
+
 pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     let st = &app.studio3d;
     let ink2 = rgba(p.ink_2);
@@ -294,10 +306,19 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             .spacing(6)
             .align_y(Alignment::Center),
             row![
+                text(format!("日光柔度 {:.2}°", st.scene.sun_diameter_deg))
+                    .size(10.8).font(ui_font()).shaping(text::Shaping::Advanced).color(ink2),
+                space::horizontal(),
+                mini_btn("−", false, p, Message::Studio3D(Studio3DMessage::SetSunDiameter(st.scene.sun_diameter_deg - 0.5))),
+                mini_btn("+", false, p, Message::Studio3D(Studio3DMessage::SetSunDiameter(st.scene.sun_diameter_deg + 0.5))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
                 text(format!("天光环境 {:.2}", amb_int)).size(10.8).font(mono_font()).color(ink2),
                 space::horizontal(),
-                mini_btn("−", false, p, Message::Studio3D(Studio3DMessage::SetAmbientIntensity((amb_int - 0.08).clamp(0.05, 1.5)))),
-                mini_btn("+", false, p, Message::Studio3D(Studio3DMessage::SetAmbientIntensity((amb_int + 0.08).clamp(0.05, 1.5)))),
+                mini_btn("−", false, p, Message::Studio3D(Studio3DMessage::SetAmbientIntensity((amb_int - 0.08).clamp(0.0, 1.5)))),
+                mini_btn("+", false, p, Message::Studio3D(Studio3DMessage::SetAmbientIntensity((amb_int + 0.08).clamp(0.0, 1.5)))),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -309,6 +330,56 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
     .style(move |_| flat_surface(p.bg_paper, 10.0.into()));
 
     body = body.push(light_card);
+    let scene = &st.scene;
+    let action = |msg| Message::Studio3D(msg);
+    let mut lighting = column![
+        section_title("环境贴图与间接光", p),
+        row![
+            mini_btn("载入 HDR / EXR", scene.environment.is_some(), p, action(Studio3DMessage::PickEnvironment)),
+            mini_btn("恢复默认", false, p, action(Studio3DMessage::ClearEnvironment)),
+        ].spacing(6),
+    ].spacing(7);
+    if let Some(env) = &scene.environment {
+        lighting = lighting.push(text(env.name.clone()).font(ui_font()).size(11).color(ink2))
+            .push(light_step("旋转 °", scene.environment_yaw, p, |d| Studio3DMessage::RotateEnvironment(15.0*d)));
+    }
+    lighting = lighting.push(light_step("屏幕反弹光", scene.bounce_strength, p,
+        |d| Studio3DMessage::SetBounce(scene.bounce_strength + d*0.2)))
+        .push(light_step("屏幕反射", scene.reflection_strength, p,
+            |d| Studio3DMessage::SetReflection(scene.reflection_strength + d*0.2)))
+        .push(section_title("矩形柔光箱", p))
+        .push(mini_btn(if scene.rect_light.is_some() { "关闭柔光箱" } else { "启用柔光箱" },
+            scene.rect_light.is_some(), p,
+            action(Studio3DMessage::SetRectLight(if scene.rect_light.is_some() { None } else { Some(Default::default()) }))));
+    if let Some(rect) = scene.rect_light {
+        let set = |l| Studio3DMessage::SetRectLight(Some(l));
+        lighting = lighting.push(light_step("光源亮度", rect.radiance, p, |d| {
+            let mut l = rect;
+            l.radiance = (l.radiance + d*0.5).clamp(0.0, 50.0);
+            set(l)
+        }));
+        for (i,label) in ["宽度 m", "高度 m"].into_iter().enumerate() {
+            lighting = lighting.push(light_step(label, rect.size[i], p, |d| {
+                let mut l = rect;
+                l.size[i] = (l.size[i] + d*0.1).clamp(0.05, 10.0);
+                set(l)
+            }));
+        }
+        for (i,label) in ["位置 X", "位置 Y", "位置 Z", "朝向点 X", "朝向点 Y", "朝向点 Z"].into_iter().enumerate() {
+            let coord = if i < 3 { rect.position[i] } else { rect.target[i-3] };
+            lighting = lighting.push(light_step(label, coord, p, |d| {
+                let mut l = rect;
+                if i < 3 { l.position[i] += d*0.2; } else { l.target[i-3] += d*0.2; }
+                set(l)
+            }));
+        }
+        let mut toggle = rect;
+        toggle.shadows = !rect.shadows;
+        lighting = lighting.push(mini_btn(if rect.shadows { "投影：开" } else { "投影：关" },
+            rect.shadows, p, action(set(toggle))));
+    }
+    body = body.push(container(lighting).padding(10).width(Length::Fill)
+        .style(move |_| flat_surface(p.bg_paper, 10.0.into())));
 
     if let Some(ref msg) = st.notice {
         body = body.push(

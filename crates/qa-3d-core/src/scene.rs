@@ -109,17 +109,24 @@ pub struct TextureImage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PbrMaterial {
-    /// Linear/sRGB base color `[r, g, b, a]` in `0.0..=1.0`.
+    /// sRGB base color with linear alpha, in 0.0..=1.0.
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Linear emissive multiplier.
     pub emissive: [f32; 3],
     pub tex: ProceduralTex,
     pub uv_scale: f32,
     /// Optional index into `Scene3D::textures` for real imported image textures (`.glb`).
-    #[serde(default)]
     pub base_color_tex: Option<u32>,
+    pub normal_tex: Option<u32>,
+    pub metallic_roughness_tex: Option<u32>,
+    pub occlusion_tex: Option<u32>,
+    pub emissive_tex: Option<u32>,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
 }
 
 impl Default for PbrMaterial {
@@ -132,11 +139,28 @@ impl Default for PbrMaterial {
             tex: ProceduralTex::None,
             uv_scale: 1.0,
             base_color_tex: None,
+            normal_tex: None,
+            metallic_roughness_tex: None,
+            occlusion_tex: None,
+            emissive_tex: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
         }
     }
 }
 
 impl PbrMaterial {
+    /// Move asset-local texture indices into the destination scene's texture table.
+    pub fn relocate_textures(&mut self, base: usize, count: usize) {
+        for slot in [
+            &mut self.base_color_tex, &mut self.normal_tex, &mut self.metallic_roughness_tex,
+            &mut self.occlusion_tex, &mut self.emissive_tex,
+        ] {
+            *slot = slot.filter(|&i| (i as usize) < count)
+                .and_then(|i| u32::try_from(base.checked_add(i as usize)?).ok());
+        }
+    }
+
     pub fn solid(r: f32, g: f32, b: f32, metallic: f32, roughness: f32) -> Self {
         Self {
             base_color: [r, g, b, 1.0],
@@ -304,9 +328,28 @@ pub struct Scene3D {
     pub sky_top: [f32; 3],
     pub sky_horizon: [f32; 3],
     pub ambient_intensity: f32,
+    /// Apparent diameter of the primary directional light, in degrees.
+    /// Zero selects a hard source. Older scenes keep the legacy ~0.018 rad radius.
+    #[serde(default = "default_sun_diameter")]
+    pub sun_diameter_deg: f32,
+    #[serde(skip)]
+    pub environment: Option<std::sync::Arc<crate::Environment>>,
+    #[serde(default)]
+    pub environment_yaw: f32,
+    #[serde(default)]
+    pub rect_light: Option<crate::RectLight>,
+    #[serde(default)]
+    pub bounce_strength: f32,
+    /// Screen-space specular reflections, 0 disables the ray march.
+    #[serde(default)]
+    pub reflection_strength: f32,
     pub selected_id: Option<u64>,
     pub next_id: u64,
     pub revision: u64,
+}
+
+fn default_sun_diameter() -> f32 {
+    2.06
 }
 
 impl Scene3D {
@@ -340,6 +383,12 @@ impl Scene3D {
             sky_top: [0.85, 0.90, 0.96],
             sky_horizon: [0.95, 0.95, 0.93],
             ambient_intensity: 0.42,
+            sun_diameter_deg: default_sun_diameter(),
+            environment: None,
+            environment_yaw: 0.0,
+            rect_light: None,
+            bounce_strength: 0.0,
+            reflection_strength: 0.8,
             selected_id: None,
             next_id: 1,
             revision: 1,
