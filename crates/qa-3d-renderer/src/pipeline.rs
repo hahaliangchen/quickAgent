@@ -14,6 +14,10 @@ use wgpu::util::DeviceExt;
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MSAA_SAMPLES: u32 = 4;
+/// 1.5× internal supersampling (SSAA) stacked on top of 4× hardware MSAA = 9× effective samples/px,
+/// eliminating shallow-angle desk/monitor edge staircases and 1× G-Buffer SSAO edge steps.
+const SSAA_SCALE_NUM: u32 = 3;
+const SSAA_SCALE_DEN: u32 = 2;
 const SCENE_MSAA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -1118,8 +1122,8 @@ impl Studio3DPipeline {
         viewport_h: u32,
         viewport_aspect: f32,
     ) {
-        let vw = viewport_w.clamp(1, 4096);
-        let vh = viewport_h.clamp(1, 4096);
+        let vw = ((viewport_w.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 3840);
+        let vh = ((viewport_h.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 2880);
         if self.vp_size != (vw, vh) {
             let t = Self::create_viewport_targets(device, vw, vh);
             self.gbuf_pos_view = t.gbuf_pos_view;

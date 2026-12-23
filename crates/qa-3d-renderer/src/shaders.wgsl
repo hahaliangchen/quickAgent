@@ -166,20 +166,22 @@ fn eval_procedural_surface(
     var out = SurfaceEval(base_col, 0.0, 0.0, 0.0, 0.0, 0.0);
 
     if tex_id == 1u {
-        // WoodOak: realistic oak cathedral grain + wood pores bump + satin lacquer variation
+        // WoodOak: fwidth-bandlimited oak cathedral grain & plank seams (zero shallow-angle aliasing)
         let p = vec2<f32>(world_pos.x * 2.3, world_pos.z * 13.0);
         let warp = fbm(vec2<f32>(p.x * 1.35, p.y * 0.34)) * 2.15;
         let rings = sin(p.y * 2.85 + warp * 4.3) * 0.5 + 0.5;
         let pores = noise2(vec2<f32>(world_pos.x * 22.0, world_pos.z * 64.0));
         let plank_pos = (world_pos.z + 2.0) * 7.5;
         let plank = floor(plank_pos);
-        let seam = smoothstep(0.0, 0.045, fract(plank_pos)) * smoothstep(1.0, 0.955, fract(plank_pos));
-        let plank_tint = (hash21(vec2<f32>(plank, 3.1)) - 0.5) * 0.075;
-        let grain = (mix(0.84, 1.08, rings * 0.72 + pores * 0.28) + plank_tint) * mix(0.88, 1.0, seam);
+        let fw_plank = max(fwidth(plank_pos) * 1.4, 0.045);
+        let f_plank = fract(plank_pos);
+        let seam = smoothstep(0.0, fw_plank, f_plank) * smoothstep(1.0, 1.0 - fw_plank, f_plank);
+        let plank_tint = (hash21(vec2<f32>(plank, 3.1)) - 0.5) * 0.070;
+        let grain = (mix(0.85, 1.08, rings * 0.72 + pores * 0.28) + plank_tint) * mix(0.91, 1.0, seam);
         out.albedo_srgb = clamp(base_col * grain, vec3<f32>(0.0), vec3<f32>(1.0));
-        out.height = rings * 0.45 + pores * 0.35 + seam * 0.25;
-        out.bump_strength = 0.006;
-        out.roughness_delta = mix(0.08, -0.06, rings) + (1.0 - seam) * 0.18;
+        out.height = rings * 0.45 + pores * 0.35 + seam * 0.20;
+        out.bump_strength = 0.005;
+        out.roughness_delta = mix(0.08, -0.06, rings) + (1.0 - seam) * 0.14;
         return out;
     }
     if tex_id == 2u {

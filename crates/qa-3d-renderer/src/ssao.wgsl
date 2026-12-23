@@ -177,7 +177,7 @@ fn fs_ssao_blur(in: FullOut) -> @location(0) vec4<f32> {
             let s_ao = textureSample(ssao_raw_tex, gbuf_sampler, suv).r;
 
             let spatial = exp(-f32(dx * dx + dy * dy) * 0.22);
-            let depth_w = exp(-abs(s_d - d0) * 14.0);
+            let depth_w = exp(-abs(s_d - d0) * 8.0);
             let norm_w = pow(max(dot(n0, normalize(s_nm.xyz)), 0.0), 6.0);
             let w = spatial * depth_w * norm_w * s_nm.w;
             sum += s_ao * w;

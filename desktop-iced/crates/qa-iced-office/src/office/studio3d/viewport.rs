@@ -214,9 +214,9 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     let mode_label = st.scene.shading.label();
     let proj_label = if st.scene.camera.orthographic { "正交" } else { "透视" };
     let backend_label = if app.graphics.software() {
-        "WGPU 4×MSAA 离屏 PBR"
+        "WGPU 1.5×SSAA + 4×MSAA 离屏 PBR"
     } else {
-        "WGPU 4×MSAA + FXAA · 60 FPS"
+        "WGPU 1.5×SSAA + 4×MSAA + FXAA · 60 FPS"
     };
 
     let main_view: Element<'a, Message> = if app.graphics.software() {

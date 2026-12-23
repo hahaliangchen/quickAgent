@@ -67,16 +67,31 @@ fn sample_soft_bloom(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
     return bloom / 12.0;
 }
 
+// Rotated-grid 4-tap supersampled resolve for 1.5× SSAA -> 1× output (eliminates shallow-angle jaggies)
+fn sample_ssaa(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
+    let o1 = vec2<f32>( 0.35,  0.15) * texel;
+    let o2 = vec2<f32>(-0.35, -0.15) * texel;
+    let o3 = vec2<f32>(-0.15,  0.35) * texel;
+    let o4 = vec2<f32>( 0.15, -0.35) * texel;
+    return 0.25 * (
+        textureSample(resolved_tex, resolved_sampler, uv + o1).rgb +
+        textureSample(resolved_tex, resolved_sampler, uv + o2).rgb +
+        textureSample(resolved_tex, resolved_sampler, uv + o3).rgb +
+        textureSample(resolved_tex, resolved_sampler, uv + o4).rgb
+    );
+}
+
 @fragment
 fn fs_fxaa(in: FxaaOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(params.inv_w, params.inv_h);
+    let step = texel * 1.5; // output-pixel pitch inside the 1.5× SSAA buffer
     let uv = in.uv;
 
-    let rgb_m = textureSample(resolved_tex, resolved_sampler, uv).rgb;
-    let rgb_nw = textureSample(resolved_tex, resolved_sampler, uv + vec2<f32>(-1.0, -1.0) * texel).rgb;
-    let rgb_ne = textureSample(resolved_tex, resolved_sampler, uv + vec2<f32>(1.0, -1.0) * texel).rgb;
-    let rgb_sw = textureSample(resolved_tex, resolved_sampler, uv + vec2<f32>(-1.0, 1.0) * texel).rgb;
-    let rgb_se = textureSample(resolved_tex, resolved_sampler, uv + vec2<f32>(1.0, 1.0) * texel).rgb;
+    let rgb_m = sample_ssaa(uv, texel);
+    let rgb_nw = sample_ssaa(uv + vec2<f32>(-1.0, -1.0) * step, texel);
+    let rgb_ne = sample_ssaa(uv + vec2<f32>( 1.0, -1.0) * step, texel);
+    let rgb_sw = sample_ssaa(uv + vec2<f32>(-1.0,  1.0) * step, texel);
+    let rgb_se = sample_ssaa(uv + vec2<f32>( 1.0,  1.0) * step, texel);
 
     let luma_m = fxaa_luma(rgb_m);
     let luma_nw = fxaa_luma(rgb_nw);
@@ -89,22 +104,22 @@ fn fs_fxaa(in: FxaaOut) -> @location(0) vec4<f32> {
     let range = luma_max - luma_min;
 
     var final_srgb = rgb_m;
-    if range >= max(0.0312, luma_max * 0.125) {
+    if range >= max(0.020, luma_max * 0.095) {
         var dir = vec2<f32>(
             -((luma_nw + luma_ne) - (luma_sw + luma_se)),
             ((luma_nw + luma_sw) - (luma_ne + luma_se))
         );
-        let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * 0.125), 1.0 / 128.0);
+        let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * 0.10), 1.0 / 128.0);
         let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
-        dir = clamp(dir * rcp_dir_min, vec2<f32>(-6.0), vec2<f32>(6.0)) * texel;
+        dir = clamp(dir * rcp_dir_min, vec2<f32>(-10.0), vec2<f32>(10.0)) * step;
 
         let rgb_a = 0.5 * (
-            textureSample(resolved_tex, resolved_sampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-            textureSample(resolved_tex, resolved_sampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+            sample_ssaa(uv + dir * (1.0 / 3.0 - 0.5), texel) +
+            sample_ssaa(uv + dir * (2.0 / 3.0 - 0.5), texel)
         );
         let rgb_b = rgb_a * 0.5 + 0.25 * (
-            textureSample(resolved_tex, resolved_sampler, uv + dir * -0.5).rgb +
-            textureSample(resolved_tex, resolved_sampler, uv + dir * 0.5).rgb
+            sample_ssaa(uv + dir * -0.5, texel) +
+            sample_ssaa(uv + dir *  0.5, texel)
         );
         let luma_b = fxaa_luma(rgb_b);
         if luma_b < luma_min || luma_b > luma_max {
