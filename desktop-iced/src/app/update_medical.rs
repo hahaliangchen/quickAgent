@@ -53,17 +53,19 @@ impl QuickAgentApp {
                 Task::none()
             }
             MedicalMessage::ViewportImageLoaded(idx, rev, res) => {
-                if idx < 4 {
-                    if let Ok(png_bytes) = res {
-                        self.state.medical_studio.viewport_images[idx] =
-                            Some(iced::widget::image::Handle::from_bytes(png_bytes));
-                        self.state.medical_studio.viewport_revs[idx] = rev;
-                    }
+                if idx < 4
+                    && rev >= self.state.medical_studio.viewport_revs[idx]
+                    && let Ok(png_bytes) = res
+                {
+                    self.state.medical_studio.viewport_images[idx] =
+                        Some(iced::widget::image::Handle::from_bytes(png_bytes));
+                    self.state.medical_studio.viewport_revs[idx] = rev;
                 }
                 Task::none()
             }
             MedicalMessage::ViewportRgbaLoaded(idx, rev, res) => {
                 if idx < 4
+                    && rev >= self.state.medical_studio.viewport_revs[idx]
                     && let Ok((w, h, rgba)) = res
                     && rgba.len() == (w as usize) * (h as usize) * 4
                 {
@@ -78,7 +80,10 @@ impl QuickAgentApp {
                 if let Ok((snap, frames)) = result {
                     self.state.medical_studio.snapshot = Some(snap);
                     for (idx, w, h, rev, rgba) in frames {
-                        if idx < 4 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                        if idx < 4
+                            && rev >= self.state.medical_studio.viewport_revs[idx]
+                            && rgba.len() == (w as usize) * (h as usize) * 4
+                        {
                             self.state.medical_studio.viewport_images[idx] =
                                 Some(iced::widget::image::Handle::from_rgba(w, h, rgba));
                             self.state.medical_studio.viewport_revs[idx] = rev;
@@ -174,6 +179,15 @@ impl QuickAgentApp {
             }
             MedicalMessage::SelectViewport(idx) => {
                 self.state.medical_studio.pending_points.clear();
+                if self
+                    .state
+                    .medical_studio
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.active_viewport == idx)
+                {
+                    return Task::none();
+                }
                 self.run_medical_action(json!({ "action": "select_viewport", "viewport": idx }))
             }
             MedicalMessage::LoadSeries { viewport, series_id } => {
@@ -1113,4 +1127,58 @@ fn map_norm_to_image_px(
         ((nx + 0.5) * cw).clamp(0.0, cw - 1.0),
         ((ny + 0.5) * ch).clamp(0.0, ch - 1.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn medical_3d_drag_rejects_stale_frames_and_coalesces_orbit_deltas() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+
+        // 1. Newer frame rev=10 arrives
+        let _ = app.update(Message::Medical(MedicalMessage::ViewportRgbaLoaded(
+            0,
+            10,
+            Ok((2, 2, vec![255; 16])),
+        )));
+        assert_eq!(app.state.medical_studio.viewport_revs[0], 10);
+
+        // 2. Older stale frame rev=8 (e.g. slow HQ render from SelectViewport) MUST NOT overwrite rev=10
+        let _ = app.update(Message::Medical(MedicalMessage::ViewportRgbaLoaded(
+            0,
+            8,
+            Ok((2, 2, vec![0; 16])),
+        )));
+        assert_eq!(
+            app.state.medical_studio.viewport_revs[0], 10,
+            "stale frame must never roll back a newer 3D orbit frame"
+        );
+
+        // 3. High-frequency horizontal/vertical drag deltas coalesce cleanly while a frame is in flight
+        app.state.medical_studio.interactive_in_flight = true;
+        let _ = app.update(Message::Medical(MedicalMessage::ViewportOrbit3d {
+            viewport: 0,
+            delta_yaw: -12.5,
+            delta_pitch: 4.0,
+        }));
+        let _ = app.update(Message::Medical(MedicalMessage::ViewportOrbit3d {
+            viewport: 0,
+            delta_yaw: -7.5,
+            delta_pitch: 2.0,
+        }));
+        match app.state.medical_studio.pending_interactive {
+            Some(MedicalInteractiveOp::Orbit3d {
+                viewport,
+                delta_yaw,
+                delta_pitch,
+            }) => {
+                assert_eq!(viewport, 0);
+                assert!((delta_yaw - (-20.0)).abs() < 1e-6);
+                assert!((delta_pitch - 6.0).abs() < 1e-6);
+            }
+            other => panic!("expected coalesced Orbit3d op, got {other:?}"),
+        }
+    }
 }

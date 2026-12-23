@@ -44,8 +44,9 @@ impl MedicalWorkspace {
                 if idx >= g.layout.viewport_count() {
                     bail!("viewport {idx} out of range for layout {}", g.layout.label());
                 }
-                g.active_viewport = idx;
-                g.bump();
+                if g.active_viewport != idx {
+                    g.active_viewport = idx;
+                }
                 Ok(serde_json::to_value(g.snapshot())?)
             }
             "load_series" => {
