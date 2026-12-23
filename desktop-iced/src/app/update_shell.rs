@@ -895,13 +895,13 @@ impl QuickAgentApp {
                             async move {
                                 tokio::task::spawn_blocking(move || {
                                     let events =
-                                        client.get_task_events(&task_id).unwrap_or_default();
+                                        client.get_task_events_after(&task_id, None).unwrap_or_default();
                                     (task_id, events)
                                 })
                                 .await
                                 .unwrap_or_default()
                             },
-                            |(task_id, events)| Message::TaskEventsLoaded { task_id, events },
+                            |(task_id, page)| Message::TaskEventsPageLoaded { task_id, page },
                         );
                         return Task::batch([load_frames, load_all]);
                     }
@@ -1021,6 +1021,9 @@ impl QuickAgentApp {
                         Task::batch(tasks)
                     }
                     ModalKind::History => self.update(Message::SearchHistorySubmit),
+                    ModalKind::EventTree => self.state.active_task_id.clone().map_or_else(Task::none, |id| {
+                        self.update_event_tree(TreeAction::Open(id))
+                    }),
                     ModalKind::Weather | ModalKind::Workspace => Task::none(),
                     ModalKind::ShellSetup => self.update(Message::DetectShellNow),
                 }

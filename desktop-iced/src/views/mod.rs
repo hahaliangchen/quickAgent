@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod event_tree;
 pub mod db;
 pub mod editor;
 pub use qa_iced_office::office;

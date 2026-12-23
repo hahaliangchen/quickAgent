@@ -1101,6 +1101,7 @@ mod chat_continuation_tests {
         let _ = app.update(Message::TaskEventsPageLoaded {
             task_id: task_id.clone(),
             page: EventsPage {
+                metrics: None,
                 events: vec![
                     event(10, "user/message", json!({"turn": 2, "text": "latest question"})),
                     event(11, "assistant/message", json!({"turn": 2, "text": "latest answer"})),
@@ -1121,6 +1122,7 @@ mod chat_continuation_tests {
         let _ = app.update(Message::EarlierTaskEventsLoaded {
             task_id: task_id.clone(),
             page: EventsPage {
+                metrics: None,
                 events: vec![
                     event(1, "user/message", json!({"turn": 1, "text": "older question"})),
                     event(2, "assistant/message", json!({"turn": 1, "text": "older answer"})),

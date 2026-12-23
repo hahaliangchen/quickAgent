@@ -33,6 +33,7 @@ pub enum SideTranscriptAction {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    EventTree(TreeAction),
     // Kernel bootstrap & sync
     KernelConnected(Result<Arc<KernelClient>, String>),
     StartupSidebar(Result<(Vec<ProjectItem>, Vec<TaskItem>), String>),
@@ -554,6 +555,7 @@ pub enum Message {
     CodeChatSessionScopeChanged(CodeChatScope),
     CodeChatSelectTask(String),
     CodeChatNewSession,
+    SideTreePage {task_id:String,page:EventsPage},
     CodeChatEventsLoaded {
         task_id: String,
         events: Vec<AgentEventItem>,

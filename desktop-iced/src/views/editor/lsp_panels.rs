@@ -682,7 +682,11 @@ pub fn view_split_secondary_pane<'a>(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let body: Element<'a, Message> = if tab.is_image || tab.doc.as_ref().is_none_or(|d| d.binary) {
+    let body: Element<'a, Message> = if !tab.loading && !tab.is_image
+        && (tab.error.is_some() || tab.doc.as_ref().is_none_or(|doc| doc.binary))
+    {
+        super::view_unavailable_preview(tab, p)
+    } else if tab.is_image || tab.loading {
         container(
             text("分屏副栏仅支持代码/文本对照")
                 .size(11.5)

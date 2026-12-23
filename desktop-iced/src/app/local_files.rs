@@ -90,7 +90,7 @@ impl Watch {
             }
             let full = root.join(path);
             match std::fs::metadata(full) {
-                Ok(meta) if meta.is_file() => continue,
+                Ok(meta) if meta.is_file() || meta.is_dir() => continue,
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => continue,
                 _ => {}
             }
@@ -293,6 +293,8 @@ mod tests {
                 uri,
                 r"docs\样例 1.pdf".into(),
                 "docs/missing.rs".into(),
+                "docs/".into(),
+                "docs".into(),
             ],
             image: None,
         };

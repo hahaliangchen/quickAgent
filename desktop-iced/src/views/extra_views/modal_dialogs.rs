@@ -35,6 +35,7 @@ pub fn view_modal_overlay<'a>(app: &'a AppRuntime, p: Palette) -> Option<Element
         // T18–T20 · SettingsModal (Exact React 2-Column Nav Rail + 4 Tabs)
         // -----------------------------------------------------------------
         ModalKind::Settings => super::modal_settings::view_settings_modal_card(app, p),
+        ModalKind::EventTree => crate::views::event_tree::card(app,p),
         ModalKind::Weather => crate::views::weather::card(app, p),
         ModalKind::History => {
             let scope_btn = |sc: HistoryScope, label: &'static str| {

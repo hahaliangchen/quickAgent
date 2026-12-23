@@ -11,6 +11,64 @@ use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
 use qa_lsp::{LspServerKind, LspServerStatus};
 
+/// Shared by the inspector, the full editor and the secondary split pane.
+pub fn view_unavailable_preview<'a>(tab: &'a OpenPreviewTab, p: Palette) -> Element<'a, Message> {
+    let name = crate::kernel::workspace_basename(&tab.path);
+    let hint = if tab.error.is_some() {
+        "无法读取此文件".to_owned()
+    } else if tab.is_image {
+        "图片不存在或无法访问".to_owned()
+    } else if let Some(doc) = &tab.doc {
+        let size = crate::kernel::tool_format_core::format_bytes(doc.bytes as u64);
+        format!("暂不支持预览此文件 · {size}")
+    } else {
+        "暂不支持预览此文件".to_owned()
+    };
+    let action = button(
+        row![
+            ui_icon(UiIcon::Folder, 14.0, p.brand_ink),
+            text("在系统文件管理器中显示")
+                .size(12.0)
+                .font(semibold_font())
+                .shaping(text::Shaping::Advanced)
+                .color(p.brand_ink),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 14])
+    .style(flat_button(rgba(p.brand), rgba(p.brand_deep), p.brand_ink, 8.0.into()))
+    .on_press(Message::Editor(EditorMessage::RevealInSystemExplorer(tab.path.clone())));
+
+    let mut body = column![
+        material_file_icon(&tab.path, 32.0),
+        text(name)
+            .size(13.0)
+            .font(semibold_font())
+            .shaping(text::Shaping::Advanced)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .align_x(Alignment::Center)
+            .color(rgba(p.ink_1)),
+        text(hint).size(12.0).shaping(text::Shaping::Advanced).color(rgba(p.ink_3)),
+        action,
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center);
+    if let Some(err) = &tab.error {
+        body = body.push(
+            text(err.as_str()).size(11.0).shaping(text::Shaping::Advanced)
+                .wrapping(text::Wrapping::WordOrGlyph).color(rgba(p.ink_3)),
+        );
+    }
+    container(body)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// Clickable Zed/VSCode Breadcrumbs bar (`desktop-iced › src › views › inspector.rs`).
 pub fn view_breadcrumbs<'a>(path: &'a str, p: Palette) -> Element<'a, Message> {
     let (ink1, ink2, ink3) = (rgba(p.ink_1), rgba(p.ink_2), rgba(p.ink_3));

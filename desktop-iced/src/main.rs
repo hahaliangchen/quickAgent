@@ -322,6 +322,7 @@ impl QuickAgentApp {
             submitted_approvals: HashSet::new(),
             cached_plan: Vec::new(),
             cached_notes: Vec::new(),
+            event_tree: Default::default(),
             cached_context: None,
             cached_visuals: Vec::new(),
             visual_cache_paths: HashMap::new(),
@@ -505,8 +506,6 @@ impl QuickAgentApp {
             Event::Mouse(mouse::Event::CursorMoved { position }) => DbMessage::Pointer(position.x, position.y),
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Window(window::Event::Unfocused) => DbMessage::EndResize,
-            Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Enter), modifiers, .. })
-                if modifiers.command() => DbMessage::Shortcut,
             _ => return None,
         };
         Some(Message::Db(message))
@@ -855,7 +854,11 @@ impl QuickAgentApp {
             subscriptions.push(event::listen_with(|ev, status, _id| {
                 Self::nes_key_event(&ev, status)
             }));
-            if self.state.nes_studio.snapshot.loaded && !self.state.nes_studio.snapshot.paused {
+            let netplay_mode = self.state.nes_studio.snapshot.netplay.mode.as_str();
+            let is_guest = netplay_mode == "guest";
+            if (self.state.nes_studio.snapshot.loaded && !self.state.nes_studio.snapshot.paused)
+                || is_guest
+            {
                 let embedded = self
                     .state
                     .client
@@ -871,6 +874,12 @@ impl QuickAgentApp {
                             .map(|_| Message::Nes(NesMessage::FrameTick)),
                     );
                 }
+            }
+            if netplay_mode == "host" || is_guest {
+                subscriptions.push(
+                    time::every(Duration::from_millis(500))
+                        .map(|_| Message::Nes(NesMessage::NetplayPoll)),
+                );
             }
         }
         if self.state.resizing_side.is_some() {

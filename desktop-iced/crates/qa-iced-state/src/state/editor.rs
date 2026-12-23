@@ -420,6 +420,7 @@ pub enum EditorMessage {
     CommitInlineFs,
     RequestDeleteEntry(String, bool),
     RevealInSystemExplorer(String),
+    SystemExplorerOpened(Result<(), String>),
 
     // Global Search & Replace (Ctrl+Shift+F / Ctrl+Shift+H)
     GlobalQueryChanged(String),

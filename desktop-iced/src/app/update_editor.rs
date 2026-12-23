@@ -376,19 +376,21 @@ impl QuickAgentApp {
                     action: ConfirmAction::DeleteWorkspaceEntry(path),
                 }))
             }
-            RevealInSystemExplorer(rel_path) => {
-                let ws = self.state.active_session_workspace();
-                if let Ok((abs, _)) = resolve_workspace_rel(&ws, &rel_path, true) {
-                    let target = if abs.is_dir() {
-                        abs
-                    } else {
-                        abs.parent().map(std::path::Path::to_path_buf).unwrap_or(abs)
-                    };
-                    if let Err(e) = open_path_in_os(&target) {
-                        return self.notify_toast(format!("打开目录失败：{e:#}"), true);
-                    }
-                }
-                Task::none()
+            RevealInSystemExplorer(path) => {
+                let workspace = self.state.active_session_workspace();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || reveal_workspace_entry(&workspace, &path))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    |result| Message::Editor(SystemExplorerOpened(result)),
+                )
+            }
+            SystemExplorerOpened(Ok(())) => Task::none(),
+            SystemExplorerOpened(Err(err)) => {
+                self.notify_toast(format!("无法打开系统文件管理器：{err}"), true)
             }
 
             GlobalQueryChanged(q) => {

@@ -4,6 +4,91 @@ use std::sync::Arc;
 
 
 #[test]
+fn preview_fallback_directory_links_skip_the_document_tab() {
+    use crate::state::Message;
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut session = HeadlessSession::new(
+            Size::new(1360.0, 840.0), 1.0, Some("tiny-skia"), None, 0,
+        ).await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = "dist/blueprint/QuickAgent-0.2.1-Linux-x86_64";
+        std::fs::create_dir_all(root.path().join(folder)).unwrap();
+        std::fs::create_dir(root.path().join("资料.pdf")).unwrap();
+        session.app.state.active_task_id = None;
+        session.app.state.selected_workspace = Some(root.path().to_string_lossy().into_owned());
+        let count = session.app.state.open_preview_tabs.len();
+        for target in [format!("{folder}/"), folder.to_owned(), "资料.pdf".to_owned()] {
+            // Drop the returned task: verify routing without launching an external GUI.
+            let action = session.app.update(Message::OpenLink(target));
+            assert_eq!(session.app.state.open_preview_tabs.len(), count);
+            assert!(action.units() > 0);
+        }
+    });
+}
+
+#[test]
+fn preview_fallback_handles_binary_text_and_workspace_paths() {
+    use crate::kernel::{WorkspaceDoc, parse_local_file_link, reveal_workspace_entry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let folder = dir.path().join("dist");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("包.deb"), b"!<arch>\n\0\xff").unwrap();
+    let link = parse_local_file_link(r"\\?\C:\项目\dist\包.deb", "C:/项目").unwrap();
+    assert_eq!(link.path, "dist/包.deb");
+    let binary = WorkspaceDoc::local_preview(root, r"dist\包.deb").unwrap();
+    assert!(binary.binary && !binary.editable && binary.text.is_empty());
+    assert_eq!(binary.bytes, 10);
+    assert!(WorkspaceDoc::local_preview(root, "dist/missing").is_err());
+    assert!(reveal_workspace_entry(root, "../outside.deb").is_err());
+
+    let text = folder.join("notes.unknown");
+    std::fs::write(&text, "说明\r\n").unwrap();
+    let doc = WorkspaceDoc::local_preview(root, "dist/notes.unknown").unwrap();
+    assert!(doc.editable && !doc.binary && !doc.truncated);
+    assert_eq!(doc.text, "说明\r\n");
+    assert_eq!(doc.line_ending, "crlf");
+    let prefix = "a".repeat(512 * 1024 - 1);
+    std::fs::write(&text, format!("{prefix}中")).unwrap();
+    let doc = WorkspaceDoc::local_preview(root, "dist/notes.unknown").unwrap();
+    assert!(doc.truncated && !doc.editable && !doc.binary);
+    assert_eq!(doc.text, prefix);
+}
+
+#[test]
+fn preview_fallback_shows_file_manager_only_for_unavailable_content() {
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut session = HeadlessSession::new(
+            Size::new(1360.0, 840.0), 1.0, Some("tiny-skia"), None, 0,
+        ).await.unwrap();
+        session.exec_action(HeadlessAction::State { name: "right_preview_editor".into() }).await.unwrap();
+        let label = "在系统文件管理器中显示";
+        assert!(session.find_text_nodes(label, true).is_empty());
+        let tab = session.app.state.active_preview_tab_mut().unwrap();
+        tab.path = "dist/arcade/quickagent_0.2.1_amd64.deb".into();
+        let doc = tab.doc.as_mut().unwrap();
+        doc.binary = true;
+        doc.editable = false;
+        doc.bytes = 89_377_098;
+        for overview in [false, true] {
+            session.app.state.editor_overview = overview;
+            assert_eq!(session.find_text_nodes(label, true).len(), 1);
+            assert!(!session.find_text_nodes("85.2 MB", false).is_empty());
+        }
+        let tab = session.app.state.active_preview_tab_mut().unwrap();
+        tab.doc = None;
+        tab.error = Some("读取失败".into());
+        assert_eq!(session.find_text_nodes(label, true).len(), 1);
+        assert!(!session.find_text_nodes("读取失败", true).is_empty());
+    });
+}
+
+#[test]
 fn settings_model_cards_discover_and_save_only_selected_models() {
     use crate::state::{ModelDiscovery, ProviderField};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -131,6 +216,30 @@ fn git_workbench_resizes_and_opens_diff_only_for_a_file() {
         let _ = session.app.update(Message::GitDiffLoaded(revision, ws, "+stale result".into()));
         assert!(node(&mut session, "git-close-diff").is_none());
         assert!(session.app.state.git.active_diff_text.is_empty());
+    });
+}
+
+#[test]
+fn db_studio_index_designer_builds_a_structured_batch() {
+    use crate::state::{DbMessage,DbStudioOp};
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut session=HeadlessSession::new(Size::new(1440.,900.),1.,Some("tiny-skia"),None,0).await.unwrap();
+        session.exec_action(HeadlessAction::State{name:"db_studio".into()}).await.unwrap();
+        for label in ["SQL 查询","sys_config · 结构","新建索引"] {
+            session.exec_action(HeadlessAction::ClickText{text:label.into(),index:0,exact:true}).await.unwrap();
+            if label=="SQL 查询" { assert!(!session.find_text_nodes("执行全部",true).is_empty()); }
+        }
+        assert!(!session.find_text_nodes("预览变更",true).is_empty());
+        for op in [DbStudioOp::Name("uk_name".into()),DbStudioOp::Flag(true),DbStudioOp::Pick("config_name".into()),DbStudioOp::AddItem,
+                   DbStudioOp::Name("ix_value".into()),DbStudioOp::Pick("config_value".into()),DbStudioOp::Pick("config_id".into())] {
+            let _=session.app.update(crate::state::Message::Db(DbMessage::Studio(op)));
+        }
+        let intent=session.app.state.db.designer.as_ref().unwrap().intent().unwrap();
+        assert_eq!(intent["indexes"][0]["unique"],true);
+        assert_eq!(intent["indexes"][1]["columns"],serde_json::json!(["config_value","config_id"]));
+        assert!(intent.get("sql").is_none());
     });
 }
 

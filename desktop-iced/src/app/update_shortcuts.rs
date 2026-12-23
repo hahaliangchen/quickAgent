@@ -184,6 +184,8 @@ impl QuickAgentApp {
         if self.state.active_dock == ActiveDock::Database
             && (self.state.db.commit.is_some()
                 || self.state.db.diagnosis_commit.is_some()
+                || self.state.db.designer.is_some()
+                || self.state.db.tab().is_some_and(|t| t.execution.review)
                 || self.state.db.quick_jump_open
                 || self.state.db.export_path.is_some()
                 || self.state.db.tab().is_some_and(|t| t.grid.editing.is_some()))

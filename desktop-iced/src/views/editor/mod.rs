@@ -12,7 +12,7 @@ mod tab_menu;
 
 pub use chrome::{
     view_breadcrumbs, view_disk_conflict_banner, view_find_replace_bar, view_goto_line_bar,
-    view_status_bar,
+    view_status_bar, view_unavailable_preview,
 };
 pub use code_menu::view_code_context_menu;
 pub use command_palette::view_command_palette_overlay as view_quick_open_overlay;

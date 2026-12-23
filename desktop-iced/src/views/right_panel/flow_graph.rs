@@ -668,6 +668,9 @@ pub fn view_flow_canvas<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
+    if let Some(task) = &app.active_task_id {
+        top_bar = top_bar.push(crate::views::event_tree::launch(task,p));
+    }
     if !turns.is_empty() {
         let mut picker = row![].spacing(4).align_y(Alignment::Center);
         for g in &turns {
@@ -679,7 +682,7 @@ pub fn view_flow_canvas<'a>(
             if let Some(archive) = archive {
                 let status_color = match archive.status.as_str() {
                     "applied" | "completed" => brand,
-                    "failed" => coral,
+                    "failed" | "interrupted" => coral,
                     "queued" | "summarizing" => ochre,
                     _ => ink4,
                 };
@@ -757,6 +760,7 @@ pub fn view_flow_canvas<'a>(
                 "queued" | "summarizing" => "处理中",
                 "completed" | "applied" => "已归档",
                 "failed" => "归档失败",
+                "interrupted" => "归档已中断",
                 "skipped" => "无需归档",
                 _ => "待归档",
             };
@@ -1272,6 +1276,7 @@ pub fn view_flow_canvas<'a>(
             "queued" | "summarizing" => ("图谱归档处理中", ochre),
             "applied" | "completed" => ("图谱已归档", brand),
             "failed" => ("图谱归档失败", coral),
+            "interrupted" => ("图谱归档已中断", coral),
             "skipped" => ("本轮无需更新图谱", ink3),
             _ => ("等待图谱归档", ink3),
         };

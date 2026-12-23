@@ -1255,8 +1255,10 @@ impl QuickAgentApp {
                             ..Default::default()
                         });
                     }
-                    Some("nes_studio" | "nes_studio_cinema") => {
+                    Some("nes_studio" | "nes_studio_cinema" | "nes_studio_netplay_host" | "nes_studio_arcade") => {
                         let cinema = shot_state == Some("nes_studio_cinema");
+                        let demo_host = shot_state == Some("nes_studio_netplay_host");
+                        let demo_arcade = shot_state == Some("nes_studio_arcade");
                         self.state.active_dock = ActiveDock::Nes;
                         let w = 240u32;
                         let h = 160u32;
@@ -1328,20 +1330,31 @@ impl QuickAgentApp {
                             NesRomEntry { name: "pokemon_emerald".into(), path: "D:/gbaRoms/Binaries/pokemon_emerald.gba".into(), system: "gba".into(), size_bytes: 16_777_216, mapper: 0, battery_backed: true, has_save: true },
                             NesRomEntry { name: "contra".into(), path: "D:/fcRoms/contra.nes".into(), system: "nes".into(), size_bytes: 131_088, mapper: 2, battery_backed: false, has_save: false },
                             NesRomEntry { name: "super_mario_bros".into(), path: "D:/fcRoms/super_mario_bros.nes".into(), system: "nes".into(), size_bytes: 40_976, mapper: 0, battery_backed: false, has_save: false },
+                            NesRomEntry { name: "拳皇 97 (kof97)".into(), path: "D:/arcadeRoms/kof97.zip".into(), system: "arcade".into(), size_bytes: 28_400_000, mapper: 0, battery_backed: false, has_save: true },
+                            NesRomEntry { name: "三国战纪·风云再起 (kovplus)".into(), path: "D:/arcadeRoms/kovplus.zip".into(), system: "arcade".into(), size_bytes: 33_500_000, mapper: 0, battery_backed: false, has_save: false },
+                            NesRomEntry { name: "恐龙快打 (dino)".into(), path: "D:/arcadeRoms/dino.zip".into(), system: "arcade".into(), size_bytes: 5_200_000, mapper: 0, battery_backed: false, has_save: false },
                         ];
                         let lower = roms.iter().map(|r| r.name.to_lowercase()).collect();
                         self.state.nes_studio = NesStudioState {
                             snapshot: NesSnapshot {
                                 loaded: true,
-                                system: "gba".into(),
+                                system: if demo_arcade { "arcade".into() } else { "gba".into() },
                                 frame_width: w,
                                 frame_height: h,
-                                rom_name: "golden-sun-the-lost-age-cn.gba".into(),
-                                rom_path: Some("D:/gbaRoms/Binaries/golden-sun-the-lost-age-cn.gba".into()),
+                                rom_name: if demo_arcade {
+                                    "拳皇 97 (kof97)".into()
+                                } else {
+                                    "golden-sun-the-lost-age-cn.gba".into()
+                                },
+                                rom_path: Some(if demo_arcade {
+                                    "D:/arcadeRoms/kof97.zip".into()
+                                } else {
+                                    "D:/gbaRoms/Binaries/golden-sun-the-lost-age-cn.gba".into()
+                                }),
                                 is_demo: false,
                                 paused: false,
                                 muted: false,
-                                filter: "pixellate".into(),
+                                filter: if demo_arcade { "xbrz4x".into() } else { "pixellate".into() },
                                 speed: 1.0,
                                 frame_count: 1420,
                                 p1_mask: NES_BTN_A,
@@ -1349,18 +1362,70 @@ impl QuickAgentApp {
                                 remote_p1_count: 0,
                                 remote_p2_count: 0,
                                 save_slots: [true, false, false, false],
-                                battery_backed: true,
+                                battery_backed: !demo_arcade,
                                 save_dir: Some("~/.quickagent/nes-saves".into()),
                                 audio_available: true,
                                 notice: None,
+                                arcade_core_available: demo_arcade,
+                                p1_facing_right: true,
+                                netplay: if demo_host {
+                                    qa_iced_kernel::NetplayStatus {
+                                        mode: "host".into(),
+                                        port: 49321,
+                                        pin: Some("4829".into()),
+                                        max_players: 4,
+                                        host_seat: 1,
+                                        addresses: vec![
+                                            qa_iced_kernel::NetplayAddress {
+                                                ip: "10.10.10.120".into(),
+                                                interface: "tunx".into(),
+                                                kind: "vpn".into(),
+                                                host_port: "10.10.10.120:49321".into(),
+                                                pad_url: "http://10.10.10.120:49321/pad?pin=4829".into(),
+                                            },
+                                            qa_iced_kernel::NetplayAddress {
+                                                ip: "10.234.252.140".into(),
+                                                interface: "wlp194s0".into(),
+                                                kind: "lan".into(),
+                                                host_port: "10.234.252.140:49321".into(),
+                                                pad_url: "http://10.234.252.140:49321/pad?pin=4829".into(),
+                                            },
+                                        ],
+                                        peers: vec![
+                                            qa_iced_kernel::NetplayPeerInfo {
+                                                peer_id: "np:1".into(),
+                                                name: "同事小王".into(),
+                                                client_kind: "desktop".into(),
+                                                seat: 2,
+                                                remote_addr: "10.10.10.118".into(),
+                                            },
+                                            qa_iced_kernel::NetplayPeerInfo {
+                                                peer_id: "np:2".into(),
+                                                name: "网页观众".into(),
+                                                client_kind: "browser".into(),
+                                                seat: 0,
+                                                remote_addr: "10.10.10.119".into(),
+                                            },
+                                        ],
+                                        connection_state: "connected".into(),
+                                        my_seat: 1,
+                                        my_peer_id: Some("host".into()),
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    Default::default()
+                                },
+                                ..NesSnapshot::default()
                             },
                             frame_handle: Some(iced::widget::image::Handle::from_rgba(w, h, rgba)),
                             library_gba_dir: Some("D:/gbaRoms/Binaries".into()),
-                            library_system_filter: "gba".into(),
+                            library_arcade_dir: Some("D:/arcadeRoms".into()),
+                            library_system_filter: if demo_arcade { "all".into() } else { "gba".into() },
                             library_roms: roms,
                             library_lower_names: lower,
                             library_open: true,
                             cinema_mode: cinema,
+                            easy_combo_mode: demo_arcade,
                             ..NesStudioState::default()
                         };
                     }

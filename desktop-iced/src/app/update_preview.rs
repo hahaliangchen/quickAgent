@@ -76,6 +76,14 @@ impl QuickAgentApp {
                 let ws = self.state.active_session_workspace();
                 let norm_path = strip_verbatim_prefix(&path).replace('\\', "/");
 
+                // A directory is not a document. Route it before extension dispatch, even
+                // when the name looks like a PDF or an image. The reveal action rechecks scope.
+                if !ws.trim().is_empty() && !norm_path.trim().is_empty()
+                    && resolve_workspace_file_within_root(&ws, &norm_path).is_ok_and(|p| p.is_dir())
+                {
+                    return self.update_editor(EditorMessage::RevealInSystemExplorer(norm_path));
+                }
+
                 // Unified React-aligned click routing:
                 // 1) Office / PDF / SQLite -> launch corresponding Studio plugin
                 // 2) Images (raster + SVG) -> display image inline + Lightbox
@@ -248,7 +256,9 @@ impl QuickAgentApp {
                 let mut loaded_path: Option<String> = None;
                 if let Some(tab) = self.state.preview_by_id_mut(&id) {
                     tab.disk_fingerprint = read_disk_fingerprint(&ws_now, &tab.path);
-                    loaded_path = Some(tab.path.clone());
+                    if !doc.binary {
+                        loaded_path = Some(tab.path.clone());
+                    }
                     let highlight_start = tab.highlight_lines.map(|(s, _)| s);
                     if active && let Some(start) = highlight_start {
                         tab.code.set_cursor(qa_editor_core::Pos::new(start.saturating_sub(1), 0));
@@ -491,49 +501,22 @@ impl QuickAgentApp {
     fn fetch_preview_tab_doc(&self, path: String) -> Task<Message> {
         let Some(tab) = self.state.active_preview_tab() else { return Task::none() };
         let id = tab.id.clone();
-        let (Some(client), Some(tid)) =
-            (self.state.client.clone(), self.state.active_task_id.clone())
-        else {
-            let ws = self.state.active_session_workspace();
-            let req_path = path.clone();
-            return Task::perform(
-                async move {
-                    let p2 = req_path.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let text = read_repo_file_text(&ws, &p2);
-                        let bytes = text.len();
-                        Ok(WorkspaceDoc {
-                            path: p2,
-                            version: String::new(),
-                            bytes,
-                            line_ending: "\n".into(),
-                            truncated: false,
-                            binary: false,
-                            editable: true,
-                            text,
-                        })
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("{e}")));
-                    (id, res)
-                },
-                |(id, r)| Message::WorkspaceDocLoaded(id, r),
-            );
-        };
-        let req_path = path.clone();
+        let workspace = self.state.active_session_workspace();
+        let session = self.state.client.clone().zip(self.state.active_task_id.clone());
         Task::perform(
             async move {
-                let p2 = req_path.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    client
-                        .read_workspace_doc(&tid, &p2)
-                        .map_err(|e| format!("{e:#}"))
+                let result = tokio::task::spawn_blocking(move || {
+                    match session {
+                        Some((client, tid)) => client.read_workspace_preview(&tid, &path),
+                        None => WorkspaceDoc::local_preview(&workspace, &path),
+                    }
+                    .map_err(|e| format!("{e:#}"))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("{e}")));
-                (id, res)
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (id, result)
             },
-            |(id, r)| Message::WorkspaceDocLoaded(id, r),
+            |(id, result)| Message::WorkspaceDocLoaded(id, result),
         )
     }
 

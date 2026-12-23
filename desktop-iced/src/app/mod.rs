@@ -7,6 +7,7 @@ mod update_chat;
 mod update_chat_actions;
 mod update_chat_send;
 mod update_chat_stream;
+mod update_event_tree;
 mod update_db;
 mod update_db_diagnosis;
 mod update_design;
@@ -223,6 +224,7 @@ impl QuickAgentApp {
     pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
         let prev_dock = self.state.active_dock;
         let task = match msg {
+            Message::EventTree(action) => self.update_event_tree(action),
             Message::Weather(action) => self.update_weather(action),
             Message::Import(message) => self.update_import(message),
             Message::SkillHub(message) => self.update_skill_hub(message),
@@ -666,6 +668,7 @@ impl QuickAgentApp {
                 | Message::CodeChatSelectTask(..)
                 | Message::CodeChatEventsLoaded { .. }
                 | Message::CodeChatEventsDelta { .. }
+                | Message::SideTreePage { .. }
                 | Message::CodeChatEditorAction(..)
                 | Message::CodeChatTogglePermMenu
                 | Message::CodeChatPickAttachment

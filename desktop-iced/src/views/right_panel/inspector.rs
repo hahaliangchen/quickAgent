@@ -6,6 +6,7 @@ use crate::markdown_view::{MarkdownMedia, render_markdown};
 use crate::state::*;
 use crate::text_cache::MacTextCache;
 use crate::theme::*;
+use crate::views::editor::view_unavailable_preview;
 use crate::views::{
     bold_font, mono_font, semibold_font, ui_font,
 };
@@ -188,7 +189,7 @@ fn view_preview<'a>(
     panel_width: f32,
 ) -> Element<'a, Message> {
     let (ink1, ink2, ink3) = (rgba(p.ink_1), rgba(p.ink_2), rgba(p.ink_3));
-    let (brand, brand_deep, coral) = (rgba(p.brand), rgba(p.brand_deep), rgba(p.coral));
+    let (brand, brand_deep) = (rgba(p.brand), rgba(p.brand_deep));
     let active_tab = app.active_preview_tab();
     let mut col = column![].spacing(8).width(Length::Fill).height(Length::Fill);
 
@@ -723,33 +724,7 @@ fn view_preview<'a>(
                 .height(Length::Fill)
                 .into()
             } else {
-                container(
-                    column![
-                        ui_icon(UiIcon::Doc, 22.0, ink3),
-                        text("本地图片不存在或无法访问")
-                            .size(13.0)
-                            .font(semibold_font())
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink1),
-                        text(tab.path.clone())
-                            .size(11.5)
-                            .font(mono_font())
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink3),
-                        text("图片可能已删除或移动。恢复到原路径后将自动显示。")
-                            .size(12.0)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink3),
-                    ]
-                    .spacing(8)
-                    .align_x(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
+                view_unavailable_preview(tab, p)
             };
             col = col.push(img_stage);
         } else if tab.loading {
@@ -765,77 +740,10 @@ fn view_preview<'a>(
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
             );
-        } else if let Some(err) = &tab.error {
-            col = col.push(
-                container(
-                    column![
-                        text("预览读取失败")
-                            .size(12.5)
-                            .font(semibold_font())
-                            .shaping(text::Shaping::Advanced)
-                            .color(coral),
-                        text(err.clone())
-                            .size(11.5)
-                            .shaping(text::Shaping::Advanced)
-                            .color(ink3),
-                    ]
-                    .spacing(6)
-                    .align_x(Alignment::Center),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .height(Length::FillPortion(7))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            );
+        } else if tab.error.is_some() || tab.doc.as_ref().is_none_or(|doc| doc.binary) {
+            col = col.push(view_unavailable_preview(tab, p));
         } else if let Some(doc) = &tab.doc {
-            if doc.binary {
-                col = col.push(
-                    container(
-                        column![
-                            ui_icon(UiIcon::Doc, 22.0, ink3),
-                            text(format!("二进制文件（{} 字节），暂不支持文本预览", doc.bytes))
-                                .size(12.0)
-                                .shaping(text::Shaping::Advanced)
-                                .color(ink3),
-                            button(
-                                row![
-                                    ui_icon(UiIcon::Download, 13.0, p.brand_ink),
-                                    text("下载文件")
-                                        .size(11.5)
-                                        .font(semibold_font())
-                                        .shaping(text::Shaping::Advanced)
-                                        .color(p.brand_ink),
-                                ]
-                                .spacing(5)
-                                .align_y(Alignment::Center),
-                            )
-                            .padding([6, 14])
-                            .style(flat_button(
-                                brand,
-                                brand_deep,
-                                p.brand_ink,
-                                capsule_cut_radius(),
-                            ))
-                            .on_press(Message::DownloadAsset(
-                                crate::kernel::DownloadAssetSource::WorkspaceFile {
-                                    workspace_root: app.active_session_workspace(),
-                                    task_id: app.active_task_id.clone(),
-                                    path: tab.path.clone(),
-                                    suggested_name: Some(workspace_basename(&tab.path)),
-                                },
-                            )),
-                        ]
-                        .spacing(8)
-                        .align_x(Alignment::Center),
-                    )
-                    .padding(16)
-                    .width(Length::Fill)
-                    .height(Length::FillPortion(7))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                );
-            } else if is_markdown_path(&tab.path) && !tab.markdown_source {
+            if is_markdown_path(&tab.path) && !tab.markdown_source {
                 let md_el = render_markdown(
                     &tab.code.text(),
                     (panel_width - 40.0).max(180.0),
