@@ -689,9 +689,9 @@ pub(super) fn view_settings_modal_card<'a>(app: &'a AppRuntime, p: Palette) -> E
                                         .spacing(4)
                                         .width(Length::Fill),
                                         column![
-                                            typo::field_label("PowerShell 7 路径（Windows pwsh.exe）", p),
+                                            typo::field_label("PowerShell 路径（优先 pwsh.exe，自动兼容 5.1）", p),
                                             container(
-                                                text_input("留空自动检测（如 pwsh.exe）", &app.settings_draft.pwsh_path)
+                                                text_input("留空自动检测（pwsh.exe / powershell.exe）", &app.settings_draft.pwsh_path)
                                                     .on_input(|v| Message::SettingsShellPathChanged(true, v))
                                                     .size(11.5)
                                                     .font(mono_font())

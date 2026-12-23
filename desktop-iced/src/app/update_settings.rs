@@ -341,15 +341,28 @@ impl QuickAgentApp {
                 let events = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            let events = client.get_task_events(&task_id).unwrap_or_default();
+                            let events = client.get_task_events_after(&task_id,None).unwrap_or_default();
                             (task_id, events)
                         })
                         .await
                         .unwrap_or_default()
                     },
-                    |(task_id, events)| Message::CodeChatEventsLoaded { task_id, events },
+                    |(task_id, page)| Message::SideTreePage { task_id, page },
                 );
                 Task::batch([load_permission, events])
+            }
+            Message::SideTreePage {task_id,page} => {
+                if self.state.code_chat.task_id.as_deref()!=Some(&task_id)
+                    || (!page.reset && page.events.last().map(|e|e.seq)<self.state.code_chat.events.tail) {
+                    return Task::none();
+                }
+                if page.reset {self.state.code_chat.reset_history();}
+                let task=self.update(Message::CodeChatEventsLoaded {task_id,events:page.events});
+                if let Some(metrics)=page.metrics {
+                    self.state.code_chat.events.restore_metrics(metrics);
+                    self.state.code_chat.cached_context=metrics.context;
+                }
+                task
             }
             Message::CodeChatEventsLoaded { task_id, events } => {
                 if self.state.code_chat.task_id.as_deref() == Some(task_id.as_str()) {

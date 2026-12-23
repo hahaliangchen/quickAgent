@@ -631,6 +631,11 @@ pub(in crate::views) fn view_target_composer<'a>(
             .align_y(Alignment::Center);
         let mut right_controls = row![].spacing(control_gap).align_y(Alignment::Center);
         // Side token usage already lives in the dock header.
+            if target == PermissionTarget::Main && !app.hero_mode
+                && let Some(task) = &app.active_task_id
+            {
+                right_controls = right_controls.push(crate::views::event_tree::launch(task,p));
+            }
         if target == PermissionTarget::Main
             && !app.hero_mode
             && app.active_task_id.is_some()

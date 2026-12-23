@@ -71,6 +71,9 @@ pub fn view_context_usage_pill<'a>(
     }
     if let Some(cost_str) = ctx.formatted_session_cost() {
         tip_parts.push(format!("会话累计费用 {cost_str}"));
+        if ctx.retired_usd > 0.0 || ctx.retired_cny > 0.0 {
+            tip_parts.push(format!("当前分支 {}（累计含回退前费用）", ctx.formatted_branch_cost().unwrap_or_else(|| "0".into())));
+        }
     }
     if let Some(latest_str) = ctx.formatted_latest_cost() {
         tip_parts.push(format!("最近一步费用 {latest_str}"));

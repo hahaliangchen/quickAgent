@@ -213,6 +213,28 @@ mod chat_history_tests {
     }
 
     #[test]
+    fn repetition_reset_is_scoped_to_the_interrupted_attempt() {
+        let ev = |seq, frame: &str, mut data: Value| {
+            data["task_node_id"] = Value::String(frame.into());
+            AgentEventItem {seq, time:0, event_type:"assistant/delta".into(), data}
+        };
+        let mut blocks = Vec::new();
+        let mut cursor = TranscriptCursor::default();
+        extend_transcript(&mut blocks, &mut cursor, &[
+            ev(1,"a",serde_json::json!({"text":"partial","reasoning":"stale"})),
+            ev(2,"b",serde_json::json!({"text":"parallel"})),
+            ev(3,"a",serde_json::json!({"reset":true,"reason":"REPETITION_LOOP","retry_attempt":2})),
+        ]);
+        assert!(matches!(&blocks[1], TranscriptBlock::Assistant { tool_progress:Some(p), .. } if p.contains("2/3")));
+        extend_transcript(&mut blocks, &mut cursor, &[ev(4,"a",serde_json::json!({"text":"fresh"}))]);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], TranscriptBlock::Assistant {text,..} if text=="parallel"));
+        assert!(matches!(&blocks[1], TranscriptBlock::Assistant {text,reasoning,tool_progress:None,..} if text=="fresh" && reasoning.is_empty()));
+        extend_transcript(&mut blocks, &mut cursor, &[ev(5,"a",serde_json::json!({"reset":true}))]);
+        assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
     fn reasoning_titles_split_across_deltas_and_in_history() {
         let first = "**Checking apiTail**";
         let second = "**Searching response handlers**";
@@ -423,6 +445,7 @@ pub fn build_transcript_blocks(events: &[AgentEventItem]) -> Vec<TranscriptBlock
 #[derive(Clone, Default)]
 pub struct TranscriptCursor {
     tool_indices: HashMap<String, usize>,
+    streams: HashMap<(u64, u64, String), usize>,
     pub(crate) turn: usize,
 }
 
@@ -464,6 +487,7 @@ pub fn extend_transcript(
         let et = ev.event_type.as_str();
         match et {
             "turn/start" => {
+                cursor.streams.clear();
                 turn = ev
                     .data
                     .get("turn")
@@ -522,6 +546,31 @@ pub fn extend_transcript(
                 }
             }
             "assistant/delta" | "assistant/reasoning" | "reasoning/delta" => {
+                let key = (
+                    ev.data["turn"].as_u64().unwrap_or(turn as u64),
+                    ev.data["step"].as_u64().unwrap_or_default(),
+                    ev.data["task_node_id"].as_str().unwrap_or_default().to_owned(),
+                );
+                if ev.data["reset"] == true {
+                    // Reset only this attempt. Concurrent frames can stream into the same chat.
+                    if let Some(index) = cursor.streams.remove(&key)
+                        && matches!(blocks.get(index), Some(TranscriptBlock::Assistant { streaming: true, .. }))
+                    {
+                        blocks.remove(index);
+                        for slot in tool_index_by_call.values_mut().chain(cursor.streams.values_mut()) {
+                            if *slot > index { *slot -= 1; }
+                        }
+                    }
+                    if let Some(attempt) = ev.data["retry_attempt"].as_u64() {
+                        let cause = if ev.data["reason"] == "REPETITION_LOOP" { "模型输出重复" } else { "连接中断" };
+                        cursor.streams.insert(key, blocks.len());
+                        blocks.push(TranscriptBlock::Assistant {
+                            seq: ev.seq, turn, text: String::new(), reasoning: String::new(), streaming: true,
+                            tool_progress: Some(format!("{cause}，正在重试当前步骤（{attempt}/3）…")), question: None,
+                        });
+                    }
+                    continue;
+                }
                 let channel_is_reasoning = et != "assistant/delta"
                     || ev.data.get("channel").and_then(|v| v.as_str()) == Some("reasoning");
                 let raw_delta = non_empty_str(ev.data.get("delta"));
@@ -552,13 +601,10 @@ pub fn extend_transcript(
                 if text_delta.is_empty() && reasoning_delta.is_empty() && progress_label.is_none() {
                     continue;
                 }
-                if let Some(TranscriptBlock::Assistant {
-                    text,
-                    reasoning,
-                    streaming,
-                    tool_progress,
-                    ..
-                }) = blocks.last_mut()
+                if let Some(index) = cursor.streams.get(&key)
+                    && let Some(TranscriptBlock::Assistant {
+                        text, reasoning, streaming, tool_progress, ..
+                    }) = blocks.get_mut(*index)
                 {
                     if *streaming {
                         if !reasoning_delta.is_empty() {
@@ -575,6 +621,7 @@ pub fn extend_transcript(
                         continue;
                     }
                 }
+                cursor.streams.insert(key, blocks.len());
                 blocks.push(TranscriptBlock::Assistant {
                     seq: ev.seq,
                     turn,

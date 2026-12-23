@@ -31,6 +31,8 @@ pub(super) struct ProjectsEnvelope {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EventsPage {
     #[serde(default)]
+    pub metrics: Option<HistoryMetrics>,
+    #[serde(default)]
     pub events: Vec<AgentEventItem>,
     #[serde(default)]
     pub reset: bool,

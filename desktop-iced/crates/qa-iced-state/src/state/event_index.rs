@@ -1,4 +1,4 @@
-use crate::kernel::AgentEventItem;
+use crate::kernel::{AgentEventItem, HistoryMetrics};
 
 /// The original event payload is only needed while projecting a batch. Keep a
 /// small fingerprint per event to detect server-side history compaction, even
@@ -11,6 +11,8 @@ pub struct EventIndex {
     pub high_water: Option<i64>,
     pub turn_start_time: Option<i64>,
     pub last_time: Option<i64>,
+    pub turn_end_time: Option<i64>,
+    pub(super) has_session_metrics: bool,
 }
 
 fn hash_event(event: &AgentEventItem) -> u64 {
@@ -25,19 +27,37 @@ impl EventIndex {
         let fingerprints = events.iter().map(hash_event).collect();
         let head = events.first().map(|event| event.seq);
         let tail = events.last().map(|event| event.seq);
-        Self {
+        let mut index = Self {
             fingerprints,
             head,
             tail,
             high_water: tail,
-            turn_start_time: events
-                .iter()
-                .rev()
-                .find(|event| matches!(event.event_type.as_str(), "turn/start" | "user/message"))
-                .or_else(|| events.first())
-                .map(|event| event.time),
-            last_time: events.last().map(|event| event.time),
+            ..Default::default()
+        };
+        for event in events {
+            index.note_time(event);
         }
+        index
+    }
+
+    fn note_time(&mut self, event: &AgentEventItem) {
+        match event.event_type.as_str() {
+            "turn/start" | "user/message" => {
+                self.turn_start_time = Some(event.time);
+                self.turn_end_time = None;
+            }
+            "turn/end" => self.turn_end_time = Some(event.time),
+            _ => {}
+        }
+        self.last_time = Some(event.time);
+    }
+
+    /// A tail window may start halfway through a long turn. Its first event is
+    /// never a substitute for the actual turn boundary.
+    pub fn restore_metrics(&mut self, metrics: HistoryMetrics) {
+        self.turn_start_time = metrics.turn_start_time;
+        self.turn_end_time = metrics.turn_end_time;
+        self.has_session_metrics = true;
     }
 
     /// Best known server sequence cursor for incremental `?after_seq=` / SSE `since=` sync.
@@ -64,12 +84,7 @@ impl EventIndex {
             }
             self.tail = Some(self.tail.map_or(event.seq, |cur| cur.max(event.seq)));
             self.high_water = Some(self.high_water.map_or(event.seq, |cur| cur.max(event.seq)));
-            if matches!(event.event_type.as_str(), "turn/start" | "user/message")
-                || self.turn_start_time.is_none()
-            {
-                self.turn_start_time = Some(event.time);
-            }
-            self.last_time = Some(event.time);
+            self.note_time(event);
         }
     }
 
@@ -91,13 +106,19 @@ impl EventIndex {
             self.tail = Some(last.seq);
             self.last_time = Some(last.time);
         }
-        if self.turn_start_time.is_none() {
-            self.turn_start_time = older
-                .iter()
-                .rev()
-                .find(|event| matches!(event.event_type.as_str(), "turn/start" | "user/message"))
-                .or_else(|| older.first())
-                .map(|event| event.time);
+        if self.turn_start_time.is_none() && !self.has_session_metrics {
+            for event in older.iter().rev() {
+                match event.event_type.as_str() {
+                    "turn/end" => {
+                        self.turn_end_time.get_or_insert(event.time);
+                    }
+                    "turn/start" | "user/message" => {
+                        self.turn_start_time = Some(event.time);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

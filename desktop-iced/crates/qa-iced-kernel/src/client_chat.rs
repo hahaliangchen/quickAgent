@@ -8,6 +8,55 @@ use std::{
     path::{Path, PathBuf},
 };
 
+impl WorkspaceDoc {
+    /// Only a complete, valid text document can be edited. Never decode an installer
+    /// or an archive lossily into a writable code buffer.
+    fn from_preview(path: String, bytes: &[u8], total: usize) -> Self {
+        let truncated = total > Self::PREVIEW_LIMIT;
+        let slice = &bytes[..bytes.len().min(Self::PREVIEW_LIMIT)];
+        let decoded = match std::str::from_utf8(slice) {
+            Ok(text) => Some(text),
+            // A valid multibyte character may straddle the preview boundary.
+            Err(e) if truncated && e.error_len().is_none() => {
+                std::str::from_utf8(&slice[..e.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        let binary = decoded.is_none() || slice.contains(&0);
+        let text = if binary { String::new() } else { decoded.unwrap_or_default().to_owned() };
+        Self {
+            path,
+            version: if bytes.len() == total { compute_doc_version(bytes) } else { String::new() },
+            bytes: total,
+            line_ending: if text.contains("\r\n") { "crlf" } else { "lf" }.into(),
+            truncated,
+            binary,
+            editable: !binary && !truncated,
+            text,
+        }
+    }
+
+    const PREVIEW_LIMIT: usize = 512 * 1024;
+
+    fn read_preview(path: String, reader: impl std::io::Read, size: Option<u64>) -> Result<Self> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        reader.take(Self::PREVIEW_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        let total = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(bytes.len());
+        ensure!(bytes.len() > Self::PREVIEW_LIMIT || bytes.len() == total, "文件读取不完整");
+        Ok(Self::from_preview(path, &bytes, total.max(bytes.len())))
+    }
+
+    pub fn local_preview(workspace: &str, path: &str) -> Result<Self> {
+        let path = path.replace('\\', "/");
+        let full = resolve_workspace_file_within_root(workspace, &path)?;
+        ensure!(full.is_file(), "文件不存在或无法访问");
+        let file = std::fs::File::open(full)?;
+        let size = file.metadata()?.len();
+        Self::read_preview(path, file, Some(size))
+    }
+}
+
 impl KernelClient {
     pub fn list_tasks(&self, limit: usize) -> Result<Vec<TaskItem>> {
         decode_list(self.bridge.list_tasks(limit)?)
@@ -188,12 +237,18 @@ impl KernelClient {
             .bridge
             .get_task_events_page(task_id, after_seq, before_seq, limit)?;
         Ok(EventsPage {
+            metrics: page.metrics,
             events: page.events.into_iter().map(decode_event).collect::<Result<_>>()?,
             reset: page.reset,
             high_water: page.high_water,
             has_more: page.has_more,
             oldest_seq: page.oldest_seq,
         })
+    }
+
+    pub fn event_tree(&self,task:&str,args:&Value)->Result<Value> {
+        self.bridge.get_task_event_tree(task,args["tree_id"].as_str().unwrap_or("session"),
+            args["snapshot_seq"].as_i64(),args["after_seq"].as_i64())
     }
 
     pub fn get_task_event(&self, task_id: &str, seq: i64) -> Result<AgentEventItem> {
@@ -760,6 +815,22 @@ impl KernelClient {
     }
 
     pub fn read_workspace_doc(&self, task_id: &str, rel_path: &str) -> Result<WorkspaceDoc> {
+        let (path, response) = self.workspace_doc_response(task_id, rel_path)?;
+        let bytes = response.bytes()?;
+        Ok(WorkspaceDoc::from_preview(path, &bytes, bytes.len()))
+    }
+
+    pub fn read_workspace_preview(&self, task_id: &str, rel_path: &str) -> Result<WorkspaceDoc> {
+        let (path, response) = self.workspace_doc_response(task_id, rel_path)?;
+        let size = response.content_length();
+        WorkspaceDoc::read_preview(path, response, size)
+    }
+
+    fn workspace_doc_response(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<(String, reqwest::blocking::Response)> {
         let id = urlencoding::encode(task_id);
         let normalized_rel = rel_path.replace('\\', "/");
         let path = urlencoding::encode(&normalized_rel);
@@ -767,36 +838,13 @@ impl KernelClient {
         let resp = self.http()?.get(&url).send()?;
         let status = resp.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                bail!("文件不存在或当前会话无法访问，请在系统文件管理器中确认位置。");
+            }
             let err_text = resp.text().unwrap_or_default();
             bail!("HTTP {status}: {err_text}");
         }
-        let bytes = resp.bytes()?;
-        let total_bytes = bytes.len();
-        const MAX_PREVIEW_BYTES: usize = 512 * 1024;
-        let truncated = total_bytes > MAX_PREVIEW_BYTES;
-        let slice = if truncated {
-            &bytes[..MAX_PREVIEW_BYTES]
-        } else {
-            &bytes[..]
-        };
-        let binary = slice.contains(&0) || std::str::from_utf8(slice).is_err();
-        let text = if binary {
-            String::new()
-        } else {
-            String::from_utf8_lossy(slice).into_owned()
-        };
-        let line_ending = if text.contains("\r\n") { "crlf" } else { "lf" }.to_owned();
-        let version = compute_doc_version(&bytes);
-        Ok(WorkspaceDoc {
-            path: normalized_rel,
-            version,
-            bytes: total_bytes,
-            line_ending,
-            truncated,
-            binary,
-            editable: !binary && !truncated,
-            text,
-        })
+        Ok((normalized_rel, resp))
     }
 
     /// Download a visual artifact image to a stable local cache path for `VisualEvidenceStrip` & `ImageLightbox`.

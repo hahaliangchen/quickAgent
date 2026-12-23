@@ -513,7 +513,9 @@ fn view_conversation_header<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, 
         .unwrap_or("");
     let turn_start_t = app.events.turn_start_time;
     let last_t = app.events.last_time;
-    let end_t = if is_running && app.client.is_some() {
+    let end_t = if let Some(end) = app.events.turn_end_time {
+        Some(end)
+    } else if is_running && app.client.is_some() {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)

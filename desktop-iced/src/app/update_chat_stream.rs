@@ -73,13 +73,13 @@ impl QuickAgentApp {
                     Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                let events = client.get_task_events(&task_id).unwrap_or_default();
+                                let events = client.get_task_events_after(&task_id, None).unwrap_or_default();
                                 (task_id, events)
                             })
                             .await
                             .unwrap_or_default()
                         },
-                        |(task_id, events)| Message::TaskEventsLoaded { task_id, events },
+                        |(task_id, page)| Message::TaskEventsPageLoaded { task_id, page },
                     )
                 } else {
                     Task::perform(
@@ -119,6 +119,7 @@ impl QuickAgentApp {
                 self.finish_task_events_load(
                     task_id,
                     EventsPage {
+                        metrics: None,
                         oldest_seq: events.first().map(|e| e.seq),
                         high_water: events.last().map(|e| e.seq),
                         events,
@@ -399,6 +400,11 @@ impl QuickAgentApp {
         }
         self.state.loading_task = false;
         self.state.loading_earlier_chat = false;
+        // A delayed initial page cannot replace a newer stream cursor or its totals.
+        if page.reset {self.state.reset_chat_history();}
+        if page.events.last().map(|event| event.seq) < self.state.events.tail {
+            return Task::none();
+        }
         self.state.chat_has_more_history = page.has_more;
         self.state.chat_oldest_seq = page
             .oldest_seq
@@ -406,6 +412,11 @@ impl QuickAgentApp {
         let refresh_blueprint = self.sync_archivist_events(&task_id, &page.events);
         self.state.reconcile_pending(&task_id, &page.events);
         self.state.apply_chat_events(page.events);
+        if let Some(metrics) = page.metrics {
+            // This snapshot includes the tail. Only future deltas are additive.
+            self.state.events.restore_metrics(metrics);
+            self.state.cached_context = metrics.context;
+        }
         self.state.events.note_high_water(page.high_water);
         self.state.sync_main_stream_cursor();
         if self.state.code_chat.open {
@@ -575,6 +586,9 @@ impl QuickAgentApp {
                 }).await.unwrap_or_default()
             },
             |(task_id, task, page)| match page {
+                    Some(page) if page.reset && page.metrics.is_some() => {
+                        Message::TaskEventsPageLoaded {task_id,page}
+                    }
                 Some(page) => Message::TaskEventsDelta {
                     task_id,
                     task,
@@ -611,6 +625,7 @@ impl QuickAgentApp {
                 .flatten()
             },
             |res| match res {
+                    Some((task_id, page)) if page.metrics.is_some() => Message::SideTreePage {task_id,page},
                 Some((task_id, page)) => Message::CodeChatEventsDelta {
                     task_id,
                     events: page.events,
@@ -627,6 +642,9 @@ impl QuickAgentApp {
         )
     }
 }
+
+#[cfg(test)]
+mod metrics_tests;
 
 #[cfg(test)]
 mod flow_switch_tests {

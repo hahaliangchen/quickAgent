@@ -90,6 +90,8 @@ pub fn merge_context_usage(
         cache_hit_rate,
         cost_cny: base.cost_cny + delta.cost_cny,
         cost_usd: base.cost_usd + delta.cost_usd,
+        retired_cny: base.retired_cny.max(delta.retired_cny),
+        retired_usd: base.retired_usd.max(delta.retired_usd),
         latest_cost: delta.latest_cost.or(base.latest_cost),
         turns_counted: base.turns_counted.saturating_add(delta.turns_counted),
     }
@@ -197,6 +199,25 @@ impl PendingUserMessage {
     }
 }
 
+#[derive(Default)]
+pub struct EventTreeState {
+    pub task: String,
+    pub generation: u64,
+    pub path: Vec<serde_json::Value>,
+    pub page: serde_json::Value,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TreeAction {
+    Open(String),
+    Go(serde_json::Value),
+    Back,
+    Refresh,
+    Loaded(u64, Result<serde_json::Value,String>),
+}
+
 pub struct AppRuntime {
     pub client: Option<Arc<KernelClient>>,
     pub connect_error: Option<String>,
@@ -299,6 +320,7 @@ pub struct AppRuntime {
     pub submitted_approvals: HashSet<ApprovalKey>,
     pub cached_plan: Vec<PlanStepItem>,
     pub cached_notes: Vec<NoteProposalItem>,
+    pub event_tree: EventTreeState,
     pub cached_context: Option<ContextUsageSummary>,
     pub cached_visuals: Vec<VisualEvidenceItem>,
     pub visual_cache_paths: HashMap<String, std::path::PathBuf>,
@@ -1319,8 +1341,13 @@ impl AppRuntime {
         }
         self.cached_notes = older_notes;
 
-        if self.cached_context.is_none() {
-            self.cached_context = extract_context_usage(&older);
+        // New page responses already include the entire session. For a legacy
+        // endpoint, merge only the strictly older events, in chronological order.
+        if !self.events.has_session_metrics && let Some(prefix) = extract_context_usage(&older) {
+            self.cached_context = Some(match self.cached_context {
+                Some(tail) => merge_context_usage(Some(prefix), tail),
+                None => prefix,
+            });
         }
         if self.cached_plan.is_empty() {
             self.cached_plan = extract_latest_plan(&older);

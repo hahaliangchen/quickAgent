@@ -876,6 +876,37 @@ fn explorer_directory(raw: &str) -> String {
     strip_verbatim_prefix(raw).replace('/', "\\")
 }
 
+/// Reveal only; never hand an installer or an executable to its default application.
+/// Run on a worker because the desktop file manager may need to start up.
+pub fn reveal_workspace_entry(workspace: &str, raw_path: &str) -> Result<()> {
+    let path = resolve_workspace_file_within_root(workspace, &raw_path.replace('\\', "/"))?;
+    if path.is_dir() {
+        return open_path_in_os(&path);
+    }
+    let parent = path.parent().filter(|dir| dir.is_dir()).context("文件所在目录不存在")?;
+    if path.is_file() && select_in_file_manager(&path).is_ok() {
+        return Ok(());
+    }
+    open_path_in_os(parent)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn select_in_file_manager(path: &std::path::Path) -> Result<()> {
+    let uri = reqwest::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("无效的文件路径"))?;
+    // dbus-send separates array items with commas, even inside file URIs.
+    let item = format!("array:string:{}", uri.as_str().replace(',', "%2C"));
+    let status = Command::new("dbus-send")
+        .args([
+            "--session", "--print-reply", "--reply-timeout=2000",
+            "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems", &item, "string:",
+        ])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status()?;
+    anyhow::ensure!(status.success(), "系统文件管理器不支持定位");
+    Ok(())
+}
+
 pub fn reveal_project(raw: &str) -> Result<()> {
     let path = project_directory(raw)?;
     anyhow::ensure!(path.is_absolute() && path.is_dir(), "项目目录不存在或无法访问");
@@ -884,19 +915,24 @@ pub fn reveal_project(raw: &str) -> Result<()> {
         if path.parent().is_none() {
             return open_path_in_os(&path);
         }
-        #[cfg(windows)]
-        let mut cmd = quickagent_bridge::platform::bg_command("explorer.exe");
-        #[cfg(windows)]
-        cmd.arg("/select,").arg(explorer_directory(&path.to_string_lossy()));
-        #[cfg(target_os = "macos")]
-        let mut cmd = Command::new("/usr/bin/open");
-        #[cfg(target_os = "macos")]
-        cmd.arg("-R").arg(&path);
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        Ok(())
+        return select_in_file_manager(&path);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     open_path_in_os(&path)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn select_in_file_manager(path: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    let mut cmd = quickagent_bridge::platform::bg_command("explorer.exe");
+    #[cfg(windows)]
+    cmd.arg("/select,").arg(explorer_directory(&path.to_string_lossy()));
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("/usr/bin/open");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-R").arg(path);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    Ok(())
 }
 
 #[test]

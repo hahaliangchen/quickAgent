@@ -25,6 +25,16 @@ impl QuickAgentApp {
         tasks_out: &mut Vec<Task<Message>>,
     ) -> bool {
         match shot_state {
+                    Some("event_tree") => {
+                        self.state.active_modal = Some(ModalKind::EventTree);
+                        self.state.event_tree.task = "demo-session".into();
+                        self.state.event_tree.page = json!({"snapshot_seq":602,
+                            "node":{"kind":"session","events":603,"usage":{"cost_usd":6.73,"input_tokens":120300}},
+                            "retired_usage":{"cost_usd":1.25},"entries":[
+                                {"kind":"turn","label":1,"status":"completed","elapsed_ms":1289000,"events":590,"usage":{"cost_usd":6.27,"input_tokens":110000}},
+                                {"kind":"turn","label":2,"status":"completed","elapsed_ms":76000,"events":13,"usage":{"cost_usd":0.46,"input_tokens":10300}}
+                            ]});
+                    }
                     Some("flow_blueprint_sky") => {
                         self.try_apply_chat_and_preview_preset(Some("flow_blueprint"), tasks_out);
                         self.state.weather.scene = crate::weather::Scene::Clear;
