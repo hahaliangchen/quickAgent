@@ -230,6 +230,8 @@ pub(super) async fn execute_virtual_call(
         json!({
             "node_id": call_id,
             "task_node_id": call_id,
+            "turn": parent_session.turn,
+            "parent_id": parent_session.task_node_id,
             "status": "running",
             "metadata": {
                 "role": "temp",
@@ -261,6 +263,8 @@ pub(super) async fn execute_virtual_call(
                 json!({
                     "node_id": call_id,
                     "task_node_id": call_id,
+                    "turn": parent_session.turn,
+                    "parent_id": parent_session.task_node_id,
                     "status": status,
                     "metadata": {"role": "temp", "caller": {"call_id": call_id}},
                     "result": result_payload,
@@ -295,6 +299,8 @@ pub(super) async fn execute_virtual_call(
                 json!({
                     "node_id": call_id,
                     "task_node_id": call_id,
+                    "turn": parent_session.turn,
+                    "parent_id": parent_session.task_node_id,
                     "status": "failed",
                     "metadata": {"role": "temp", "caller": {"call_id": call_id}},
                     "result": result_payload,
@@ -541,6 +547,7 @@ async fn run_virtual_loop(
         if child_session.cancel.is_cancelled() {
             bail!("cancelled");
         }
+        maybe_fold_virtual_doc(&child_session, &mut doc, &leaf_libs, pure_json_mode);
 
         if pure_json_mode {
             let reply = model_call::call_virtual_json_model(
@@ -934,6 +941,84 @@ fn format_single_arg_preview(value: &Value) -> String {
         }
     }
     compact_value_preview(value, 48)
+}
+
+/// Keep multi-step `@virtual` / `host.delegate` subframes within the model's
+/// `hard_limit` by shrinking inline step budget and folding old prefix segments
+/// whenever the subframe approaches the context ceiling.
+fn maybe_fold_virtual_doc(
+    child_session: &Session<'_>,
+    doc: &mut ContextDocument,
+    leaf_libs: &Libraries,
+    pure_json_mode: bool,
+) {
+    let hard = crate::context::context_window::hard_limit(
+        child_session.model,
+        child_session.input_budget,
+        crate::model::model_settings::long_context_threshold(
+            child_session.state,
+            child_session.model,
+        ),
+    );
+    let estimate_doc = |d: &ContextDocument| -> usize {
+        if pure_json_mode {
+            crate::context::context_window::estimate(&json!(d.render_conversation_messages()))
+        } else {
+            let body = model_call::build_request_body_for_doc(
+                child_session,
+                d,
+                super::prompts::VIRTUAL_LEAF_SYSTEM_PROMPT,
+                leaf_libs,
+            );
+            crate::context::context_window::estimate(&body)
+        }
+    };
+    let mut estimated = estimate_doc(doc);
+    let remaining_chars = child_session
+        .input_budget
+        .saturating_sub(estimated)
+        .saturating_mul(4);
+    doc.set_inline_budget_chars(remaining_chars);
+    if estimated < hard {
+        return;
+    }
+    let Some(turn) = doc.active_turn() else {
+        return;
+    };
+    let existing_cutoff = turn.folded_prefix.as_ref().map_or(0, |f| f.cutoff);
+    let meaningful: Vec<usize> = turn
+        .segments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seg)| {
+            (!seg.is_rejection && !seg.source.trim().is_empty()).then_some(idx)
+        })
+        .collect();
+    // Fold older subframe steps while keeping at least the latest meaningful segment.
+    let target_cutoff = meaningful
+        .iter()
+        .copied()
+        .skip(1)
+        .rfind(|&idx| idx > existing_cutoff)
+        .unwrap_or(0);
+    if target_cutoff == 0 {
+        return;
+    }
+    let manifest = json!({
+        "kind": "frozen_virtual_prefix",
+        "scope": child_session.scope,
+        "folded_steps": target_cutoff,
+        "live_vm": true,
+    })
+    .to_string();
+    if doc.fold_active_prefix(1, target_cutoff, manifest, None) {
+        estimated = estimate_doc(doc);
+        let remaining_chars = child_session
+            .input_budget
+            .saturating_sub(estimated)
+            .saturating_mul(4);
+        doc.set_inline_budget_chars(remaining_chars);
+    }
 }
 
 fn compact_value_preview(value: &Value, max_chars: usize) -> String {

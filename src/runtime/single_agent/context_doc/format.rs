@@ -1000,8 +1000,10 @@ pub(super) fn format_binding(
                 .is_some_and(|o| is_file_handle_obj(o, tracker.is_virtual_param))
         });
         if all_file_handles {
-            let mut summaries: Vec<String> = Vec::with_capacity(arr.len());
+            const MAX_HANDLE_SUMMARY_ITEMS: usize = 40;
+            let mut summaries: Vec<String> = Vec::with_capacity(arr.len().min(MAX_HANDLE_SUMMARY_ITEMS));
             let mut expanded_blocks: Vec<String> = Vec::new();
+            let mut expanded_chars = 0usize;
             for (idx, item) in arr.iter().enumerate() {
                 let p = item["path"].as_str().unwrap_or("");
                 let c = item["content"].as_str().unwrap_or("");
@@ -1013,30 +1015,43 @@ pub(super) fn format_binding(
                 };
                 match tracker.claim_file_display(p, r, h) {
                     FileDisplayState::SameStepOrDelegated => {
-                        summaries.push(base_chip);
+                        if summaries.len() < MAX_HANDLE_SUMMARY_ITEMS {
+                            summaries.push(base_chip);
+                        }
                     }
                     FileDisplayState::UnchangedInTurn { prior_step, .. } => {
-                        summaries.push(format!("{base_chip} [unchanged since step {prior_step}]"));
+                        if summaries.len() < MAX_HANDLE_SUMMARY_ITEMS {
+                            summaries.push(format!("{base_chip} [unchanged since step {prior_step}]"));
+                        }
                     }
                     FileDisplayState::Show => {
-                        summaries.push(base_chip);
+                        if summaries.len() < MAX_HANDLE_SUMMARY_ITEMS {
+                            summaries.push(base_chip);
+                        }
                         let chars = c.chars().count();
                         if chars <= INLINE_LIMIT_CHARS && tracker.take_inline_budget(chars) {
                             tracker.record_file_shown(p, r, h);
-                            expanded_blocks.push(format_comment_block(
+                            let block = format_comment_block(
                                 &format!("{name}[{idx}] (File {p:?})"),
                                 &add_line_numbers(c, 1),
-                            ));
-                        } else if chars > INLINE_LIMIT_CHARS {
+                            );
+                            expanded_chars += block.chars().count();
+                            expanded_blocks.push(block);
+                        } else if chars > INLINE_LIMIT_CHARS && expanded_chars < INLINE_LIMIT_CHARS {
                             tracker.record_file_shown(p, r, h);
-                            expanded_blocks.push(format_large_source_index(
+                            let block = format_large_source_index(
                                 &format!("{name}[{idx}].content ({p})"),
                                 c,
                                 Some(p),
-                            ));
+                            );
+                            expanded_chars += block.chars().count();
+                            expanded_blocks.push(block);
                         }
                     }
                 }
+            }
+            if arr.len() > MAX_HANDLE_SUMMARY_ITEMS {
+                summaries.push(format!("... +{} more", arr.len() - MAX_HANDLE_SUMMARY_ITEMS));
             }
             let mut out = format!(
                 "// => {name} = [Array({}) of Handles: {}]",
@@ -1060,11 +1075,19 @@ pub(super) fn format_binding(
                     .is_some_and(|s| s.contains('\n') || s.chars().count() > 200)
             });
         if has_multiline_or_long_str {
-            let mut blocks = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
+            const MAX_RENDERED_ARRAY_ITEMS: usize = 64;
+            let mut blocks = Vec::with_capacity(arr.len().min(MAX_RENDERED_ARRAY_ITEMS + 1));
+            for (idx, item) in arr.iter().take(MAX_RENDERED_ARRAY_ITEMS).enumerate() {
                 let text = item.as_str().unwrap_or("");
                 let label = format!("{name}[{idx}]");
                 blocks.push(format_progressive_string(&label, text, tracker));
+            }
+            if arr.len() > MAX_RENDERED_ARRAY_ITEMS {
+                blocks.push(format!(
+                    "// => {name}[{MAX_RENDERED_ARRAY_ITEMS}..{}] = [{} more string items omitted — slice `{name}` in JS]",
+                    arr.len(),
+                    arr.len() - MAX_RENDERED_ARRAY_ITEMS
+                ));
             }
             return blocks.join("\n");
         }
@@ -1156,8 +1179,9 @@ pub(super) fn format_binding(
                 })
         })
     {
-        let mut blocks = Vec::with_capacity(map.len());
-        for (k, v) in map {
+        const MAX_RENDERED_OBJECT_KEYS: usize = 48;
+        let mut blocks = Vec::with_capacity(map.len().min(MAX_RENDERED_OBJECT_KEYS + 1));
+        for (k, v) in map.iter().take(MAX_RENDERED_OBJECT_KEYS) {
             let field_name = format!("{name}.{k}");
             if let Some(text) = v.as_str() {
                 blocks.push(format_progressive_string(&field_name, text, tracker));
@@ -1165,19 +1189,31 @@ pub(super) fn format_binding(
                 blocks.push(format_binding(&field_name, v, tracker));
             }
         }
+        if map.len() > MAX_RENDERED_OBJECT_KEYS {
+            blocks.push(format!(
+                "// => {name} = [{} more keys omitted — inspect Object.keys({name}) in JS]",
+                map.len() - MAX_RENDERED_OBJECT_KEYS
+            ));
+        }
         return blocks.join("\n");
     }
 
     // 7. Generic Object / Primitive
     let serialized = serde_json::to_string(value).unwrap_or_default();
     let chars = serialized.chars().count();
+    const MAX_KEYS_SUMMARY: usize = 30;
     let keys_summary = value
         .as_object()
         .map(|m| {
-            m.iter()
+            let mut parts: Vec<String> = m
+                .iter()
+                .take(MAX_KEYS_SUMMARY)
                 .map(|(k, v)| format!("{k}({}c)", v.to_string().chars().count()))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .collect();
+            if m.len() > MAX_KEYS_SUMMARY {
+                parts.push(format!("... +{} more keys", m.len() - MAX_KEYS_SUMMARY));
+            }
+            parts.join(", ")
         })
         .unwrap_or_else(|| "value".into());
     let asset_part = value

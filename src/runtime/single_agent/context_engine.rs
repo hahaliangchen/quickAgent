@@ -113,6 +113,58 @@ fn blueprint_preload_status(report: &blueprint_vm::PreloadReport) -> String {
 }
 
 const WINDOW_STATE_PREFIX: &str = "gz1:";
+const MAX_INLINE_USER_TEXT_CHARS: usize = 120_000;
+const MAX_PLUGIN_JOB_OUTPUT_CHARS: usize = 32_000;
+
+/// Guard against gigantic raw pastes in `turn.user_text` (e.g. 1.5 MB logs/JSON)
+/// that cannot be folded on step 1 and would otherwise send a 500k+ token bomb.
+fn cap_oversized_user_text(root: &Path, task: &str, turn: usize, text: String) -> String {
+    let total = text.chars().count();
+    if total <= MAX_INLINE_USER_TEXT_CHARS {
+        return text;
+    }
+    let asset_id = crate::context::context_assets::register_pending(
+        root,
+        task,
+        "oversized_user_message",
+        &json!({ "turn": turn, "chars": total }),
+        &json!({ "turn": turn, "chars": total, "content": text }),
+    )
+    .ok()
+    .and_then(|r| r["asset_id"].as_str().map(str::to_owned));
+    let hint = match asset_id {
+        Some(id) => format!(
+            "oversized user input archived as asset_id={id}; inspect remaining text via session.read_asset({{ asset_id: \"{id}\", char_offset, max_chars }})"
+        ),
+        None => "oversized user input truncated to fit context safety ceiling".to_owned(),
+    };
+    context_doc::clamp_head_tail_chars(&text, MAX_INLINE_USER_TEXT_CHARS, 40_000, 16_000, &hint)
+}
+
+/// Guard against multi-megabyte async plugin completion payloads injected into history.
+fn cap_oversized_plugin_job_output(root: &Path, task: &str, seq: i64, output: &Value) -> String {
+    let rendered = format!("[Async plugin completion (seq={seq})]: {output}");
+    let total = rendered.chars().count();
+    if total <= MAX_PLUGIN_JOB_OUTPUT_CHARS {
+        return rendered;
+    }
+    let asset_id = crate::context::context_assets::register_pending(
+        root,
+        task,
+        "oversized_plugin_job_output",
+        &json!({ "seq": seq, "chars": total }),
+        output,
+    )
+    .ok()
+    .and_then(|r| r["asset_id"].as_str().map(str::to_owned));
+    let hint = match asset_id {
+        Some(id) => format!(
+            "full async plugin result archived as asset_id={id}; inspect via session.read_asset({{ asset_id: \"{id}\", char_offset, max_chars }})"
+        ),
+        None => "async plugin result truncated to fit context safety ceiling".to_owned(),
+    };
+    context_doc::clamp_head_tail_chars(&rendered, MAX_PLUGIN_JOB_OUTPUT_CHARS, 16_000, 8_000, &hint)
+}
 
 fn encode_window_state(window: &Window) -> Result<String> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -161,24 +213,23 @@ pub(crate) fn hydrate_window_state_from_events(
     if before_turn <= 1 {
         return Ok(None);
     }
-    let mut stmt = conn.prepare(
-        "SELECT kind, data FROM agent_task_events
-         WHERE task_id=?1 AND kind IN ('user/message','assistant/message')
-         ORDER BY seq ASC",
+    use crate::context::session_history::{EventQuery, load_events};
+    let rows = load_events(
+        conn,
+        task_id,
+        &EventQuery {
+            kinds: &["user/message", "assistant/message"],
+            ..Default::default()
+        },
     )?;
-    let rows = stmt
-        .query_map([task_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Ok(None);
     }
 
     let mut w = Window::default();
     let mut current_turn = 0usize;
-    for (kind, raw) in rows {
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+    for event in rows {
+        let Ok(data) = event.data() else {
             continue;
         };
         let ev_turn = data["turn"]
@@ -192,12 +243,12 @@ pub(crate) fn hydrate_window_state_from_events(
         if text.is_empty() {
             continue;
         }
-        if kind == "user/message" {
+        if event.kind == "user/message" {
             current_turn = ev_turn.max(current_turn + 1);
             if current_turn < before_turn {
                 w.context_doc.begin_turn(current_turn, text);
             }
-        } else if kind == "assistant/message" {
+        } else if event.kind == "assistant/message" {
             if w.context_doc.active_turn().is_some() {
                 w.context_doc.finish_turn(text);
             } else if let Some(last) = w.context_doc.turns.last_mut() {
@@ -277,9 +328,9 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
             w.pinned_system_prompt = Some(model_call::pinned_system_prompt(s, &libs));
         }
 
-        // Emit durable turn/start and user/message events for frontend timeline.
-        append_event(
-            s,
+    // Capture the durable identity, not a turn ordinal that rewind can reuse.
+    let tree_start_seq = append_event(
+        s,
             "turn/start",
             json!({
                 "turn": turn,
@@ -331,12 +382,19 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
         // image_artifact_id visual material and a file keeps its attachment_id with
         // read instructions, so a picture-only turn with an empty prompt still
         // reaches the model with its attachment context intact.
-        let turn_user_text =
-            crate::media::attachments::model_content(state.workspace.root(), task, turn, &prompt)?
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+        let turn_user_text = {
+            let root = state.workspace.root().to_path_buf();
+            let task_owned = task.to_owned();
+            let prompt_owned = prompt.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::media::attachments::model_content(&root, &task_owned, turn, &prompt_owned)
+            })
+            .await??
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+        };
         let turn_user_text = match model_call::workspace_blueprint_hint(s, &libs) {
             Some(hint) => format!("{turn_user_text}\n\n{hint}"),
             None => turn_user_text,
@@ -354,7 +412,15 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
         } else {
             turn_user_text
         };
-        w.context_doc.begin_turn(turn, &turn_user_text);
+        let turn_user_text = cap_oversized_user_text(state.workspace.root(), task, turn, turn_user_text);
+    let turn_user_text = match w.context_doc.recall_hint(&prompt) {
+        Some(hint) => format!("{turn_user_text}\n\n{hint}"),
+        None => turn_user_text,
+    };
+    w.context_doc.begin_turn(turn, &turn_user_text);
+    if let Some(current) = w.context_doc.active_turn_mut() {
+        current.tree_start_seq = Some(tree_start_seq);
+    }
         self.save_window(&mut w).await?;
         Ok((w, libs))
     }
@@ -548,10 +614,10 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
                 false,
             )
             .await?;
-            w.context_doc.record_interjection(
-                format!("[Async plugin completion (seq={seq})]: {output}"),
-                preceding.take(),
-            );
+            let delivery_text =
+                cap_oversized_plugin_job_output(root, s.task, seq, &output);
+            w.context_doc
+                .record_interjection(delivery_text, preceding.take());
             crate::server::plugin_jobs::complete(root, s.task, &job_id, "delivered")?;
             delivered += 1;
         }
@@ -714,7 +780,7 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
                         let mut manifest: Value =
                             serde_json::from_str(&folded.manifest).unwrap_or_else(|_| json!({}));
                         manifest["archived_before_turn"] = json!(keep_from);
-                        manifest["archived_access"] = json!("session.read_history({ turn: ... })");
+                        manifest["archived_access"] = json!("session.read_session_history({ view: 'tree' })");
                         folded.manifest = manifest.to_string();
                     }
                     level2_changed = true;
@@ -785,7 +851,7 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
                         let mut manifest: Value =
                             serde_json::from_str(&folded.manifest).unwrap_or_else(|_| json!({}));
                         manifest["archived_before_turn"] = json!(keep_from);
-                        manifest["archived_access"] = json!("session.read_history({ turn: ... })");
+                        manifest["archived_access"] = json!("session.read_session_history({ view: 'tree' })");
                         folded.manifest = manifest.to_string();
                     }
                     changed = true;

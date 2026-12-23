@@ -8,6 +8,8 @@
 //!   shell tool so reasoning models get a deterministic native `tool_calls` stop
 //!   signal and separate commentary text cleanly from executable JS.
 
+mod recovery;
+
 use super::{Session, Window};
 use crate::runtime::agent_program::{declarations, libraries::Libraries};
 use crate::server::agent_service;
@@ -1113,6 +1115,43 @@ fn build_pure_json_virtual_request_body(
     body
 }
 
+/// Hard pre-flight token ceiling to prevent runaway / unfoldable single requests
+/// (e.g. 700k+ token bombs) or accidental >2x pricing-cliff overruns from ever
+/// reaching upstream billing endpoints.
+pub(super) fn preflight_request_token_ceiling(s: &Session<'_>) -> usize {
+    let configured_cliff =
+        crate::model::model_settings::long_context_threshold(s.state, s.model);
+    let budget_ceiling = s.input_budget.max(4_096);
+    match crate::context::context_window::configured_pricing_cliff(s.model, configured_cliff) {
+        Some(cliff) => (cliff.saturating_mul(95) / 100).min(budget_ceiling),
+        None => budget_ceiling,
+    }
+}
+
+fn largest_request_item_summary(body: &Value) -> String {
+    let items = body
+        .get("input")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("messages").and_then(Value::as_array));
+    let Some(items) = items else {
+        return "unknown payload".to_owned();
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let role = item
+                .get("role")
+                .or_else(|| item.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("item");
+            (idx, role, crate::context::context_window::estimate(item))
+        })
+        .max_by_key(|(_, _, tok)| *tok)
+        .map(|(idx, role, tok)| format!("item[{idx}] ({role}, ~{tok} tok)"))
+        .unwrap_or_else(|| "empty items".to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_model_request(
     s: &Session<'_>,
@@ -1124,39 +1163,67 @@ async fn send_model_request(
     mut calibration: Option<&mut crate::context::context_window::TokenCalibration>,
     mut turn_state: Option<&mut Option<String>>,
 ) -> Result<ModelReply> {
-    let trace = crate::context::request_context::record(
-        s.state.workspace.root(),
-        s.task,
-        json!({
-            "actor": actor,
-            "stage": "execution",
-            "turn": s.turn,
-            "step": step,
-            "nodeId": node,
-            "request_id": s.turn,
-            "context_scope": s.scope,
-        }),
-        &body,
-    )
-    .await
-    .context("Cannot persist model input; request was not sent")?;
+    let mut body = body;
+    let record_input = async |body: &Value, attempt: u32, calibration: Option<&crate::context::context_window::TokenCalibration>| {
+        let route_key = format!("{}/{}", s.state.provider_name, s.model);
+        let estimated_preflight = calibration
+            .map(|cal| cal.estimate(body, &route_key))
+            .unwrap_or_else(|| crate::context::context_window::estimate(body));
+        let ceiling = preflight_request_token_ceiling(s);
+        if estimated_preflight > ceiling {
+            let largest = largest_request_item_summary(body);
+            tracing::warn!(
+                task = s.task,
+                scope = %s.scope,
+                model = %s.model,
+                estimated_preflight,
+                ceiling,
+                largest = %largest,
+                "blocked oversized outbound model request before HTTP send"
+            );
+            anyhow::bail!(
+                "PREFLIGHT_CONTEXT_LENGTH_EXCEEDED: estimated request context length (~{estimated_preflight} tokens, largest {largest}) exceeds local safety ceiling ({ceiling} tokens) for model `{}`; request was blocked locally before billing.",
+                s.model
+            );
+        }
 
-    if actor == "agent" {
-        let estimated_input = crate::context::context_window::estimate(&body);
-        let _ = super::append_event(
-            s,
-            "context/usage",
+        let trace = crate::context::request_context::record(
+            s.state.workspace.root(),
+            s.task,
             json!({
                 "actor": actor,
+                "stage": "execution",
                 "turn": s.turn,
                 "step": step,
-                "estimated_input_tokens": estimated_input,
-                "input_budget": s.input_budget,
+                "attempt": attempt,
+                "nodeId": node,
+                "request_id": s.turn,
+                "context_scope": s.scope,
             }),
-            false,
+            body,
         )
-        .await;
-    }
+        .await
+        .context("Cannot persist model input; request was not sent")?;
+
+        if actor == "agent" {
+            let estimated_input = crate::context::context_window::estimate(body);
+            let _ = super::append_event(
+                s,
+                "context/usage",
+                json!({
+                    "actor": actor,
+                    "turn": s.turn,
+                    "step": step,
+                    "estimated_input_tokens": estimated_input,
+                    "input_budget": s.input_budget,
+                }),
+                false,
+            )
+            .await;
+        }
+        Ok::<_, anyhow::Error>(trace)
+    };
+    let mut trace = record_input(&body, 1, calibration.as_deref()).await?;
 
     let mut attempt = 1u32;
     loop {
@@ -1244,6 +1311,7 @@ async fn send_model_request(
             .watch(pending, s.cancel, call_model_timeout_policy())
             .await;
 
+        drop(_permit);
         match attempt_res {
             Ok((message, stats, received_turn_state)) => {
                 if let (Some(slot), Some(next_ts)) = (turn_state.as_deref_mut(), received_turn_state) {
@@ -1284,38 +1352,39 @@ async fn send_model_request(
                 });
             }
             Err(error) => {
-                let retry_after_output =
-                    diagnostics.output_started() && retryable_stream_transport_error(&error);
-                if attempt >= 3
-                    || s.cancel.is_cancelled()
-                    || non_retryable_client_http_error(&error)
-                    || (diagnostics.output_started() && !retry_after_output)
-                {
-                    let status = if s.cancel.is_cancelled() {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    };
-                    diagnostics.finish(status, Some(&error));
-                    return Err(error);
-                }
-                diagnostics.finish("retrying", Some(&error));
-                if retry_after_output {
+                let repeating = crate::model::model_stream::stream_error_code(&error) == Some("REPETITION_LOOP");
+                let reset = repeating || (diagnostics.output_started() && retryable_stream_transport_error(&error));
+                let cancelled = s.cancel.is_cancelled();
+                let retry = attempt < 3 && !cancelled && !non_retryable_client_http_error(&error)
+                    && (reset || !diagnostics.output_started());
+                let status = if cancelled { "cancelled" } else if retry { "retrying" } else { "failed" };
+                diagnostics.finish(status, Some(&error));
+                if reset && !cancelled {
                     super::append_event(
                         s,
                         "assistant/delta",
                         json!({
-                            "turn": s.turn,
-                            "step": step,
-                            "task_node_id": frame,
-                            "text": "",
-                            "reasoning": "",
-                            "tool_progress": [],
-                            "reset": true,
+                            "turn": s.turn, "step": step, "task_node_id": frame,
+                            "text": "", "reasoning": "", "tool_progress": [], "reset": true,
+                            "retry_attempt": retry.then_some(attempt + 1),
+                            "reason": repeating.then_some("REPETITION_LOOP"),
                         }),
                         false,
-                    )
-                    .await?;
+                    ).await?;
+                }
+                if !retry {
+                    if repeating && !cancelled {
+                        return Err(error.context("REPETITION_LOOP：当前步骤已达 3 次请求上限，异常输出未执行。请切换模型或发送“继续”，先核对已完成的操作。"));
+                    }
+                    return Err(error);
+                }
+                if repeating {
+                    let trimmed = recovery::prepare(&mut body, attempt == 2);
+                    trace = record_input(&body, attempt + 1, calibration.as_deref()).await?;
+                    let _ = super::append_event(s, "model/retry", json!({
+                        "turn":s.turn, "step":step, "task_node_id":frame, "actor":actor,
+                        "reason":"REPETITION_LOOP", "attempt":attempt+1, "trimmed_results":trimmed,
+                    }), false).await;
                 }
                 let delay = diagnostics
                     .retry_after()
@@ -1374,7 +1443,7 @@ mod tests {
 
     #[test]
     fn ui_self_review_is_bounded_and_local_images_register_directly() {
-        assert!(V2_SYSTEM_PROMPT.contains("UI visual self-review stops after two rounds"));
+        assert!(V2_SYSTEM_PROMPT.contains("stop after two review rounds"));
         assert!(V2_SYSTEM_PROMPT.contains("vision.register_image({ path })"));
         assert!(V2_SYSTEM_PROMPT.contains("io.delete"));
         assert!(V2_SYSTEM_PROMPT.contains("Reserve `process.exec_command` for project builds, tests, and CLI diagnostics"));
@@ -2302,5 +2371,95 @@ mod tests {
             jpg_bytes.len(),
             large_png.len()
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_gate_blocks_oversized_request_locally_without_http_call() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "data: [DONE]\n\n"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ws = std::env::temp_dir().join(format!(
+            "qa-preflight-gate-{}",
+            crate::server::agent_service::uuid_like()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut state = crate::server::agent_service::tests::test_state(&ws, addr);
+        state.provider_name = "subapi".into();
+        state.provider_url = format!("http://{addr}/v1");
+        state.provider_routes.insert(
+            "subapi".into(),
+            crate::server::agent_service::AgentProviderRoute {
+                responses: true,
+                messages: false,
+                gemini: false,
+                messages_capabilities: Default::default(),
+                url: format!("http://{addr}/v1"),
+                api_key: "k".into(),
+                models: std::collections::HashMap::from([(
+                    "gpt-6.3-astra".into(),
+                    "gpt-6.3-astra".into(),
+                )]),
+                max_output_tokens: Default::default(),
+                context_windows: Default::default(),
+                long_context_thresholds: Default::default(),
+                model_costs: Default::default(),
+            },
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let session = Session {
+            agent_id: None,
+            task_node_id: None,
+            plugin: None,
+            state: &state,
+            task: "preflight-bomb",
+            model: "gpt-6.3-astra",
+            turn: 1,
+            cancel: &cancel,
+            ban_execution: false,
+            scope: "main".into(),
+            parent: None,
+            input_budget: 272_000,
+        };
+        assert_eq!(
+            preflight_request_token_ceiling(&session),
+            258_400,
+            "gpt-6.3-astra ceiling must stay strictly below 272k 2x pricing cliff"
+        );
+        let libs = Libraries::new();
+        let mut window = Window {
+            pinned_system_prompt: Some(pinned_system_prompt(&session, &libs)),
+            ..Default::default()
+        };
+        // Simulate a 700k+ token bomb (~2.1M ASCII chars) that bypassed earlier layers.
+        window.context_doc.begin_turn(1, "A".repeat(2_100_000));
+
+        let err = match call_model(&session, &mut window, &libs, 1).await {
+            Err(err) => err,
+            Ok(_) => panic!("700k+ token bomb must be blocked locally before HTTP send"),
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("PREFLIGHT_CONTEXT_LENGTH_EXCEEDED"), "{msg}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "upstream HTTP endpoint must receive ZERO requests when preflight gate trips"
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

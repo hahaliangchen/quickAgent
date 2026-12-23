@@ -58,13 +58,13 @@ pub(crate) fn read_bash_path(config_path: &Path) -> Result<Option<PathBuf>> {
     Ok(read_settings(config_path)?.bash_path)
 }
 
-/// Empty input clears the override. Windows explicitly probes PowerShell's major.
+/// Empty input clears the override. Windows probes PowerShell 7+ or 5.1+.
 pub(crate) fn validate_pwsh_path(raw: &str) -> Result<Option<PathBuf>> {
     if raw.trim().is_empty() {
         return Ok(None);
     }
     let path = Path::new(raw.trim());
-    ensure!(path.is_absolute(), "PowerShell 7 path must be absolute");
+    ensure!(path.is_absolute(), "PowerShell path must be absolute");
     #[cfg(windows)]
     {
         detect_shell(Some(path), false)?;
@@ -402,6 +402,86 @@ fn candidate_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
 }
 
+#[cfg(any(windows, test))]
+fn is_legacy_windows_powershell(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let file_name = stripped
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(file_name.as_str(), "powershell.exe" | "powershell")
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_path_entries(raw: &OsString) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let raw_entries: Vec<String> = env::split_paths(raw)
+        .map(|p| p.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    #[cfg(not(windows))]
+    let raw_entries: Vec<String> = raw
+        .to_string_lossy()
+        .split(';')
+        .map(str::to_owned)
+        .collect();
+    raw_entries
+        .into_iter()
+        .map(|entry| entry.trim().trim_matches('"').to_owned())
+        .filter(|entry| {
+            let b = entry.as_bytes();
+            (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+                || entry.starts_with(r"\\")
+        })
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn windows_default_candidate_paths(
+    read_env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    fn join_win(base: &Path, rel: &str) -> PathBuf {
+        let mut s = base.to_string_lossy().into_owned();
+        while s.ends_with(['\\', '/']) {
+            s.pop();
+        }
+        s.push('\\');
+        s.push_str(rel);
+        PathBuf::from(s)
+    }
+
+    let mut paths = Vec::new();
+    // 1. Prefer PowerShell 7+ (`pwsh.exe`) across standard install locations & PATH.
+    let program_files = PathBuf::from(
+        read_env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()),
+    );
+    paths.push(join_win(&program_files, r"PowerShell\7\pwsh.exe"));
+    let path_dirs: Vec<PathBuf> = read_env("PATH")
+        .map(|path| split_windows_path_entries(&path))
+        .unwrap_or_default();
+    for directory in &path_dirs {
+        paths.push(join_win(directory, "pwsh.exe"));
+    }
+    if let Some(local) = read_env("LOCALAPPDATA") {
+        // Installation can add this alias without changing this process's PATH.
+        paths.push(join_win(Path::new(&local), r"Microsoft\WindowsApps\pwsh.exe"));
+    }
+    // 2. Fallback to built-in Windows PowerShell 5.1 (`powershell.exe`) when pwsh 7+ is absent.
+    let system_root = PathBuf::from(
+        read_env("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+    );
+    paths.push(join_win(
+        &system_root,
+        r"System32\WindowsPowerShell\v1.0\powershell.exe",
+    ));
+    for directory in &path_dirs {
+        paths.push(join_win(directory, "powershell.exe"));
+    }
+    paths
+}
+
 fn candidate_paths(
     configured: Option<&Path>,
     read_env: impl Fn(&str) -> Option<OsString>,
@@ -414,18 +494,16 @@ fn candidate_paths(
     let explicit = configured
         .map(Path::to_path_buf)
         .or_else(|| read_env(override_name).map(PathBuf::from));
-    let paths = if let Some(explicit) = explicit {
-        vec![explicit]
-    } else {
-        let mut paths = Vec::new();
-        #[cfg(windows)]
-        paths.push(
-            PathBuf::from(read_env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
-                .join("PowerShell/7/pwsh.exe"),
-        );
-        #[cfg(not(windows))]
-        paths.push(PathBuf::from("/bin/bash"));
-        let name = if cfg!(windows) { "pwsh.exe" } else { "bash" };
+    if let Some(explicit) = explicit {
+        return vec![explicit];
+    }
+    #[cfg(windows)]
+    {
+        windows_default_candidate_paths(read_env)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut paths = vec![PathBuf::from("/bin/bash")];
         if let Some(path) = read_env("PATH") {
             for directory in env::split_paths(&path) {
                 let directory = PathBuf::from(
@@ -436,18 +514,12 @@ fn candidate_paths(
                         .trim_matches('"'),
                 );
                 if directory.is_absolute() {
-                    paths.push(directory.join(name));
+                    paths.push(directory.join("bash"));
                 }
             }
         }
-        #[cfg(windows)]
-        if let Some(local) = read_env("LOCALAPPDATA") {
-            // Installation can add this alias without changing this process's PATH.
-            paths.push(PathBuf::from(local).join("Microsoft/WindowsApps/pwsh.exe"));
-        }
         paths
-    };
-    paths
+    }
 }
 
 fn candidates(configured: Option<&Path>) -> Vec<Candidate> {
@@ -527,11 +599,31 @@ fn probe_candidates(candidates: &[Candidate]) -> Result<DetectedShell> {
         }
     }
     let guidance = if cfg!(windows) {
-        "PowerShell 7+ is required. Install PowerShell from Microsoft Store, select pwsh.exe in Settings, or set GROW_PWSH_PATH. Windows PowerShell 5.1 is unsupported."
+        "PowerShell 7+ (pwsh.exe) or Windows PowerShell 5.1 (powershell.exe) is required. Install PowerShell from Microsoft Store, select pwsh.exe / powershell.exe in Settings, or set GROW_PWSH_PATH."
     } else {
         "Bash is missing. Install bash, choose its absolute path in Settings, or set GROW_BASH_PATH."
     };
     anyhow::bail!("{guidance} {}", errors.join("; "))
+}
+
+#[cfg(any(windows, test))]
+fn validate_supported_pwsh_version(ver: &str) -> Result<String> {
+    let trimmed = ver.trim();
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .unwrap_or("")
+        .parse::<u32>()
+        .context("PowerShell returned an invalid major version")?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    ensure!(
+        major >= 7 || (major == 5 && minor >= 1),
+        "PowerShell {trimmed} is unsupported; PowerShell 7+ or Windows PowerShell 5.1+ is required"
+    );
+    Ok(trimmed.to_owned())
 }
 
 #[cfg(any(windows, test))]
@@ -547,54 +639,33 @@ fn parse_pwsh_version(stdout: &[u8]) -> Result<String> {
         .first()
         .copied()
         .context("PowerShell returned empty version output")?;
-    // Support both `pwsh --version` ("PowerShell 7.4.6") and legacy two-line ("7\n7.6.5") output.
+    // Support `pwsh --version` ("PowerShell 7.4.6"), single-line `5.1.22621.4391`,
+    // and legacy two-line ("7\n7.6.5" / "5\n5.1.0") output.
     if let Some(rest) = first
         .strip_prefix("PowerShell")
         .or_else(|| first.strip_prefix("powershell"))
     {
-        let ver = rest.trim();
-        let major = ver
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .parse::<u32>()
-            .context("PowerShell returned an invalid major version")?;
-        ensure!(
-            major >= 7,
-            "PowerShell {major} is unsupported; PowerShell 7+ is required (no 5.1 fallback)"
-        );
-        return Ok(ver.to_owned());
+        return validate_supported_pwsh_version(rest);
     }
-    let major = first
+    if first.contains('.') {
+        return validate_supported_pwsh_version(first);
+    }
+    let _major = first
         .parse::<u32>()
         .context("PowerShell returned an invalid major version")?;
-    ensure!(
-        major >= 7,
-        "PowerShell {major} is unsupported; PowerShell 7+ is required (no 5.1 fallback)"
-    );
-    Ok(lines
-        .get(1)
-        .copied()
-        .unwrap_or_else(|| text.trim())
-        .to_owned())
+    let full = lines.get(1).copied().unwrap_or(first);
+    validate_supported_pwsh_version(full)
 }
 
 #[cfg(windows)]
-fn probe_pwsh(path: &Path) -> Result<String> {
+fn run_pwsh_probe_args(path: &Path, args: &[&str]) -> Result<String> {
     use std::{
         io::Read,
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
-    ensure!(
-        path.is_absolute() && candidate_exists(path),
-        "PowerShell 7 path must be an absolute executable path: {}",
-        path.display()
-    );
-    // Use `--version` instead of `-Command "$PSVersionTable..."` so startup detection
-    // never executes an inline PowerShell script (avoids AV/AMSI noise).
     let mut child = Command::new(path)
-        .arg("--version")
+        .args(args)
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -631,6 +702,44 @@ fn probe_pwsh(path: &Path) -> Result<String> {
         "PowerShell version check exited unsuccessfully"
     );
     parse_pwsh_version(&bytes)
+}
+
+#[cfg(windows)]
+fn probe_pwsh(path: &Path) -> Result<String> {
+    ensure!(
+        path.is_absolute() && candidate_exists(path),
+        "PowerShell path must be an absolute executable path: {}",
+        path.display()
+    );
+    // Windows PowerShell 5.1 (`powershell.exe`) does not support `--version`.
+    if is_legacy_windows_powershell(path) {
+        return run_pwsh_probe_args(
+            path,
+            &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$PSVersionTable.PSVersion.ToString()",
+            ],
+        );
+    }
+    // For PowerShell 7+ (`pwsh.exe`), prefer `--version` so startup detection never
+    // executes an inline PowerShell script (avoids AV/AMSI noise).
+    match run_pwsh_probe_args(path, &["--version"]) {
+        Ok(ver) => Ok(ver),
+        Err(first_err) => run_pwsh_probe_args(
+            path,
+            &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$PSVersionTable.PSVersion.ToString()",
+            ],
+        )
+        .map_err(|_| first_err),
+    }
 }
 
 pub const INSTALL_COMMAND: &str = "winget install --id 9MZ1SNWT0N5D --source msstore --accept-source-agreements --accept-package-agreements --disable-interactivity";
@@ -937,13 +1046,13 @@ mod tests {
         assert_eq!(selected, [manual]);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn automatic_candidates_use_program_files_path_then_store_without_legacy_shell() {
-        let paths = candidate_paths(None, |key| match key {
+    fn windows_candidates_prefer_pwsh7_then_fallback_to_powershell_51() {
+        let paths = windows_default_candidate_paths(|key| match key {
             "ProgramFiles" => Some(r"C:\Program Files".into()),
             "PATH" => Some(r#""D:\quoted shell";E:\tools;;relative"#.into()),
             "LOCALAPPDATA" => Some(r"C:\Users\test\AppData\Local".into()),
+            "SystemRoot" => Some(r"C:\Windows".into()),
             _ => None,
         });
         assert_eq!(
@@ -953,8 +1062,27 @@ mod tests {
                 PathBuf::from(r"D:\quoted shell\pwsh.exe"),
                 PathBuf::from(r"E:\tools\pwsh.exe"),
                 PathBuf::from(r"C:\Users\test\AppData\Local\Microsoft\WindowsApps\pwsh.exe"),
+                PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                PathBuf::from(r"D:\quoted shell\powershell.exe"),
+                PathBuf::from(r"E:\tools\powershell.exe"),
             ]
         );
+    }
+
+    #[test]
+    fn legacy_powershell_detection_handles_windows_paths_and_verbatim_prefix() {
+        assert!(is_legacy_windows_powershell(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        )));
+        assert!(is_legacy_windows_powershell(Path::new(
+            r"\\?\C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE"
+        )));
+        assert!(is_legacy_windows_powershell(Path::new(
+            "c:/windows/system32/windowspowershell/v1.0/powershell.exe"
+        )));
+        assert!(!is_legacy_windows_powershell(Path::new(
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        )));
     }
 
     #[test]
@@ -1016,10 +1144,19 @@ mod tests {
     }
 
     #[test]
-    fn version_check_rejects_legacy_and_invalid_output() {
-        assert!(parse_pwsh_version(b"5\r\n5.1.0\r\n").is_err());
-        assert!(parse_pwsh_version(b"PowerShell 5.1.19041\r\n").is_err());
+    fn version_check_accepts_pwsh7_and_windows_51_and_rejects_older_or_invalid() {
+        assert!(parse_pwsh_version(b"5\r\n5.0.10586\r\n").is_err());
+        assert!(parse_pwsh_version(b"PowerShell 4.0\r\n").is_err());
         assert!(parse_pwsh_version(b"not a version").is_err());
+        assert_eq!(parse_pwsh_version(b"5\r\n5.1.0\r\n").unwrap(), "5.1.0");
+        assert_eq!(
+            parse_pwsh_version(b"5.1.22621.4391\r\n").unwrap(),
+            "5.1.22621.4391"
+        );
+        assert_eq!(
+            parse_pwsh_version(b"PowerShell 5.1.19041\r\n").unwrap(),
+            "5.1.19041"
+        );
         assert_eq!(parse_pwsh_version(b"7\r\n7.6.5\r\n").unwrap(), "7.6.5");
         assert_eq!(
             parse_pwsh_version(b"PowerShell 7.4.6\r\n").unwrap(),

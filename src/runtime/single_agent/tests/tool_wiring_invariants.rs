@@ -167,7 +167,7 @@ fn new_tool_contracts_cover_cross_layer_wiring() {
     let (_dir, _runtime, workspace, catalog) = catalog();
     let defs = agent_service::local_tools(&workspace, Some(&catalog), false);
     let libs = libraries::builtin();
-    let prompt = include_str!("../model_call.rs");
+    let prompt = include_str!("../prompts.rs");
     let visuals = include_str!("../../../../frontend/src/components/toolVisuals.tsx");
     let summary = include_str!("../../../../frontend/src/components/toolSummary.ts");
     let tools = [

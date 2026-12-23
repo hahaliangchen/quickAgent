@@ -180,6 +180,7 @@ impl AgentServices {
 
     pub(crate) fn start_maintenance(&self, stop: &tokio_util::sync::CancellationToken) {
         if let Some(lock) = &self.service_lock {
+            crate::server::builtin_plugins::blueprint::archivist::recovery::resume(self.agent.clone());
             crate::server::agent_service::schedule_terminal_maintenance(
                 self.agent.workspace.root().to_path_buf(), lock.clone(), stop.clone(),
             );
@@ -320,6 +321,7 @@ impl AgentServices {
                 "/agent/tasks/{task_id}/events",
                 get(crate::server::agent_service::get_events),
             )
+                .route("/agent/tasks/{task_id}/event-tree", get(crate::context::session_history::tree::route::get))
             .route("/agent/tasks/{task_id}/events/{seq}", get(crate::server::agent_service::get_event))
             .route(
                 "/agent/tasks/{task_id}/changes/{turn}",

@@ -795,6 +795,35 @@
         Ok(())
     }
 
+    #[tokio::test]
+    async fn copied_large_file_succeeds_without_storing_undo_snapshot_bytes() -> Result<()> {
+        let (root, mut state) = shell_state()?;
+        state.permission_mode = crate::server::agent_service::PermissionMode::FullAccess;
+        let conn = connection(&root)?;
+        conn.execute("INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('copy-large','','fake','completed',0,0)", [])?;
+        let large_len = FILE_LIMIT + 1;
+        fs::write(root.join("big.rom"), vec![0xABu8; large_len as usize])?;
+        let args = json!({"from":"big.rom","to":"copied/big.rom","recursive":false,"overwrite":false,"create_parent_dirs":true});
+        let cancel = CancellationToken::new();
+        let _guard = mutation_guard(&root, "copy_path", &args, &cancel).await?;
+        let output = execute_tracked(state.clone(), state.workspace.clone(), "copy-large".into(), 1, "copy_path".into(), args, cancel).await?;
+        drop(_guard);
+        assert_eq!(output["files_copied"], 1);
+        assert_eq!(output["bytes_copied"], large_len);
+        assert_eq!(fs::metadata(root.join("copied/big.rom"))?.len(), large_len);
+        let turn_summary = summary(&root, "copy-large", 1)?;
+        assert_eq!(turn_summary["files"][0]["path"], "copied/big.rom");
+        assert_eq!(turn_summary["files"][0]["unavailable"], true);
+        let stored_after: Option<Vec<u8>> = conn.query_row(
+            "SELECT after_bytes FROM agent_file_changes WHERE task_id='copy-large' AND turn=1 AND path='copied/big.rom'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(stored_after.is_none(), "large copied file must not store raw bytes in undo snapshot");
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
 
     #[test]
     fn ledger_schema_migrates_legacy_workspace_primary_key_without_dropping_intervals() -> Result<()> {

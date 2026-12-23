@@ -13,6 +13,7 @@
 
 mod format;
 mod indexers;
+mod recall;
 
 pub use format::{InlineVisualPreview, SegmentContextHints};
 pub(super) use format::{
@@ -34,6 +35,37 @@ pub const INLINE_LIMIT_CHARS: usize = 65_536;
 
 /// Alias for `INLINE_LIMIT_CHARS` used by `tool_proxy` for automatic durable asset archiving.
 pub const PEEK_FULL_LIMIT_CHARS: usize = INLINE_LIMIT_CHARS;
+
+/// Absolute hard ceiling on a single `tool` message rendered from one `run_js` step,
+/// preventing multi-binding/index fan-out from ever escaping the 64KB step budget.
+pub(super) const MAX_TOOL_OUTPUT_CHARS: usize = 72_000;
+
+/// Absolute hard ceiling on the rendered `@virtual` / `host.delegate` header text.
+/// All bound parameters and captures remain live in child JS VM memory even if truncated here.
+pub(super) const MAX_VIRTUAL_HEADER_CHARS: usize = 72_000;
+
+/// UTF-8 scalar-safe head+tail truncation helper for oversized context blocks.
+pub(super) fn clamp_head_tail_chars(
+    text: &str,
+    max_chars: usize,
+    head_chars: usize,
+    tail_chars: usize,
+    hint: &str,
+) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let keep_head = head_chars.min(max_chars.saturating_sub(tail_chars));
+    let keep_tail = tail_chars.min(total.saturating_sub(keep_head));
+    let head: String = text.chars().take(keep_head).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(keep_tail))
+        .collect();
+    let omitted = total.saturating_sub(keep_head + keep_tail);
+    format!("{head}\n\n... [truncated {omitted} chars (total {total} chars) — {hint}] ...\n\n{tail}")
+}
 
 /// Clamp one tool receipt to a quarter of the remaining input budget. Keeping
 /// this calculation in the document module makes all receipt producers use the
@@ -92,6 +124,8 @@ pub struct ShownFileHandle {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnDoc {
     pub turn: usize,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub tree_start_seq: Option<i64>,
     pub user_text: String,
     /// Optional header replacing `// === USER GOAL === ... async function executeTask() {`
     /// when this document represents an isolated `@virtual` child frame.
@@ -199,6 +233,7 @@ impl ContextDocument {
         self.turns.retain(|t| t.turn < turn);
         self.turns.push(TurnDoc {
             turn,
+            tree_start_seq: None,
             user_text: user_text.into(),
             virtual_header: None,
             segments: Vec::new(),
@@ -268,8 +303,17 @@ impl ContextDocument {
             }
         }
 
+        let header = clamp_head_tail_chars(
+            &header,
+            MAX_VIRTUAL_HEADER_CHARS,
+            52_000,
+            16_000,
+            "virtual frame header capped; full bound parameters and captures remain live in JS VM memory — inspect via JS .slice()/.grep()/Object.keys()",
+        );
+
         self.turns.push(TurnDoc {
             turn: 1,
+            tree_start_seq: None,
             user_text: contract.to_owned(),
             virtual_header: Some(header),
             segments: Vec::new(),
@@ -632,7 +676,7 @@ impl ContextDocument {
         let (assistant_message, tool_call_id) = fold_message(turn, turn_number);
         turn.folded = Some(FoldedTurn {
             code,
-            manifest: manifest.into(),
+            manifest: recall::manifest(manifest.into(),turn),
             code_asset_id,
             assistant_message,
             tool_call_id,
@@ -719,7 +763,7 @@ impl ContextDocument {
         turn.folded_prefix = Some(FoldedPrefix {
             cutoff,
             code,
-            manifest: manifest.into(),
+            manifest: recall::manifest(manifest.into(),turn),
             code_asset_id,
             assistant_message,
             tool_call_id,
@@ -755,6 +799,10 @@ impl ContextDocument {
             let active = turn.assistant_reply.is_none();
             let opening_user = match &turn.virtual_header {
                 Some(vh) => vh.clone(),
+                None if out.is_empty() && turn.tree_start_seq.is_some()
+                    && self.active_start_turn.is_some_and(|s| s > 1) => {
+                    format!("{}\n\n{}",self.archive_index(turn.turn),turn.user_text)
+                }
                 None => turn.user_text.clone(),
             };
             out.push(json!({"role": "user", "content": opening_user}));
@@ -1049,7 +1097,14 @@ fn format_tool_output(seg: &TraceSegment) -> String {
     if parts.is_empty() {
         "(ok)".to_owned()
     } else {
-        parts.join("\n")
+        let joined = parts.join("\n");
+        clamp_head_tail_chars(
+            &joined,
+            MAX_TOOL_OUTPUT_CHARS,
+            52_000,
+            16_000,
+            "single-step tool output cap reached; inspect full data via live VM variables (.slice()/.grep()) or session.read_asset({ asset_id })",
+        )
     }
 }
 
@@ -1519,5 +1574,61 @@ mod tests {
         assert!(tail.contains("Proceed with fixed SVG generation"));
         assert!(tail.contains("svg-generate.bundle.json"));
         assert!(tail.contains("\"status\":\"succeeded\""));
+    }
+
+    #[test]
+    fn oversized_tool_output_keys_summary_and_virtual_header_are_strictly_capped() {
+        // 1. Generic object with 5,000 keys must not dump all 5,000 key names into keys_summary.
+        let mut huge_map = serde_json::Map::new();
+        for i in 0..5_000 {
+            huge_map.insert(format!("very_long_key_name_{i:05}"), json!(i));
+        }
+        let mut tracker = DisplayTracker::for_virtual_param();
+        let formatted = format_binding("bigObj", &Value::Object(huge_map), &mut tracker);
+        assert!(
+            formatted.chars().count() < 10_000,
+            "5000-key object summary blew up to {} chars",
+            formatted.chars().count()
+        );
+        assert!(formatted.contains("more keys"), "{formatted}");
+
+        // 2. format_tool_output hard-caps combined receipts at MAX_TOOL_OUTPUT_CHARS + notice.
+        let seg = TraceSegment {
+            source: "const x = 1;".into(),
+            inline_receipts: vec!["A".repeat(120_000), "B".repeat(120_000)],
+            error_note: None,
+            assistant_message: None,
+            tool_call_id: Some("call_big".into()),
+            is_rejection: false,
+            is_host_program: false,
+            interjection: None,
+        };
+        let out = format_tool_output(&seg);
+        assert!(
+            out.chars().count() <= MAX_TOOL_OUTPUT_CHARS + 512,
+            "tool output escaped hard cap: {} chars",
+            out.chars().count()
+        );
+        assert!(out.contains("truncated"), "{out}");
+
+        // 3. begin_virtual_frame hard-caps rendered virtual_header even with huge params/captures.
+        let mut vdoc = ContextDocument::default();
+        let mut huge_params = Vec::new();
+        for i in 0..40 {
+            huge_params.push((format!("p{i}"), json!({"items": vec!["x".repeat(500); 30]})));
+        }
+        vdoc.begin_virtual_frame(
+            "async function analyze(p0)",
+            "Analyze inputs",
+            &huge_params,
+            &BTreeMap::new(),
+            &[],
+        );
+        let vh = vdoc.turns[0].virtual_header.as_deref().unwrap();
+        assert!(
+            vh.chars().count() <= MAX_VIRTUAL_HEADER_CHARS + 512,
+            "virtual header escaped hard cap: {} chars",
+            vh.chars().count()
+        );
     }
 }

@@ -952,3 +952,137 @@ async fn read_attachment_save_to_exports_image_into_workspace_and_blocks_escape(
     .await;
     assert!(escaped.is_err(), "parent traversal in save_to must be rejected");
 }
+
+#[test]
+fn small_docs_inline_full_text_while_large_and_overflow_docs_fall_back_to_tool() {
+    let f = Fixture::new();
+    let small_body = "# 项目周报\n\n本周完成了 1MB 以内小文档直读优化，首轮直接看到全文。";
+    let large_body = "长文档段落内容。\n".repeat(5_000); // ~45k chars > INLINE_DOC_MAX_CHARS (32768)
+    let up_small = store(&f.state, "a", "weekly.md", small_body.as_bytes()).unwrap();
+    let up_large = store(&f.state, "a", "book.md", large_body.as_bytes()).unwrap();
+
+    let db = agent_service::open_db(&f.root).unwrap();
+    admit(
+        &db,
+        &f.root,
+        "a",
+        1,
+        "帮我分析这两份文档",
+        &[
+            json!({"type":"file","receiptId": up_small["receiptId"]}),
+            json!({"type":"file","receiptId": up_large["receiptId"]}),
+        ],
+        None,
+        None,
+    )
+    .unwrap();
+
+    let parts = model_content(&f.root, "a", 1, "帮我分析这两份文档").unwrap();
+    let small_part = parts
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .find(|t| t.contains("weekly.md"))
+        .expect("missing weekly.md part");
+    let large_part = parts
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .find(|t| t.contains("book.md"))
+        .expect("missing book.md part");
+
+    assert!(small_part.contains("\"inline_content_included\":true"), "{small_part}");
+    assert!(small_part.contains("<attachment_content "), "{small_part}");
+    assert!(
+        small_part.contains("本周完成了 1MB 以内小文档直读优化"),
+        "{small_part}"
+    );
+    assert!(
+        small_part.contains("without calling attachments.read_attachment"),
+        "{small_part}"
+    );
+
+    assert!(!large_part.contains("\"inline_content_included\":true"), "{large_part}");
+    assert!(!large_part.contains("<attachment_content "), "{large_part}");
+    assert!(large_part.contains("outline_preview"), "{large_part}");
+    assert!(
+        large_part.contains("Call attachments.read_attachment({ attachment_id })"),
+        "{large_part}"
+    );
+}
+
+#[test]
+fn turn_inline_budget_caps_total_inlined_chars_across_multiple_files() {
+    let f = Fixture::new();
+    // Each file is ~26k chars (fits single-file 32k limit, but 2 together exceed 48k turn budget).
+    let doc1 = format!("# Doc1\n{}", "A".repeat(26_000));
+    let doc2 = format!("# Doc2\n{}", "B".repeat(26_000));
+    let up1 = store(&f.state, "a", "one.md", doc1.as_bytes()).unwrap();
+    let up2 = store(&f.state, "a", "two.md", doc2.as_bytes()).unwrap();
+
+    let db = agent_service::open_db(&f.root).unwrap();
+    admit(
+        &db,
+        &f.root,
+        "a",
+        1,
+        "一起分析",
+        &[
+            json!({"type":"file","receiptId": up1["receiptId"]}),
+            json!({"type":"file","receiptId": up2["receiptId"]}),
+        ],
+        None,
+        None,
+    )
+    .unwrap();
+
+    let parts = model_content(&f.root, "a", 1, "一起分析").unwrap();
+    let p1 = parts
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .find(|t| t.contains("one.md"))
+        .unwrap();
+    let p2 = parts
+        .iter()
+        .filter_map(|v| v["text"].as_str())
+        .find(|t| t.contains("two.md"))
+        .unwrap();
+
+    assert!(p1.contains("\"inline_content_included\":true"));
+    assert!(p1.contains("<attachment_content "));
+    assert!(!p2.contains("\"inline_content_included\":true"));
+    assert!(!p2.contains("<attachment_content "));
+}
+
+#[test]
+fn mostly_scanned_pdf_does_not_claim_complete_inline_text() {
+    let scanned = doc_index::ParsedDocument {
+        version: 2,
+        format: "pdf".into(),
+        parser: "python-pdf-cached".into(),
+        total_chars: 120,
+        warnings: vec![],
+        sections: vec![
+            doc_index::DocSection {
+                index: 1,
+                kind: "page".into(),
+                level: 1,
+                title: "第 1 页 · （扫描页/低文字页）".into(),
+                char_offset: 0,
+                char_len: 60,
+                meta: Some(json!({"page": 1, "needs_vision": true})),
+            },
+            doc_index::DocSection {
+                index: 2,
+                kind: "page".into(),
+                level: 1,
+                title: "第 2 页 · （扫描页/低文字页）".into(),
+                char_offset: 60,
+                char_len: 60,
+                meta: Some(json!({"page": 2, "needs_vision": true})),
+            },
+        ],
+        pictures: vec![],
+        full_text: "=== 第 1 页 ===\n（本页无提取文字）\n=== 第 2 页 ===\n（本页无提取文字）\n".into(),
+    };
+    assert!(scanned.has_low_text_pages());
+    assert!(scanned.is_mostly_scanned());
+}

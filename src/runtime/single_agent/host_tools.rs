@@ -286,6 +286,11 @@ pub(super) async fn business_tool_inner(
                 )),
         "permission_denied: {name}"
     );
+    // The background reader must not follow live paths (or read another turn's data).
+    if name == "read_file_lines" && s.task.starts_with("task_archivist_") {
+        let conn = agent_service::open_db(s.state.workspace.root())?;
+        return crate::server::builtin_plugins::blueprint::turn_evidence::changes::read_snapshot(&conn, s.task, &args);
+    }
     if crate::tools::plan_tools::is_tool(name) {
         let work = s.state.workspace.clone();
         return crate::tools::plan_tools::scoped(work.root().to_path_buf(), s.task.to_owned(), s.turn, async {
@@ -313,6 +318,11 @@ pub(super) async fn business_tool_inner(
         std::sync::Arc::new(crate::tools::Workspace::new(path)?)
     };
     let mut args = args;
+    if name.starts_with("blueprint__") && s.task.starts_with("task_archivist_") {
+        crate::server::builtin_plugins::blueprint::archivist::prepare_write(
+            s.state.workspace.root(), tool_workspace.root(), s.task, name, &mut args,
+        )?;
+    }
     let edit = edit_targets::resolve_edits(tool_workspace.root(), name, &mut args)?;
     let external_edit = edit.as_ref().filter(|edit| !edit.outside.is_empty());
     if let Some(edit) = &edit

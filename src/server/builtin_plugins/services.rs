@@ -528,6 +528,16 @@ pub(crate) fn forward_tool_ui_action_with_owner(
         return;
     }
 
+    if name == "db__studio_action" {
+        if matches!(output["status"].as_str(), Some("navigation_requested" | "awaiting_confirmation")) {
+            crate::server::ai_proxy::push_studio_action("db", "studio_action", json!({
+                "connection_id":args["connection_id"], "sqlite_path":args["sqlite_path"],
+                "schema":output["schema"], "table":output["table"], "intent":args["intent"],
+                "workspace_root":output["workspace_root"], "review":output,
+            }));
+        }
+        return;
+    }
     if name == "db__present_diagnosis" {
         let mut params = args.clone();
         if let (Some(dst), Some(out_obj)) = (params.as_object_mut(), output.as_object()) {
@@ -573,6 +583,11 @@ mod studio_action_bridge_tests {
     #[test]
     fn focus_view_and_db_show_in_ui_forward_to_studio_action_bus() {
         let (base_db, _) = crate::server::ai_proxy::poll_studio_actions("db", 0);
+        forward_tool_ui_action("db__studio_action", &json!({"table":"city", "connection_id":"demo", "intent":{"action":"structure"}}),
+            &json!({"status":"navigation_requested","schema":"public","table":"city"}));
+        let (base_db, studio) = crate::server::ai_proxy::poll_studio_actions("db", base_db);
+        assert_eq!(studio[0]["action"], "studio_action");
+        assert_eq!(studio[0]["params"]["schema"], "public");
         forward_tool_ui_action(
             "db__focus_view",
             &json!({ "table": "agent_tasks", "column": "status", "row": 3 }),

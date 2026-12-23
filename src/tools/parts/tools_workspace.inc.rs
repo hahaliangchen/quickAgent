@@ -1,8 +1,24 @@
+const COPY_MAX_FILES: usize = 5_000;
+const COPY_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const COPY_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 fn copy_regular_file(from: &Path, to: &Path, files: &mut usize, bytes: &mut u64) -> Result<()> {
-    if *files >= 5000 { return Err(ToolError::InvalidParameter("recursive copy exceeds 5000 files".into())); }
+    if *files >= COPY_MAX_FILES {
+        return Err(ToolError::InvalidParameter(format!(
+            "recursive copy exceeds {COPY_MAX_FILES} files"
+        )));
+    }
     let size = fs::symlink_metadata(from)?.len();
-    if size > 2 * 1024 * 1024 { return Err(ToolError::InvalidParameter("a copied file exceeds the 2 MiB per-file undo snapshot limit".into())); }
-    if bytes.saturating_add(size) > 128 * 1024 * 1024 { return Err(ToolError::InvalidParameter("copy exceeds the 128 MiB undo snapshot limit".into())); }
+    if size > COPY_MAX_FILE_BYTES {
+        return Err(ToolError::InvalidParameter(
+            "a copied file exceeds the 512 MiB per-file copy limit".into(),
+        ));
+    }
+    if bytes.saturating_add(size) > COPY_MAX_TOTAL_BYTES {
+        return Err(ToolError::InvalidParameter(
+            "copy exceeds the 2 GiB total copy limit".into(),
+        ));
+    }
     crate::context::database::check_source_access(&from.canonicalize()?)?;
     fs::copy(from, to)?;
     *files += 1;

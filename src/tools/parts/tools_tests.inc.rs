@@ -1619,8 +1619,17 @@
             assert!(workspace.copy_path(CopyPathRequest{from:"linked-source.txt".into(),to:"linked-copy.txt".into(),recursive:false,overwrite:false,create_parent_dirs:true}).is_err());
         }
 
-        fs::write(root.join("large.bin"),vec![0u8;2*1024*1024+1]).unwrap();
-        assert!(workspace.copy_path(CopyPathRequest{from:"large.bin".into(),to:"large-copy.bin".into(),recursive:false,overwrite:false,create_parent_dirs:true}).is_err());
+        // Files above the 2 MiB undo snapshot limit copy normally (undo skips raw bytes);
+        // files above the 512 MiB per-file copy ceiling are still rejected.
+        let over_undo = 2 * 1024 * 1024 + 1;
+        fs::write(root.join("large.bin"), vec![0x5au8; over_undo]).unwrap();
+        let copied_large = workspace.copy_path(CopyPathRequest{from:"large.bin".into(),to:"large-copy.bin".into(),recursive:false,overwrite:false,create_parent_dirs:true}).unwrap();
+        assert_eq!(copied_large.files_copied, 1);
+        assert_eq!(copied_large.bytes_copied, over_undo as u64);
+        assert_eq!(fs::metadata(root.join("large-copy.bin")).unwrap().len(), over_undo as u64);
+        fs::File::create(root.join("huge.bin")).unwrap().set_len(512 * 1024 * 1024 + 1).unwrap();
+        let huge_err = workspace.copy_path(CopyPathRequest{from:"huge.bin".into(),to:"huge-copy.bin".into(),recursive:false,overwrite:false,create_parent_dirs:true}).unwrap_err().to_string();
+        assert!(huge_err.contains("512 MiB"), "unexpected error: {huge_err}");
         let _=fs::remove_dir_all(root);
     }
 

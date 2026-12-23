@@ -338,7 +338,15 @@ async fn launch(
         let (run_ps1, cmd_ps1) = write_pwsh_session_scripts(&dir, cmd_text).await?;
         let _ = cmd_ps1;
         let run_ps1_arg = crate::tools::file_edit::display_path(&run_ps1);
-        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File", &run_ps1_arg]);
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &run_ps1_arg,
+        ]);
     }
     #[cfg(not(windows))]
     command.args(["--noprofile", "--norc", "-c", cmd_text]);

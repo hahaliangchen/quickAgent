@@ -70,6 +70,39 @@ pub(crate) struct ParsedDocument {
     pub full_text: String,
 }
 
+impl ParsedDocument {
+    /// True if any section/page was flagged as low-text or scanned (`needs_vision: true`).
+    pub(crate) fn has_low_text_pages(&self) -> bool {
+        self.sections.iter().any(|s| {
+            s.meta
+                .as_ref()
+                .and_then(|m| m.get("needs_vision"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+    }
+
+    /// True when a multi-page/PDF document is predominantly scanned/image-only so
+    /// extracted text is mostly placeholder banners and visual page inspection is needed.
+    pub(crate) fn is_mostly_scanned(&self) -> bool {
+        if self.format != "pdf" || self.sections.is_empty() {
+            return false;
+        }
+        let low_pages = self
+            .sections
+            .iter()
+            .filter(|s| {
+                s.meta
+                    .as_ref()
+                    .and_then(|m| m.get("needs_vision"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .count();
+        low_pages * 2 >= self.sections.len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct DocSection {
     pub index: usize,
@@ -205,26 +238,46 @@ pub(crate) fn spawn_prewarm(root: &Path, attachment_id: &str, name: &str, media:
     });
 }
 
-/// Non-blocking compact structural preview for `model_content`.
-/// Reads disk cache if ready, or parses instantly for pure-Rust formats (`.md`/`.txt`/`.docx`/`.xlsx`)
-/// without ever spawning slow external Python processes during message admission.
-pub(crate) fn try_compact_preview(root: &Path, attachment_id: &str, name: &str) -> Option<Value> {
+/// Load a parsed document for `model_content` preview / small-document direct inline:
+/// - Instant disk cache hit for any format (including pre-warmed `.pdf`/`.pptx`);
+/// - Instant pure-Rust parse for `.docx`/`.xlsx`/`.md`/`.txt`/code up to 8 MiB;
+/// - Fast synchronous parse & cache for small `.pdf`/`.pptx` (<= 2 MiB) when upload
+///   pre-warm hasn't finished yet, eliminating an extra 15-45s LLM tool round.
+pub(crate) fn try_load_preview_doc(
+    root: &Path,
+    attachment_id: &str,
+    name: &str,
+) -> Option<ParsedDocument> {
+    const MAX_PURE_RUST_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_SCRIPT_INLINE_BYTES: u64 = 2 * 1024 * 1024;
+
     let ext = file_extension(name);
     if let Some(doc) = load_cached(root, attachment_id, &ext) {
-        return Some(compact_outline_summary(&doc, 12));
-    }
-    if !is_pure_rust_fast_ext(&ext) {
-        return None;
+        return Some(doc);
     }
     let blob = super::path(root, attachment_id).ok()?;
     let meta = std::fs::metadata(&blob).ok()?;
-    // Avoid blocking model_content on very large files; background pre-warm handles them.
-    if meta.len() > 8 * 1024 * 1024 {
-        return None;
+    if is_pure_rust_fast_ext(&ext) {
+        if meta.len() > MAX_PURE_RUST_PREVIEW_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&blob).ok()?;
+        let doc = parse_fast_rust_bytes(&bytes, &ext).ok()??;
+        save_cached(root, attachment_id, &ext, &doc);
+        return Some(doc);
     }
-    let bytes = std::fs::read(&blob).ok()?;
-    let doc = parse_fast_rust_bytes(&bytes, &ext).ok()??;
-    save_cached(root, attachment_id, &ext, &doc);
+    if matches!(ext.as_str(), "pdf" | "pptx") && meta.len() <= MAX_SCRIPT_INLINE_BYTES {
+        let doc = parse_from_disk(&blob, name, &ext).ok()?;
+        save_cached(root, attachment_id, &ext, &doc);
+        return Some(doc);
+    }
+    None
+}
+
+/// Non-blocking compact structural preview for `model_content`.
+#[allow(dead_code)]
+pub(crate) fn try_compact_preview(root: &Path, attachment_id: &str, name: &str) -> Option<Value> {
+    let doc = try_load_preview_doc(root, attachment_id, name)?;
     Some(compact_outline_summary(&doc, 12))
 }
 
