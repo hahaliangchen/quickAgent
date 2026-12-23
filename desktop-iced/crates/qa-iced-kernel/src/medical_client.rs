@@ -190,6 +190,56 @@ impl KernelClient {
         self.send_json(Method::POST, "/agent/medical/action", payload, false)
     }
 
+    /// Execute a medical action and directly parse the returned `MedicalSnapshot` in one HTTP roundtrip.
+    pub fn medical_action_snapshot(&self, payload: &Value) -> Result<MedicalSnapshot> {
+        let val = self.medical_action(payload)?;
+        if val.get("viewports").is_some() {
+            serde_json::from_value(val).context("invalid /agent/medical/action snapshot")
+        } else {
+            self.medical_state()
+        }
+    }
+
+    /// Fast zero-PNG raw RGBA viewport fetch (`width * height * 4` bytes) for 60 FPS scrolling & 3D orbit.
+    pub fn medical_viewport_rgba(
+        &self,
+        index: usize,
+        width: u32,
+        height: u32,
+        draft: bool,
+    ) -> Result<(u32, u32, u64, Vec<u8>)> {
+        let url = format!(
+            "{}/agent/medical/viewport/{index}/rgba?width={width}&height={height}&hud=false&draft={draft}",
+            self.base_url
+        );
+        let resp = self.http()?.get(url).send()?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            bail!("medical viewport rgba HTTP {status}: {body}");
+        }
+        let rw = resp
+            .headers()
+            .get("x-medical-width")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(width);
+        let rh = resp
+            .headers()
+            .get("x-medical-height")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(height);
+        let rev = resp
+            .headers()
+            .get("x-medical-rev")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let bytes = resp.bytes()?.to_vec();
+        Ok((rw, rh, rev, bytes))
+    }
+
     pub fn medical_viewport_image(
         &self,
         index: usize,

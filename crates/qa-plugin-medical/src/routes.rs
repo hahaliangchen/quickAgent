@@ -15,6 +15,7 @@ pub struct ImageQuery {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub hud: Option<bool>,
+    pub draft: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +28,7 @@ pub fn router() -> Router {
         .route("/agent/medical/state", get(get_state))
         .route("/agent/medical/action", post(post_action))
         .route("/agent/medical/viewport/{index}/image", get(get_viewport_image))
+        .route("/agent/medical/viewport/{index}/rgba", get(get_viewport_rgba))
         .route("/agent/medical/series/{series_id}/thumbnail", get(get_series_thumb))
         .route("/agent/medical/tags/{series_id}/{slice}", get(get_tags))
 }
@@ -69,6 +71,50 @@ async fn get_viewport_image(
             [
                 (header::CONTENT_TYPE, "image/png"),
                 (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_viewport_rgba(
+    Path(index): Path<usize>,
+    Query(q): Query<ImageQuery>,
+) -> Response {
+    let w = q.width.unwrap_or(512).clamp(64, 1536);
+    let h = q.height.unwrap_or(512).clamp(64, 1536);
+    let hud = q.hud.unwrap_or(false);
+    let draft = q.draft.unwrap_or(false);
+    let result = tokio::task::spawn_blocking(move || {
+        global_workspace().render_viewport_rgba(index, w, h, hud, draft)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))
+    .and_then(|r| r);
+    match result {
+        Ok((rw, rh, rev, bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-medical-width"),
+                    rw.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-medical-height"),
+                    rh.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-medical-rev"),
+                    rev.to_string(),
+                ),
             ],
             bytes,
         )

@@ -117,26 +117,72 @@ impl canvas::Program<Message> for ViewportPointerLayer {
                 )))
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if matches!(state.drag_kind, Some(DragKind::Freehand { .. }))
-                    && let Some(pos) = cursor.position_in(bounds)
-                {
-                    let far_enough = state
-                        .freehand_pts
-                        .last()
-                        .is_none_or(|p| (p.x - pos.x).hypot(p.y - pos.y) >= 3.0);
-                    if far_enough {
-                        state.freehand_pts.push(pos);
+                let Some(pos) = cursor.position_in(bounds) else {
+                    return None;
+                };
+                match state.drag_kind {
+                    Some(DragKind::Freehand { .. }) => {
+                        let far_enough = state
+                            .freehand_pts
+                            .last()
+                            .is_none_or(|p| (p.x - pos.x).hypot(p.y - pos.y) >= 3.0);
+                        if far_enough {
+                            state.freehand_pts.push(pos);
+                        }
+                        Some(Action::request_redraw().and_capture())
                     }
-                    return Some(Action::request_redraw().and_capture());
+                    Some(kind @ (DragKind::Orbit3d | DragKind::WindowLevel | DragKind::Pan)) => {
+                        let start = state.drag_start.unwrap_or(pos);
+                        let dx = (pos.x - start.x) as f64;
+                        let dy = (pos.y - start.y) as f64;
+                        if dx.abs() < 1.5 && dy.abs() < 1.5 {
+                            return None;
+                        }
+                        state.drag_start = Some(pos);
+                        match kind {
+                            DragKind::Orbit3d => Some(
+                                Action::publish(Message::Medical(MedicalMessage::ViewportOrbit3d {
+                                    viewport: self.viewport_index,
+                                    delta_yaw: dx * 0.55,
+                                    delta_pitch: dy * 0.42,
+                                }))
+                                .and_capture(),
+                            ),
+                            DragKind::WindowLevel => Some(
+                                Action::publish(Message::Medical(
+                                    MedicalMessage::ViewportDragWindow {
+                                        viewport: self.viewport_index,
+                                        delta_width: dx * 3.5,
+                                        delta_center: dy * 2.2,
+                                    },
+                                ))
+                                .and_capture(),
+                            ),
+                            DragKind::Pan => {
+                                let side = bounds.width.min(bounds.height).max(1.0) as f64;
+                                Some(
+                                    Action::publish(Message::Medical(
+                                        MedicalMessage::ViewportDragPan {
+                                            viewport: self.viewport_index,
+                                            delta_pan_x: dx / side,
+                                            delta_pan_y: dy / side,
+                                        },
+                                    ))
+                                    .and_capture(),
+                                )
+                            }
+                            DragKind::Freehand { .. } => None,
+                        }
+                    }
+                    None => None,
                 }
-                None
             }
             Event::Mouse(mouse::Event::ButtonReleased(
                 mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
             )) => {
                 let kind = state.drag_kind.take();
+                let _ = state.drag_start.take();
                 if let Some(DragKind::Freehand { closed }) = kind {
-                    let _ = state.drag_start.take();
                     let raw = std::mem::take(&mut state.freehand_pts);
                     let side = bounds.width.min(bounds.height).max(1.0);
                     let ox = (bounds.width - side) * 0.5;
@@ -162,40 +208,13 @@ impl canvas::Program<Message> for ViewportPointerLayer {
                     }
                     return Some(Action::request_redraw());
                 }
-                if let (Some(kind), Some(start)) = (kind, state.drag_start.take())
-                    && let Some(end) = cursor.position_in(bounds)
-                {
-                    let dx = (end.x - start.x) as f64;
-                    let dy = (end.y - start.y) as f64;
-                    if dx.abs() > 3.0 || dy.abs() > 3.0 {
-                        return match kind {
-                            DragKind::Orbit3d => Some(Action::publish(Message::Medical(
-                                MedicalMessage::ViewportOrbit3d {
-                                    viewport: self.viewport_index,
-                                    delta_yaw: dx * 0.45,
-                                    delta_pitch: dy * 0.35,
-                                },
-                            ))),
-                            DragKind::WindowLevel => Some(Action::publish(Message::Medical(
-                                MedicalMessage::ViewportDragWindow {
-                                    viewport: self.viewport_index,
-                                    delta_width: dx * 3.0,
-                                    delta_center: dy * 2.0,
-                                },
-                            ))),
-                            DragKind::Pan => {
-                                let side = bounds.width.min(bounds.height).max(1.0) as f64;
-                                Some(Action::publish(Message::Medical(
-                                    MedicalMessage::ViewportDragPan {
-                                        viewport: self.viewport_index,
-                                        delta_pan_x: dx / side,
-                                        delta_pan_y: dy / side,
-                                    },
-                                )))
-                            }
-                            DragKind::Freehand { .. } => None,
-                        };
-                    }
+                if matches!(
+                    kind,
+                    Some(DragKind::Orbit3d | DragKind::WindowLevel | DragKind::Pan)
+                ) {
+                    return Some(Action::publish(Message::Medical(
+                        MedicalMessage::InteractiveDragEnded(self.viewport_index),
+                    )));
                 }
                 None
             }

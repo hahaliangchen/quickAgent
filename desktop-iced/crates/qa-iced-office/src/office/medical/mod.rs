@@ -180,6 +180,7 @@ fn view_top_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         _ => "grayscale",
     };
 
+    let has_study = snap.is_some_and(|s| !s.studies.is_empty());
     let row1 = row![
         studio_back_button(p, Message::Medical(MedicalMessage::Exit)),
         material_studio_icon("medical", 20.0),
@@ -200,8 +201,26 @@ fn view_top_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         .style(move |_| flat_surface(p.brand_soft, 6.0.into())),
         space::horizontal(),
         pill_btn("载入示例 CT", false, p, Message::Medical(MedicalMessage::LoadDemo)),
-        pill_btn("打开目录", false, p, Message::Medical(MedicalMessage::PickFolder)),
-        pill_btn("打开 .dcm / .zip", false, p, Message::Medical(MedicalMessage::PickFile)),
+        pill_btn(
+            if has_study { "+ 追加目录" } else { "打开目录" },
+            false,
+            p,
+            Message::Medical(if has_study {
+                MedicalMessage::PickFolderAppend
+            } else {
+                MedicalMessage::PickFolder
+            }),
+        ),
+        pill_btn(
+            if has_study { "+ 追加 .dcm/.zip" } else { "打开 .dcm / .zip" },
+            false,
+            p,
+            Message::Medical(if has_study {
+                MedicalMessage::PickFileAppend
+            } else {
+                MedicalMessage::PickFile
+            }),
+        ),
         text("|").size(11.0).color(ink3),
         pill_btn("1×1", active_layout == "single", p, Message::Medical(MedicalMessage::SetLayout("1x1".into()))),
         pill_btn("1×2", active_layout == "side_by_side", p, Message::Medical(MedicalMessage::SetLayout("1x2".into()))),
@@ -386,11 +405,25 @@ fn view_left_rail<'a>(
 
     // 1. Studies & Series browser
     rail_col = rail_col.push(
-        text("病例与序列")
-            .size(12.0)
-            .font(bold_font())
-            .shaping(text::Shaping::Advanced)
-            .color(ink1),
+        row![
+            text("病例与序列")
+                .size(12.0)
+                .font(bold_font())
+                .shaping(text::Shaping::Advanced)
+                .color(ink1),
+            space::horizontal(),
+            container(
+                text(format!("{} 份病例", snap.studies.len()))
+                    .size(10.0)
+                    .font(semibold_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(brand_deep),
+            )
+            .padding([2, 6])
+            .style(move |_| flat_surface(p.brand_soft, 999.0.into())),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     );
 
     let active_sid = snap
@@ -398,23 +431,44 @@ fn view_left_rail<'a>(
         .get(snap.active_viewport)
         .and_then(|v| v.series_id.as_deref());
 
-    for study in &snap.studies {
-        let study_header = column![
-            text(if study.patient_id.is_empty() {
-                study.patient_name.clone()
-            } else {
-                format!("{} · {}", study.patient_name, study.patient_id)
-            })
-            .size(12.0)
-            .font(semibold_font())
-            .shaping(text::Shaping::Advanced)
-            .color(ink1),
-            text(format!("{} {}", study.study_description, study.study_date))
-                .size(10.5)
+    for (s_idx, study) in snap.studies.iter().enumerate() {
+        let uid_close = study.study_uid.clone();
+        let study_header = row![
+            column![
+                text(if study.patient_id.is_empty() {
+                    format!("#{} {}", s_idx + 1, study.patient_name)
+                } else {
+                    format!("#{} {} · {}", s_idx + 1, study.patient_name, study.patient_id)
+                })
+                .size(11.8)
+                .font(semibold_font())
                 .shaping(text::Shaping::Advanced)
-                .color(ink3),
+                .color(ink1),
+                text(format!("{} {}", study.study_description, study.study_date))
+                    .size(10.2)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink3),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(
+                text("×")
+                    .size(12.5)
+                    .font(bold_font())
+                    .color(ink3),
+            )
+            .padding([2, 6])
+            .style(flat_button(
+                Color::TRANSPARENT,
+                Color::from_rgba8(239, 68, 68, 0.14),
+                Color::from_rgb8(220, 38, 38),
+                6.0.into(),
+            ))
+            .on_press(Message::Medical(MedicalMessage::CloseStudy(uid_close))),
         ]
-        .spacing(2);
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
         rail_col = rail_col.push(study_header);
 
         for series in &study.series {

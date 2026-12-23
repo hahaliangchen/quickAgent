@@ -5,7 +5,7 @@ use crate::kernel::{
     MedicalSnapshot, clean_http_error_message, pick_local_file_dialog_with_filter,
     pick_local_folder_dialog_with_title, sanitize_user_input_path, strip_verbatim_prefix,
 };
-use crate::state::{ActiveDock, MedicalMessage, MedicalToolMode, Message};
+use crate::state::{ActiveDock, MedicalInteractiveOp, MedicalMessage, MedicalToolMode, Message};
 use iced::Task;
 use serde_json::{Value, json};
 
@@ -62,6 +62,61 @@ impl QuickAgentApp {
                 }
                 Task::none()
             }
+            MedicalMessage::ViewportRgbaLoaded(idx, rev, res) => {
+                if idx < 4
+                    && let Ok((w, h, rgba)) = res
+                    && rgba.len() == (w as usize) * (h as usize) * 4
+                {
+                    self.state.medical_studio.viewport_images[idx] =
+                        Some(iced::widget::image::Handle::from_rgba(w, h, rgba));
+                    self.state.medical_studio.viewport_revs[idx] = rev;
+                }
+                Task::none()
+            }
+            MedicalMessage::InteractiveFrameDone { result, draft } => {
+                self.state.medical_studio.interactive_in_flight = false;
+                if let Ok((snap, frames)) = result {
+                    self.state.medical_studio.snapshot = Some(snap);
+                    for (idx, w, h, rev, rgba) in frames {
+                        if idx < 4 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                            self.state.medical_studio.viewport_images[idx] =
+                                Some(iced::widget::image::Handle::from_rgba(w, h, rgba));
+                            self.state.medical_studio.viewport_revs[idx] = rev;
+                        }
+                    }
+                }
+                // Immediately flush coalesced drag/scroll deltas accumulated while frame was in flight!
+                if let Some(next_op) = self.state.medical_studio.pending_interactive.take() {
+                    return self.launch_interactive_op(next_op);
+                }
+                // After interactive draft drag finishes, immediately upgrade to crisp 512x512 HQ!
+                if let Some(hq_vp) = self.state.medical_studio.pending_hq_viewport.take() {
+                    if draft {
+                        return self.fetch_medical_viewport_rgba(hq_vp, 512, 512, false);
+                    }
+                }
+                Task::none()
+            }
+            MedicalMessage::InteractiveDragEnded(viewport) => {
+                let is_3d = self
+                    .state
+                    .medical_studio
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.viewports.get(viewport))
+                    .is_some_and(|v| v.view_mode == "volume3d");
+                if !is_3d {
+                    return Task::none();
+                }
+                if self.state.medical_studio.interactive_in_flight
+                    || self.state.medical_studio.pending_interactive.is_some()
+                {
+                    self.state.medical_studio.pending_hq_viewport = Some(viewport);
+                    Task::none()
+                } else {
+                    self.fetch_medical_viewport_rgba(viewport, 512, 512, false)
+                }
+            }
             MedicalMessage::SeriesThumbLoaded(series_id, res) => {
                 if let Ok(png_bytes) = res {
                     self.state.medical_studio.series_thumbs.insert(
@@ -96,39 +151,22 @@ impl QuickAgentApp {
                 self.state.medical_studio.status = Some(format!("正在解析并载入：{cleaned} …"));
                 self.run_medical_action(json!({ "action": "open_study", "path": cleaned }))
             }
-            MedicalMessage::PickFolder => Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(|| {
-                        pick_local_folder_dialog_with_title("选择 DICOM 病例目录")
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                },
-                |path| Message::Medical(MedicalMessage::PickedPath(path)),
-            ),
-            MedicalMessage::PickFile => Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(|| {
-                        pick_local_file_dialog_with_filter(
-                            "选择 DICOM / ZIP 影像文件",
-                            "DICOM / ZIP Files",
-                            &["dcm", "dicom", "ima", "zip"],
-                        )
-                        .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                },
-                |path| Message::Medical(MedicalMessage::PickedPath(path)),
-            ),
+            MedicalMessage::PickFolder => self.pick_medical_folder(false),
+            MedicalMessage::PickFile => self.pick_medical_file(false),
+            MedicalMessage::PickFolderAppend => self.pick_medical_folder(true),
+            MedicalMessage::PickFileAppend => self.pick_medical_file(true),
             MedicalMessage::PickedPath(opt) => {
-                if let Some(p) = opt {
-                    self.state.medical_studio.path_input = p;
-                    return self.update_medical(MedicalMessage::OpenPath);
-                }
-                Task::none()
+                self.open_picked_medical_path(opt, false)
+            }
+            MedicalMessage::PickedPathWithMode { path, append } => {
+                self.open_picked_medical_path(path, append)
+            }
+            MedicalMessage::CloseStudy(study_uid) => {
+                self.state.medical_studio.pending_points.clear();
+                self.run_medical_action(json!({
+                    "action": "close_study",
+                    "study_uid": study_uid
+                }))
             }
             MedicalMessage::SetLayout(layout) => {
                 self.state.medical_studio.pending_points.clear();
@@ -151,11 +189,9 @@ impl QuickAgentApp {
                 "viewport": viewport,
                 "slice": slice
             })),
-            MedicalMessage::StepSlice { viewport, delta } => self.run_medical_action(json!({
-                "action": "goto_slice",
-                "viewport": viewport,
-                "delta": delta
-            })),
+            MedicalMessage::StepSlice { viewport, delta } => {
+                self.queue_or_launch_interactive(MedicalInteractiveOp::StepSlice { viewport, delta })
+            }
             MedicalMessage::SetWindowPreset { preset, apply_all } => {
                 self.run_medical_action(json!({
                     "action": "set_window",
@@ -220,12 +256,11 @@ impl QuickAgentApp {
                 viewport,
                 delta_yaw,
                 delta_pitch,
-            } => self.run_medical_action(json!({
-                "action": "set_3d",
-                "viewport": viewport,
-                "delta_yaw": delta_yaw,
-                "delta_pitch": delta_pitch
-            })),
+            } => self.queue_or_launch_interactive(MedicalInteractiveOp::Orbit3d {
+                viewport,
+                delta_yaw,
+                delta_pitch,
+            }),
             MedicalMessage::ToggleSyncScroll => {
                 let next = !self
                     .state
@@ -390,22 +425,20 @@ impl QuickAgentApp {
                 viewport,
                 delta_width,
                 delta_center,
-            } => self.run_medical_action(json!({
-                "action": "set_window",
-                "viewport": viewport,
-                "delta_width": delta_width,
-                "delta_center": delta_center
-            })),
+            } => self.queue_or_launch_interactive(MedicalInteractiveOp::DragWindow {
+                viewport,
+                delta_width,
+                delta_center,
+            }),
             MedicalMessage::ViewportDragPan {
                 viewport,
                 delta_pan_x,
                 delta_pan_y,
-            } => self.run_medical_action(json!({
-                "action": "set_transform",
-                "viewport": viewport,
-                "delta_pan_x": delta_pan_x,
-                "delta_pan_y": delta_pan_y
-            })),
+            } => self.queue_or_launch_interactive(MedicalInteractiveOp::DragPan {
+                viewport,
+                delta_pan_x,
+                delta_pan_y,
+            }),
             MedicalMessage::ViewportCommitFreehand {
                 viewport,
                 points,
@@ -666,15 +699,23 @@ impl QuickAgentApp {
                     .iter()
                     .flat_map(|st| st.series.iter().map(|s| s.series_id.clone()))
                     .collect();
-                let root_changed = self
-                    .state
+                let series_set: std::collections::HashSet<&str> =
+                    series_ids.iter().map(String::as_str).collect();
+                self.state
                     .medical_studio
-                    .snapshot
-                    .as_ref()
-                    .and_then(|old| old.loaded_root.as_deref())
-                    != snap.loaded_root.as_deref();
-                if root_changed {
-                    self.state.medical_studio.series_thumbs.clear();
+                    .series_thumbs
+                    .retain(|sid, _| series_set.contains(sid.as_str()));
+                for idx in 0..4 {
+                    if idx >= visible
+                        || snap
+                            .viewports
+                            .get(idx)
+                            .and_then(|v| v.series_id.as_ref())
+                            .is_none()
+                    {
+                        self.state.medical_studio.viewport_images[idx] = None;
+                        self.state.medical_studio.viewport_revs[idx] = 0;
+                    }
                 }
                 self.state.medical_studio.snapshot = Some(snap);
                 if from_user_action || has_studies {
@@ -706,22 +747,7 @@ impl QuickAgentApp {
                         if self.state.medical_studio.viewport_revs[idx] != rev
                             || self.state.medical_studio.viewport_images[idx].is_none()
                         {
-                            let c = client.clone();
-                            tasks.push(Task::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        c.medical_viewport_image(idx, 512, 512)
-                                            .map_err(|e| e.to_string())
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(e.to_string()))
-                                },
-                                move |img_res| {
-                                    Message::Medical(MedicalMessage::ViewportImageLoaded(
-                                        idx, rev, img_res,
-                                    ))
-                                },
-                            ));
+                            tasks.push(self.fetch_medical_viewport_rgba(idx, 512, 512, false));
                         }
                     }
                 }
@@ -742,6 +768,269 @@ impl QuickAgentApp {
         }
     }
 
+    fn pick_medical_folder(&self, append: bool) -> Task<Message> {
+        let title = if append {
+            "追加 DICOM 病例目录（与当前病例并排对比）"
+        } else {
+            "选择 DICOM 病例目录"
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || pick_local_folder_dialog_with_title(title))
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            move |path| Message::Medical(MedicalMessage::PickedPathWithMode { path, append }),
+        )
+    }
+
+    fn pick_medical_file(&self, append: bool) -> Task<Message> {
+        let title = if append {
+            "追加 DICOM / ZIP 影像文件（与当前病例并排对比）"
+        } else {
+            "选择 DICOM / ZIP 影像文件"
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    pick_local_file_dialog_with_filter(
+                        title,
+                        "DICOM / ZIP Files",
+                        &["dcm", "dicom", "ima", "zip"],
+                    )
+                    .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            move |path| Message::Medical(MedicalMessage::PickedPathWithMode { path, append }),
+        )
+    }
+
+    fn open_picked_medical_path(&mut self, opt: Option<String>, append: bool) -> Task<Message> {
+        let Some(p) = opt else {
+            return Task::none();
+        };
+        let cleaned = sanitize_user_input_path(&p);
+        if cleaned.is_empty() {
+            return Task::none();
+        }
+        self.state.medical_studio.path_input = cleaned.clone();
+        self.state.medical_studio.pending_points.clear();
+        self.state.medical_studio.error = None;
+        self.state.medical_studio.status = Some(if append {
+            format!("正在追加载入病例：{cleaned} …")
+        } else {
+            format!("正在解析并载入：{cleaned} …")
+        });
+        self.run_medical_action(json!({
+            "action": "open_study",
+            "path": cleaned,
+            "append": append
+        }))
+    }
+
+    fn fetch_medical_viewport_rgba(
+        &self,
+        idx: usize,
+        width: u32,
+        height: u32,
+        draft: bool,
+    ) -> Task<Message> {
+        let Some(client) = self.state.client.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    client
+                        .medical_viewport_rgba(idx, width, height, draft)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |res| match res {
+                Ok((w, h, rev, bytes)) => {
+                    Message::Medical(MedicalMessage::ViewportRgbaLoaded(idx, rev, Ok((w, h, bytes))))
+                }
+                Err(e) => Message::Medical(MedicalMessage::ViewportRgbaLoaded(idx, 0, Err(e))),
+            },
+        )
+    }
+
+    /// Coalesce high-frequency mouse wheel / drag deltas so 60-120Hz input stays locked to cursor with zero lag buildup.
+    fn queue_or_launch_interactive(&mut self, op: MedicalInteractiveOp) -> Task<Message> {
+        if self.state.medical_studio.interactive_in_flight {
+            match (&mut self.state.medical_studio.pending_interactive, op) {
+                (
+                    Some(MedicalInteractiveOp::StepSlice { viewport: v0, delta: d0 }),
+                    MedicalInteractiveOp::StepSlice { viewport: v1, delta: d1 },
+                ) if *v0 == v1 => {
+                    *d0 += d1;
+                }
+                (
+                    Some(MedicalInteractiveOp::DragWindow {
+                        viewport: v0,
+                        delta_width: w0,
+                        delta_center: c0,
+                    }),
+                    MedicalInteractiveOp::DragWindow {
+                        viewport: v1,
+                        delta_width: w1,
+                        delta_center: c1,
+                    },
+                ) if *v0 == v1 => {
+                    *w0 += w1;
+                    *c0 += c1;
+                }
+                (
+                    Some(MedicalInteractiveOp::DragPan {
+                        viewport: v0,
+                        delta_pan_x: x0,
+                        delta_pan_y: y0,
+                    }),
+                    MedicalInteractiveOp::DragPan {
+                        viewport: v1,
+                        delta_pan_x: x1,
+                        delta_pan_y: y1,
+                    },
+                ) if *v0 == v1 => {
+                    *x0 += x1;
+                    *y0 += y1;
+                }
+                (
+                    Some(MedicalInteractiveOp::Orbit3d {
+                        viewport: v0,
+                        delta_yaw: y0,
+                        delta_pitch: p0,
+                    }),
+                    MedicalInteractiveOp::Orbit3d {
+                        viewport: v1,
+                        delta_yaw: y1,
+                        delta_pitch: p1,
+                    },
+                ) if *v0 == v1 => {
+                    *y0 += y1;
+                    *p0 += p1;
+                }
+                (slot, next) => *slot = Some(next),
+            }
+            return Task::none();
+        }
+        self.launch_interactive_op(op)
+    }
+
+    fn launch_interactive_op(&mut self, op: MedicalInteractiveOp) -> Task<Message> {
+        let Some(client) = self.state.client.clone() else {
+            return Task::none();
+        };
+        let (payload, target_vp, sync_all, draft) = match op {
+            MedicalInteractiveOp::StepSlice { viewport, delta } => (
+                json!({ "action": "goto_slice", "viewport": viewport, "delta": delta }),
+                viewport,
+                true,
+                false,
+            ),
+            MedicalInteractiveOp::DragWindow {
+                viewport,
+                delta_width,
+                delta_center,
+            } => (
+                json!({
+                    "action": "set_window",
+                    "viewport": viewport,
+                    "delta_width": delta_width,
+                    "delta_center": delta_center
+                }),
+                viewport,
+                false,
+                false,
+            ),
+            MedicalInteractiveOp::DragPan {
+                viewport,
+                delta_pan_x,
+                delta_pan_y,
+            } => {
+                let is_3d = self
+                    .state
+                    .medical_studio
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.viewports.get(viewport))
+                    .is_some_and(|v| v.view_mode == "volume3d");
+                (
+                    json!({
+                        "action": "set_transform",
+                        "viewport": viewport,
+                        "delta_pan_x": delta_pan_x,
+                        "delta_pan_y": delta_pan_y
+                    }),
+                    viewport,
+                    false,
+                    is_3d,
+                )
+            }
+            MedicalInteractiveOp::Orbit3d {
+                viewport,
+                delta_yaw,
+                delta_pitch,
+            } => (
+                json!({
+                    "action": "set_3d",
+                    "viewport": viewport,
+                    "delta_yaw": delta_yaw,
+                    "delta_pitch": delta_pitch
+                }),
+                viewport,
+                false,
+                true,
+            ),
+        };
+        self.state.medical_studio.interactive_in_flight = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let snap = client
+                        .medical_action_snapshot(&payload)
+                        .map_err(|e| e.to_string())?;
+                    let visible = snap.visible_viewport_count();
+                    let indices: Vec<usize> = if sync_all && snap.sync_scroll {
+                        (0..visible)
+                            .filter(|&i| {
+                                snap.viewports
+                                    .get(i)
+                                    .is_some_and(|v| v.series_id.is_some() && v.view_mode != "volume3d")
+                            })
+                            .collect()
+                    } else if target_vp < visible
+                        && snap
+                            .viewports
+                            .get(target_vp)
+                            .is_some_and(|v| v.series_id.is_some())
+                    {
+                        vec![target_vp]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut frames = Vec::with_capacity(indices.len());
+                    for idx in indices {
+                        let (w, h, rev, rgba) = client
+                            .medical_viewport_rgba(idx, 512, 512, draft)
+                            .map_err(|e| e.to_string())?;
+                        frames.push((idx, w, h, rev, rgba));
+                    }
+                    Ok((snap, frames))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |result| Message::Medical(MedicalMessage::InteractiveFrameDone { result, draft }),
+        )
+    }
+
     fn run_medical_action(&mut self, payload: Value) -> Task<Message> {
         let Some(client) = self.state.client.clone() else {
             let msg = "本地内核尚未连接完成，请稍候 1~2 秒后再点击打开".to_string();
@@ -755,8 +1044,9 @@ impl QuickAgentApp {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || -> Result<MedicalSnapshot, String> {
-                    client.medical_action(&payload).map_err(|e| e.to_string())?;
-                    client.medical_state().map_err(|e| e.to_string())
+                    client
+                        .medical_action_snapshot(&payload)
+                        .map_err(|e| e.to_string())
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))

@@ -10,6 +10,36 @@ use crate::model::*;
 use crate::render;
 
 impl MedicalWorkspace {
+    /// Render a single viewport directly to raw RGBA bytes (zero PNG encode/decode overhead for 60 FPS UI).
+    /// When `draft` is true, 3D volume raymarching uses fast interactive resolution & step size.
+    pub fn render_viewport_rgba(
+        &self,
+        viewport_index: usize,
+        width: u32,
+        height: u32,
+        burn_hud: bool,
+        draft: bool,
+    ) -> Result<(u32, u32, u64, Vec<u8>)> {
+        let g = self.inner.read().expect("lock");
+        let vp = g
+            .viewports
+            .get(viewport_index)
+            .ok_or_else(|| anyhow!("invalid viewport index {viewport_index}"))?;
+        let sid = vp
+            .series_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("viewport {viewport_index} has no loaded series"))?;
+        let series = g
+            .series_map
+            .get(sid)
+            .ok_or_else(|| anyhow!("series `{sid}` not found"))?;
+        let img = self.render_viewport_rgba_locked_ex(
+            &g, series, vp, width, height, burn_hud, draft,
+        )?;
+        let (w, h) = img.dimensions();
+        Ok((w, h, g.revision, img.into_raw()))
+    }
+
     /// Render a single viewport to PNG bytes.
     pub fn render_viewport_png(
         &self,
@@ -55,12 +85,30 @@ impl MedicalWorkspace {
         height: u32,
         burn_hud: bool,
     ) -> Result<RgbaImage> {
+        self.render_viewport_rgba_locked_ex(g, series, vp, width, height, burn_hud, false)
+    }
+
+    pub(super) fn render_viewport_rgba_locked_ex(
+        &self,
+        g: &WorkspaceInner,
+        series: &LoadedSeries,
+        vp: &ViewportState,
+        width: u32,
+        height: u32,
+        burn_hud: bool,
+        draft: bool,
+    ) -> Result<RgbaImage> {
         let sid = series.series_id.as_str();
         if vp.view_mode == ViewMode::Volume3d {
             let vol = series
                 .volume()
                 .ok_or_else(|| anyhow!("failed to build 3D volume for `{sid}`"))?;
-            return Ok(vol.render_volume_3d_rgba(vp, width, height));
+            let (rw, rh) = if draft {
+                (width.min(224), height.min(224))
+            } else {
+                (width, height)
+            };
+            return Ok(vol.render_volume_3d_rgba_quality(vp, rw, rh, draft));
         }
 
         let anns: Vec<Annotation> = if vp.show_annotations {

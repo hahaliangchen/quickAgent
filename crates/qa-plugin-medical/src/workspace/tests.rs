@@ -185,4 +185,49 @@ fn quad_mpr_slab_and_3d_volume_rendering_with_axial_annotations() {
         sag_png, sag_marked,
         "Sagittal freehand_loop annotation must visibly render on Sagittal plane"
     );
+
+    // Raw RGBA fast-path (both full and interactive draft 3D)
+    let (rw, rh, rev_full, rgba_full) = ws.render_viewport_rgba(3, 256, 256, false, false).unwrap();
+    assert_eq!((rw, rh), (256, 256));
+    assert!(rev_full > 0);
+    assert_eq!(rgba_full.len(), 256 * 256 * 4);
+    let (dw, dh, _, rgba_draft) = ws.render_viewport_rgba(3, 512, 512, false, true).unwrap();
+    assert_eq!((dw, dh), (224, 224));
+    assert_eq!(rgba_draft.len(), 224 * 224 * 4);
+}
+
+#[test]
+fn multi_study_append_and_close_preserve_existing_cts() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let s1 = dir1.path().join("case_a");
+    let s2 = dir2.path().join("case_b");
+    crate::phantom::generate_demo_chest_ct(&s1).unwrap();
+    crate::phantom::generate_demo_chest_ct(&s2).unwrap();
+
+    // Open single-series CT A (folder containing only series_01)
+    let ws = MedicalWorkspace::new();
+    let snap1 = ws
+        .open_path_with_mode(&s1.join("series_01_chest_ct_current"), false)
+        .unwrap();
+    assert_eq!(snap1.studies.len(), 1);
+    assert_eq!(snap1.layout, LayoutMode::Single);
+    assert_eq!(snap1.viewports[0].series_id.as_deref(), Some("S01"));
+
+    // Append CT B -> keeps CT A, auto-upgrades to 1x2 SideBySide, binds CT B into viewport 1!
+    let snap2 = ws
+        .open_path_with_mode(&s2.join("series_01_chest_ct_current"), true)
+        .unwrap();
+    assert_eq!(snap2.studies.len(), 2);
+    assert_eq!(snap2.layout, LayoutMode::SideBySide);
+    assert_eq!(snap2.viewports[0].series_id.as_deref(), Some("S01"));
+    assert_eq!(snap2.viewports[1].series_id.as_deref(), Some("S02"));
+    assert_eq!(snap2.active_viewport, 1);
+
+    // Close CT A -> CT B remains open cleanly and moves to viewport 0
+    let uid_a = snap2.studies[0].study_uid.clone();
+    let snap3 = ws.close_study(&uid_a).unwrap();
+    assert_eq!(snap3.studies.len(), 1);
+    assert_eq!(snap3.layout, LayoutMode::Single);
+    assert_eq!(snap3.viewports[0].series_id.as_deref(), Some("S02"));
 }

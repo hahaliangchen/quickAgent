@@ -63,6 +63,14 @@ impl MedicalToolMode {
 }
 
 #[derive(Debug, Clone)]
+pub enum MedicalInteractiveOp {
+    StepSlice { viewport: usize, delta: i32 },
+    DragWindow { viewport: usize, delta_width: f64, delta_center: f64 },
+    DragPan { viewport: usize, delta_pan_x: f64, delta_pan_y: f64 },
+    Orbit3d { viewport: usize, delta_yaw: f64, delta_pitch: f64 },
+}
+
+#[derive(Debug, Clone)]
 pub struct MedicalStudioState {
     pub snapshot: Option<MedicalSnapshot>,
     pub viewport_images: [Option<iced::widget::image::Handle>; 4],
@@ -79,6 +87,9 @@ pub struct MedicalStudioState {
     pub export_alias: String,
     pub cine_playing: bool,
     pub loading: bool,
+    pub interactive_in_flight: bool,
+    pub pending_interactive: Option<MedicalInteractiveOp>,
+    pub pending_hq_viewport: Option<usize>,
     pub error: Option<String>,
     pub status: Option<String>,
     pub action_seq: u64,
@@ -103,6 +114,9 @@ impl Default for MedicalStudioState {
             export_alias: "ANON-CASE".to_string(),
             cine_playing: false,
             loading: false,
+            interactive_in_flight: false,
+            pending_interactive: None,
+            pending_hq_viewport: None,
             error: None,
             status: None,
             action_seq: 0,
@@ -120,13 +134,23 @@ pub enum MedicalMessage {
     ActionLoaded(Result<MedicalSnapshot, String>),
     ClearError,
     ViewportImageLoaded(usize, u64, Result<Vec<u8>, String>),
+    ViewportRgbaLoaded(usize, u64, Result<(u32, u32, Vec<u8>), String>),
+    InteractiveFrameDone {
+        result: Result<(MedicalSnapshot, Vec<(usize, u32, u32, u64, Vec<u8>)>), String>,
+        draft: bool,
+    },
+    InteractiveDragEnded(usize),
     SeriesThumbLoaded(String, Result<Vec<u8>, String>),
     LoadDemo,
     PathInputChanged(String),
     OpenPath,
     PickFolder,
     PickFile,
+    PickFolderAppend,
+    PickFileAppend,
     PickedPath(Option<String>),
+    PickedPathWithMode { path: Option<String>, append: bool },
+    CloseStudy(String),
     SetLayout(String),
     SelectViewport(usize),
     LoadSeries { viewport: usize, series_id: String },

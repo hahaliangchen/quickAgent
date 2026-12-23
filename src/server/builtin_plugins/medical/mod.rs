@@ -148,9 +148,11 @@ pub(crate) async fn execute_tool(
                     .as_str()
                     .context("provide `path` or set `demo: true`")?;
                 let resolved = resolve_path(&root_owned, raw);
+                let append = args["append"].as_bool().unwrap_or(false);
                 json!({
                     "action": "open_study",
                     "path": resolved,
+                    "append": append,
                 })
             };
             let res = tokio::task::spawn_blocking(move || ws.apply_action(payload)).await??;

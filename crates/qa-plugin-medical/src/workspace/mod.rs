@@ -34,6 +34,7 @@ pub(super) struct UndoFrame {
 
 pub(super) struct WorkspaceInner {
     pub revision: u64,
+    pub next_series_seq: usize,
     pub loaded_root: Option<String>,
     pub studies: Vec<StudySummary>,
     pub series_map: HashMap<String, LoadedSeries>,
@@ -54,6 +55,7 @@ impl Default for WorkspaceInner {
     fn default() -> Self {
         Self {
             revision: 1,
+            next_series_seq: 1,
             loaded_root: None,
             studies: Vec::new(),
             series_map: HashMap::new(),
@@ -95,30 +97,174 @@ impl MedicalWorkspace {
     }
 
     pub fn open_path(&self, path: &Path) -> Result<WorkspaceSnapshot> {
-        let collection = dicom_io::load_path(path)?;
+        self.open_path_with_mode(path, false)
+    }
+
+    /// Open a DICOM file/directory/ZIP. When `append` is true and studies are already loaded,
+    /// keeps all existing CT/MR studies open, assigns collision-free series IDs, and automatically
+    /// places the newly opened study into an adjacent viewport (`1x2` / `2x2`) for side-by-side comparison.
+    pub fn open_path_with_mode(&self, path: &Path, append: bool) -> Result<WorkspaceSnapshot> {
+        let mut collection = dicom_io::load_path(path)?;
         let mut g = self.inner.write().expect("medical workspace lock poisoned");
-        g.loaded_root = Some(clean_path_display(path));
-        g.studies = collection.studies;
-        g.series_map = collection.series_map;
-        g.series_order = collection.series_order;
-        g.annotations.clear();
-        g.last_probe = None;
-        g.undo_stack.clear();
-        g.redo_stack.clear();
-        g.active_viewport = 0;
-        g.crosshair_norm = [0.5, 0.5, 0.5];
+        let root_str = clean_path_display(path);
 
-        g.layout = if g.series_order.len() >= 2 {
-            LayoutMode::SideBySide
-        } else {
-            LayoutMode::Single
-        };
+        if !append || g.studies.is_empty() {
+            g.loaded_root = Some(root_str);
+            g.studies = collection.studies;
+            g.series_map = collection.series_map;
+            g.series_order = collection.series_order;
+            g.next_series_seq = g.series_order.len() + 1;
+            g.annotations.clear();
+            g.last_probe = None;
+            g.undo_stack.clear();
+            g.redo_stack.clear();
+            g.active_viewport = 0;
+            g.crosshair_norm = [0.5, 0.5, 0.5];
 
-        for idx in 0..4 {
-            g.viewports[idx] = ViewportState::empty(idx);
-            if let Some(sid) = g.series_order.get(idx).cloned() {
-                g.bind_series_to_viewport(idx, &sid);
+            g.layout = if g.series_order.len() >= 2 {
+                LayoutMode::SideBySide
+            } else {
+                LayoutMode::Single
+            };
+
+            for idx in 0..4 {
+                g.viewports[idx] = ViewportState::empty(idx);
+                if let Some(sid) = g.series_order.get(idx).cloned() {
+                    g.bind_series_to_viewport(idx, &sid);
+                }
             }
+            g.bump();
+            return Ok(g.snapshot());
+        }
+
+        // Append mode: preserve existing studies and assign collision-free Study UIDs & Series IDs.
+        g.push_undo();
+        let mut new_primary_sids = Vec::new();
+        for mut study in collection.studies {
+            // Ensure unique study_uid if the user appends a second copy or overlapping study UID
+            let mut uid = study.study_uid.clone();
+            let mut suffix = 2usize;
+            while g.studies.iter().any(|existing| existing.study_uid == uid) {
+                uid = format!("{}#{}", study.study_uid, suffix);
+                suffix += 1;
+            }
+            study.study_uid = uid.clone();
+
+            for s_summary in &mut study.series {
+                let old_sid = s_summary.series_id.clone();
+                let new_sid = format!("S{:02}", g.next_series_seq);
+                g.next_series_seq += 1;
+                s_summary.series_id = new_sid.clone();
+                s_summary.study_uid = uid.clone();
+
+                if let Some(mut loaded) = collection.series_map.remove(&old_sid) {
+                    loaded.series_id = new_sid.clone();
+                    loaded.study_uid = uid.clone();
+                    g.series_map.insert(new_sid.clone(), loaded);
+                    g.series_order.push(new_sid.clone());
+                    new_primary_sids.push(new_sid);
+                }
+            }
+            g.studies.push(study);
+        }
+
+        // Auto-place the newly appended CT into an adjacent viewport for instant side-by-side comparison.
+        if let Some(first_new_sid) = new_primary_sids.first().cloned() {
+            let target_vp = match g.layout {
+                LayoutMode::Single => {
+                    g.layout = LayoutMode::SideBySide;
+                    1
+                }
+                LayoutMode::SideBySide | LayoutMode::Stacked => {
+                    if g.viewports[1].series_id.is_none() {
+                        1
+                    } else {
+                        g.layout = LayoutMode::Grid2x2;
+                        2
+                    }
+                }
+                LayoutMode::Grid2x2 => (0..4)
+                    .find(|&i| g.viewports[i].series_id.is_none())
+                    .unwrap_or(3),
+            };
+            g.bind_series_to_viewport(target_vp, &first_new_sid);
+            g.active_viewport = target_vp;
+            // If we upgraded to Grid2x2 and have a second new series, populate viewport 3 too.
+            if g.layout == LayoutMode::Grid2x2
+                && target_vp == 2
+                && g.viewports[3].series_id.is_none()
+                && let Some(second_sid) = new_primary_sids.get(1)
+            {
+                g.bind_series_to_viewport(3, second_sid);
+            }
+        }
+        g.loaded_root = Some(root_str);
+        g.bump();
+        Ok(g.snapshot())
+    }
+
+    /// Close a single loaded study by `study_uid` without affecting other open CT/MR studies.
+    pub fn close_study(&self, study_uid: &str) -> Result<WorkspaceSnapshot> {
+        let mut g = self.inner.write().expect("medical workspace lock poisoned");
+        let Some(pos) = g.studies.iter().position(|s| s.study_uid == study_uid) else {
+            bail!("未找到对应病例：{study_uid}");
+        };
+        g.push_undo();
+        let removed = g.studies.remove(pos);
+        let removed_sids: std::collections::HashSet<String> =
+            removed.series.into_iter().map(|s| s.series_id).collect();
+        for sid in &removed_sids {
+            g.series_map.remove(sid);
+        }
+        g.series_order.retain(|sid| !removed_sids.contains(sid));
+        g.annotations.retain(|a| !removed_sids.contains(&a.series_id));
+
+        if g.studies.is_empty() {
+            g.loaded_root = None;
+            g.layout = LayoutMode::Single;
+            g.active_viewport = 0;
+            g.last_probe = None;
+            for idx in 0..4 {
+                g.viewports[idx] = ViewportState::empty(idx);
+            }
+            g.bump();
+            return Ok(g.snapshot());
+        }
+
+        let fallback_sid = g.series_order.first().cloned();
+        for idx in 0..4 {
+            let needs_clear = g.viewports[idx]
+                .series_id
+                .as_deref()
+                .is_some_and(|sid| removed_sids.contains(sid));
+            if needs_clear {
+                g.viewports[idx] = ViewportState::empty(idx);
+            }
+        }
+        // Collapse layout cleanly if 0 or 1 visible viewports remain occupied.
+        let occupied_indices: Vec<usize> = (0..g.layout.viewport_count())
+            .filter(|&i| g.viewports[i].series_id.is_some())
+            .collect();
+        if occupied_indices.is_empty() {
+            if let Some(ref sid) = fallback_sid {
+                g.bind_series_to_viewport(0, sid);
+            }
+            g.layout = LayoutMode::Single;
+            g.active_viewport = 0;
+        } else if occupied_indices.len() == 1 {
+            let only = occupied_indices[0];
+            if only != 0 {
+                let moved = g.viewports[only].clone();
+                g.viewports[0] = moved;
+                g.viewports[0].index = 0;
+                g.viewports[only] = ViewportState::empty(only);
+            }
+            g.layout = LayoutMode::Single;
+            g.active_viewport = 0;
+        } else if g.active_viewport >= g.layout.viewport_count()
+            || g.viewports[g.active_viewport].series_id.is_none()
+        {
+            g.active_viewport = occupied_indices[0];
         }
         g.bump();
         Ok(g.snapshot())
@@ -160,7 +306,16 @@ impl MedicalWorkspace {
                 let raw = args["path"]
                     .as_str()
                     .ok_or_else(|| anyhow!("missing `path`"))?;
-                Ok(serde_json::to_value(self.open_path(Path::new(raw))?)?)
+                let append = args["append"].as_bool().unwrap_or(false);
+                Ok(serde_json::to_value(
+                    self.open_path_with_mode(Path::new(raw), append)?,
+                )?)
+            }
+            "close_study" => {
+                let uid = args["study_uid"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing `study_uid`"))?;
+                Ok(serde_json::to_value(self.close_study(uid)?)?)
             }
             "load_demo" => {
                 let dir = args["cache_dir"]
