@@ -108,6 +108,23 @@ impl EmbeddedKernel {
         self.get_task_events_page(task_id, after_seq, None, None).await
     }
 
+    /// One page of the event tree, without binding a loopback listener.
+    pub async fn get_task_event_tree(
+        &self,
+        task_id: &str,
+        tree_id: Option<&str>,
+        snapshot_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Value> {
+        crate::context::session_history::read(
+            self.0.services.agent.workspace.root(),
+            task_id,
+            &serde_json::json!({"view":"tree","tree_id":tree_id,"snapshot_seq":snapshot_seq,
+                "after_seq":after_seq,"limit":limit}),
+        ).await
+    }
+
     pub async fn get_task_events_page(
         &self,
         task_id: &str,

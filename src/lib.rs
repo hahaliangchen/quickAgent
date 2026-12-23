@@ -6,6 +6,7 @@ mod resources;
 mod index;
 mod media;
 pub mod memory_trim;
+pub mod session_metrics;
 pub mod platform;
 #[doc(hidden)]
 pub mod plugin_host;

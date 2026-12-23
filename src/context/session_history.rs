@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::Path;
 mod index;
+pub(crate) mod tree;
 pub(crate) mod turn_record;
 
 /// Stored content as read back from the database: plain text, or the JSON
@@ -291,6 +292,9 @@ fn read_saved(
     snapshot: i64,
     project_cutoff: i64,
 ) -> Result<Value> {
+    if args["view"] == "tree" {
+        return tree::read(conn, task, args, snapshot);
+    }
     if args["view"] == "index" {
         return index::read(conn, task, args, snapshot);
     }

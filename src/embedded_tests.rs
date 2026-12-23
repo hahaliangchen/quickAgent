@@ -31,6 +31,9 @@ async fn direct_operations_and_broadcast_work_without_binding_http() {
     assert_eq!(event.kind, "turn/start");
     let page = kernel.get_task_events("task", None).await.unwrap();
     assert_eq!(page.high_water, Some(event.seq));
+    let tree = kernel.get_task_event_tree("task", None, page.high_water, None, Some(1)).await.unwrap();
+    assert_eq!(tree["entries"][0]["kind"], "turn");
+    assert_eq!(tree["entries"][0]["seq"], event.seq);
     assert_eq!(page.events[0].kind, event.kind);
     assert!(kernel.get_task_events("task", Some(event.seq)).await.unwrap().events.is_empty());
     assert!(kernel.send_message("task", json!({"prompt":"hi"})).await.is_err());

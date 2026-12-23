@@ -807,6 +807,8 @@ fn fetch_and_preview_large_tool_result(
     Ok(preview)
 }
 
+mod history_metrics;
+
 fn history_events(
     conn: &mut rusqlite::Connection,
     task_id: &str,
@@ -1014,6 +1016,8 @@ pub async fn get_events(
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct TaskEventsPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<crate::session_metrics::HistoryMetrics>,
     pub events: Vec<HttpEvent>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
@@ -1044,7 +1048,17 @@ pub(crate) async fn read_task_events_page(
                 history_events(&mut conn, &task_id, before_seq, clean_limit, include_debug)?;
             (events, false, high_water, has_more, oldest_seq)
         };
+        let metrics = if reset || (before_seq.is_none() && after_seq.is_none()) {
+            let through = high_water.or_else(|| events.last().map(|e| e.seq)).unwrap_or(-1);
+            match crate::context::session_history::tree::store::metrics(&conn, &task_id, through)? {
+                Some(metrics) => Some(metrics),
+                None => Some(history_metrics::read(&conn, &task_id, through)?),
+            }
+        } else {
+            None
+        };
         let page = TaskEventsPage {
+            metrics,
             events,
             reset,
             high_water,

@@ -189,6 +189,7 @@ pub fn rewind(root: &std::path::Path, task: &str, turn: usize) -> Result<Value> 
     // Old databases may have events inserted outside the allocator. Preserve
     // their identities before deleting them, too.
     tx.execute("UPDATE agent_tasks SET event_high_water=MAX(event_high_water,COALESCE((SELECT MAX(seq) FROM agent_task_events WHERE task_id=?1),-1)) WHERE id=?1", [task])?;
+    crate::context::session_history::tree::store::retire(&tx,task,start)?;
     crate::context::context_assets::rewind(&tx, task, start)?;
     tx.execute(
         "DELETE FROM agent_task_events WHERE task_id=?1 AND seq>=?2",

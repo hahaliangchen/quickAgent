@@ -11,7 +11,7 @@ use std::{path::PathBuf, pin::Pin, sync::{Arc, OnceLock}, time::Duration};
 use tokio::{io::AsyncBufReadExt, runtime::Handle};
 use tokio_util::io::StreamReader;
 
-pub use codex_workspace_mcp::{TaskEvent, TaskEventsPage, memory_trim, platform};
+pub use codex_workspace_mcp::{TaskEvent, TaskEventsPage, memory_trim, platform, session_metrics};
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<TaskEvent>> + Send>>;
 
 #[derive(Clone)]
@@ -192,6 +192,22 @@ impl Bridge {
 
     pub fn get_task_events(&self, task_id: &str, after: Option<i64>) -> Result<TaskEventsPage> {
         self.get_task_events_page(task_id, after, None, None)
+    }
+
+    pub fn get_task_event_tree(&self, task: &str, node: &str, snapshot: Option<i64>, after: Option<i64>) -> Result<Value> {
+        match &self.driver {
+            Driver::Embedded { kernel, runtime } => {
+                runtime.block_on(kernel.get_task_event_tree(task, Some(node), snapshot, after, Some(40)))
+            }
+            Driver::RemoteHttp => {
+                let id = urlencoding::encode(task);
+                let node = urlencoding::encode(node);
+                let mut path = format!("/agent/tasks/{id}/event-tree?tree_id={node}&limit=40");
+                if let Some(seq) = snapshot { path.push_str(&format!("&snapshot_seq={seq}")); }
+                if let Some(seq) = after { path.push_str(&format!("&after_seq={seq}")); }
+                self.get_json(&path, false)
+            }
+        }
     }
 
     pub fn get_task_events_page(
