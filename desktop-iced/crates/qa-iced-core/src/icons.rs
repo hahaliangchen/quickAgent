@@ -174,6 +174,7 @@ static STUDIO_DATABASE_PNG: &[u8] = include_bytes!("../../../assets/studio-icons
 static STUDIO_DESIGN_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/design.png");
 static STUDIO_MEDICAL_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/medical.png");
 static STUDIO_NES_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/nes.png");
+static STUDIO_3D_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/studio3d.png");
 
 /// Decode an embedded HD RGBA PNG, area-downsample in premultiplied space to `dst_px`,
 /// restore straight RGBA, and bleed transparent neighbor RGB so GPU bilinear sampling has zero fringe.
@@ -1664,6 +1665,8 @@ fn studio_png_bytes(slot_id: &str) -> Option<&'static [u8]> {
         Some(STUDIO_MEDICAL_PNG)
     } else if lower == "nes" || lower == "fc" || lower == "famicom" || lower == "retro" {
         Some(STUDIO_NES_PNG)
+    } else if lower == "studio3d" || lower == "3d" || lower == "blender" || lower == "glb" || lower == "obj" {
+        Some(STUDIO_3D_PNG)
     } else {
         None
     }
@@ -1688,6 +1691,15 @@ const STUDIO_MEDICAL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" v
   <circle cx="24" cy="24" r="2.2" fill="#0E7490"/>
 </svg>"##;
 
+const STUDIO_3D_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <rect x="4" y="4" width="40" height="40" rx="12" fill="#1E293B"/>
+  <polygon points="24,10 37,17.5 24,25 11,17.5" fill="#F59E0B"/>
+  <polygon points="11,17.5 24,25 24,38.5 11,31" fill="#0EA5E9"/>
+  <polygon points="37,17.5 24,25 24,38.5 37,31" fill="#0284C7"/>
+  <polyline points="24,10 24,25 37,17.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.4" stroke-linejoin="round"/>
+  <circle cx="24" cy="25" r="2.2" fill="#FFFFFF"/>
+</svg>"##;
+
 /// Renders the HD flat-clay transparent PNG icon for an Office Studio slot
 /// (`ppt`, `word`, `markdown`, `excel`, `pdf`, `db`/`database`, `design`), with Material SVG fallback for custom slots.
 pub fn material_studio_icon<'a, M: 'a>(slot_id: &str, size: f32) -> Element<'a, M> {
@@ -1705,6 +1717,9 @@ pub fn material_studio_icon<'a, M: 'a>(slot_id: &str, size: f32) -> Element<'a, 
     }
     if lower == "medical" || lower == "dicom" || lower == "dcm" {
         return material_icon_widget(STUDIO_MEDICAL_SVG, size);
+    }
+    if lower == "studio3d" || lower == "3d" || lower == "blender" || lower == "glb" || lower == "obj" {
+        return material_icon_widget(STUDIO_3D_SVG, size);
     }
     material_icon_widget(MAT_DOCUMENT, size)
 }

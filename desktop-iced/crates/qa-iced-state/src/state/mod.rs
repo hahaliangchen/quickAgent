@@ -7,6 +7,7 @@ mod db_diagnosis;
 mod design_studio;
 mod medical_studio;
 mod nes_studio;
+mod studio3d;
 mod editor;
 mod event_index;
 mod excel_studio;
@@ -29,6 +30,7 @@ pub use db_diagnosis::*;
 pub use design_studio::*;
 pub use medical_studio::*;
 pub use nes_studio::*;
+pub use studio3d::*;
 pub use editor::*;
 pub use event_index::EventIndex;
 pub use excel_studio::*;
@@ -247,6 +249,7 @@ pub struct AppRuntime {
     pub design_studio: DesignStudioState,
     pub medical_studio: MedicalStudioState,
     pub nes_studio: NesStudioState,
+    pub studio3d: Studio3DState,
     /// Most recently active concrete Office Studio app (Word/Excel/Design/NES/etc.) so switching
     /// back from Home/Code/Git resumes where the user left off instead of dropping them at the hub.
     pub last_office_dock: Option<ActiveDock>,
@@ -557,6 +560,7 @@ impl AppRuntime {
                 | ActiveDock::Design
                 | ActiveDock::Medical
                 | ActiveDock::Nes
+                | ActiveDock::Studio3D
         ) || (self.active_dock == ActiveDock::Workbench
             && self.workbench_mode == WorkbenchMode::Flows)
     }
@@ -696,13 +700,27 @@ impl AppRuntime {
                     None
                 }
             }
+            "studio3d" => {
+                if self.studio3d.current_file_path.is_some()
+                    || !self.studio3d.undo_stack.is_empty()
+                    || is_last
+                {
+                    Some(basename_or(
+                        self.studio3d.current_file_path.as_deref(),
+                        &self.studio3d.scene.title,
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
 
     /// List all currently active/open Office Studio apps, with `last_office_dock` prioritized first.
     pub fn running_office_apps(&self) -> Vec<(ActiveDock, &'static str, &'static str, String)> {
-        const ORDER: [ActiveDock; 9] = [
+        const ORDER: [ActiveDock; 10] = [
+            ActiveDock::Studio3D,
             ActiveDock::Nes,
             ActiveDock::Word,
             ActiveDock::Excel,
@@ -1138,6 +1156,7 @@ impl AppRuntime {
             ActiveDock::Design
                 | ActiveDock::Medical
                 | ActiveDock::Nes
+                | ActiveDock::Studio3D
                 | ActiveDock::Word
                 | ActiveDock::Excel
                 | ActiveDock::Pdf

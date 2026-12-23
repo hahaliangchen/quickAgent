@@ -26,6 +26,8 @@ members = [
 resolver = "3"
 
 [dependencies]
+qa-3d-core = { path = "../crates/qa-3d-core" }
+qa-3d-renderer = { path = "../crates/qa-3d-renderer" }
 qa-iced-core = { path = "crates/qa-iced-core" }
 qa-iced-kernel = { path = "crates/qa-iced-kernel" }
 qa-iced-state = { path = "crates/qa-iced-state" }
@@ -50,7 +52,7 @@ roxmltree = "0.20"
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
 tempfile = "3"
 cosmic-text = "0.19.0"
-iced = { version = "0.14.0", features = ["image", "svg", "advanced", "canvas", "tokio", "sysinfo"] }
+iced = { version = "0.14.0", features = ["image", "svg", "advanced", "canvas", "wgpu", "tokio", "sysinfo"] }
 iced_highlighter = "0.14.0"
 iced_runtime = "0.14.0"
 ignore = "0.4.25"

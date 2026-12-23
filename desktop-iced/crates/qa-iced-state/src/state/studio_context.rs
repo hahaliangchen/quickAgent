@@ -933,6 +933,7 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         ActiveDock::Design => design_context(&app.design_studio),
         ActiveDock::Medical => medical_context(&app.medical_studio),
         ActiveDock::Nes => nes_context(&app.nes_studio),
+        ActiveDock::Studio3D => studio3d_context(&app.studio3d),
         _ => return None,
     };
 
@@ -940,6 +941,29 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         None
     } else {
         Some(ctx)
+    }
+}
+
+fn studio3d_context(st: &crate::state::Studio3DState) -> StudioContextTag {
+    let (vis, verts, tris) = st.scene.total_stats();
+    let sel = st
+        .scene
+        .selected_node()
+        .map(|n| format!("选中「{}」", n.name))
+        .unwrap_or_else(|| "未选中物体".into());
+    StudioContextTag {
+        id: format!("studio3d:rev{}:sel{:?}", st.scene.revision, st.scene.selected_id),
+        badge: "建模工厂".into(),
+        detail: format!("{} · {} 对象", st.scene.title, vis),
+        prompt_text: format!(
+            "当前处于纯 Rust WGPU 建模工厂，场景「{}」（着色模式：{}，可见对象 {} 个，{} 顶点 / {} 三角面，{}）。支持 .glb / .obj 资产导入导出与实时 PBR 光影编辑。",
+            st.scene.title,
+            st.scene.shading.label(),
+            vis,
+            verts,
+            tris,
+            sel,
+        ),
     }
 }
 

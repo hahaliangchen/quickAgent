@@ -8,6 +8,8 @@ repository = "https://github.com/hahaliangchen/quickAgent"
 [workspace]
 members = [
     "quickagent-bridge",
+    "crates/qa-3d-core",
+    "crates/qa-3d-renderer",
     "crates/qa-agent-vm",
     "crates/qa-code-index",
     "crates/qa-plugin-design",

@@ -8,9 +8,11 @@ description = "Office & Design Studio views (Word, Excel, PPT, PDF, Markdown, De
 
 [dependencies]
 excel-editor-engine = { path = "../../../office/crates/excel-server" }
-iced = { version = "0.14.0", features = ["image", "svg", "advanced", "canvas", "tokio", "sysinfo"] }
+iced = { version = "0.14.0", features = ["image", "svg", "advanced", "canvas", "wgpu", "tokio", "sysinfo"] }
 iced_highlighter = "0.14.0"
 iced_runtime = "0.14.0"
+qa-3d-core = { path = "../../../crates/qa-3d-core" }
+qa-3d-renderer = { path = "../../../crates/qa-3d-renderer" }
 qa-iced-core = { path = "../qa-iced-core" }
 qa-iced-kernel = { path = "../qa-iced-kernel" }
 qa-iced-state = { path = "../qa-iced-state" }

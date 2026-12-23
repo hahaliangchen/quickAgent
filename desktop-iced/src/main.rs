@@ -243,6 +243,7 @@ impl QuickAgentApp {
             design_studio: DesignStudioState::default(),
             medical_studio: MedicalStudioState::default(),
             nes_studio: NesStudioState::default(),
+            studio3d: Studio3DState::default(),
             last_office_dock: None,
             nes_auto_paused_on_leave: false,
             external_studio_context: None,
@@ -938,6 +939,7 @@ impl QuickAgentApp {
             ActiveDock::Design => views::office::view_design_studio(&self.state, p),
             ActiveDock::Medical => views::office::view_medical_studio(&self.state, p),
             ActiveDock::Nes => views::office::view_nes_studio(&self.state, p),
+            ActiveDock::Studio3D => views::office::view_studio3d(&self.state, p),
         };
 
         let make_resizer = |side: ResizeSide| views::panel_resizer(&self.state, side, p);

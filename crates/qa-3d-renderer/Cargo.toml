@@ -1,0 +1,13 @@
+[package]
+name = "qa-3d-renderer"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "WGPU 27 native PBR 3D renderer (DX12/Vulkan/Metal + headless offscreen export) for QuickAgent 3D Studio"
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.18", features = ["derive"] }
+glam = "0.25"
+qa-3d-core = { path = "../qa-3d-core" }
+wgpu = "27.0"

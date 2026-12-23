@@ -18,6 +18,7 @@ pub enum ActiveDock {
     Design,
     Medical,
     Nes,
+    Studio3D,
 }
 
 impl ActiveDock {
@@ -34,6 +35,7 @@ impl ActiveDock {
                 | Self::Design
                 | Self::Medical
                 | Self::Nes
+                | Self::Studio3D
         )
     }
 
@@ -54,6 +56,7 @@ impl ActiveDock {
             Self::Design => Some("design"),
             Self::Medical => Some("medical"),
             Self::Nes => Some("nes"),
+            Self::Studio3D => Some("studio3d"),
             _ => None,
         }
     }
@@ -69,6 +72,7 @@ impl ActiveDock {
             "design" => Some(Self::Design),
             "medical" => Some(Self::Medical),
             "nes" => Some(Self::Nes),
+            "studio3d" => Some(Self::Studio3D),
             _ => None,
         }
     }
@@ -84,6 +88,7 @@ impl ActiveDock {
             Self::Design => Some("矢量绘图与 UI 设计"),
             Self::Medical => Some("医学工作台"),
             Self::Nes => Some("复古游戏机"),
+            Self::Studio3D => Some("建模工厂"),
             _ => None,
         }
     }

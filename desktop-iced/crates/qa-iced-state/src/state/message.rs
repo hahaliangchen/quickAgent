@@ -53,6 +53,7 @@ pub enum Message {
     Design(DesignMessage),
     Medical(MedicalMessage),
     Nes(NesMessage),
+    Studio3D(Studio3DMessage),
     SetOfficeFilter(String),
     SetOfficeSearch(String),
     TasksRefreshed(Vec<TaskItem>),

@@ -38,6 +38,7 @@ mod update_preview;
 pub(crate) mod sidebar_cache;
 mod update_shell;
 mod update_shortcuts;
+mod update_studio3d;
 mod session_switch;
 mod update_ssh;
 mod update_word;
@@ -237,6 +238,7 @@ impl QuickAgentApp {
             Message::Design(message) => self.update_design(message),
             Message::Medical(message) => self.update_medical(message),
             Message::Nes(message) => self.update_nes(message),
+            Message::Studio3D(message) => self.update_studio3d(message),
             msg @ (
                 Message::KernelConnected(..)
                 | Message::StartupSidebar(..)

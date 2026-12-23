@@ -1,0 +1,454 @@
+//! Procedural UV-mapped 3D mesh builders (box, sphere, cylinder, cone, torus, plane, lathe,
+//! extruded leaf/cushion) + normal computation and ray intersection.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::{PI, TAU};
+
+use crate::math::{Aabb3, Ray3};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
+pub struct Vertex3D {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+impl Vertex3D {
+    pub fn new(pos: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Self {
+        Self { pos, normal, uv }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshData {
+    pub vertices: Vec<Vertex3D>,
+    pub indices: Vec<u32>,
+    pub aabb: Aabb3,
+}
+
+impl MeshData {
+    pub fn from_parts(vertices: Vec<Vertex3D>, indices: Vec<u32>) -> Self {
+        let mut aabb = Aabb3::empty();
+        for v in &vertices {
+            aabb.include(Vec3::from_array(v.pos));
+        }
+        Self {
+            vertices,
+            indices,
+            aabb,
+        }
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    pub fn recompute_aabb(&mut self) {
+        let mut aabb = Aabb3::empty();
+        for v in &self.vertices {
+            aabb.include(Vec3::from_array(v.pos));
+        }
+        self.aabb = aabb;
+    }
+
+    pub fn merge_other(&mut self, other: &Self, transform: Mat4) {
+        let base = self.vertices.len() as u32;
+        let normal_mat = transform.inverse().transpose();
+        for v in &other.vertices {
+            let p = transform.transform_point3(Vec3::from_array(v.pos));
+            let n = normal_mat
+                .transform_vector3(Vec3::from_array(v.normal))
+                .normalize_or_zero();
+            self.vertices.push(Vertex3D::new(
+                p.to_array(),
+                if n.length_squared() > 1e-6 { n.to_array() } else { [0.0, 1.0, 0.0] },
+                v.uv,
+            ));
+            self.aabb.include(p);
+        }
+        for &idx in &other.indices {
+            self.indices.push(base + idx);
+        }
+    }
+
+    pub fn intersect_ray_world(&self, ray: &Ray3, model: Mat4) -> Option<f32> {
+        let world_aabb = self.aabb.transformed(model);
+        world_aabb.intersect_ray(ray)?;
+        let inv = model.inverse();
+        let local_origin = inv.transform_point3(ray.origin);
+        let local_dir = inv.transform_vector3(ray.dir);
+        let dir_len = local_dir.length();
+        if dir_len < 1e-8 {
+            return None;
+        }
+        let local_ray = Ray3::new(local_origin, local_dir / dir_len);
+        let mut best: Option<f32> = None;
+        for tri in self.indices.chunks_exact(3) {
+            let v0 = Vec3::from_array(self.vertices[tri[0] as usize].pos);
+            let v1 = Vec3::from_array(self.vertices[tri[1] as usize].pos);
+            let v2 = Vec3::from_array(self.vertices[tri[2] as usize].pos);
+            if let Some(t_local) = local_ray.intersect_triangle(v0, v1, v2) {
+                let hit_world = model.transform_point3(local_ray.origin + local_ray.dir * t_local);
+                let t_world = (hit_world - ray.origin).dot(ray.dir);
+                if t_world > 0.0 && best.is_none_or(|b| t_world < b) {
+                    best = Some(t_world);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// UV-mapped unit/sized box centered at origin.
+pub fn box_mesh(sx: f32, sy: f32, sz: f32) -> MeshData {
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let hz = sz * 0.5;
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        // +Z front
+        ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+        // -Z back
+        ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+        // +X right
+        ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+        // -X left
+        ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+        // +Y top
+        ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+        // -Y bottom
+        ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+    ];
+    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (normal, corners) in faces {
+        let base = vertices.len() as u32;
+        for (c, uv) in corners.iter().zip(uvs.iter()) {
+            vertices.push(Vertex3D::new(*c, normal, *uv));
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData::from_parts(vertices, indices)
+}
+
+/// UV-mapped horizontal plane (`Y = 0`) with configurable UV tiling.
+pub fn plane_mesh(width: f32, depth: f32, uv_tile: f32) -> MeshData {
+    let hw = width * 0.5;
+    let hd = depth * 0.5;
+    let n = [0.0, 1.0, 0.0];
+    let vertices = vec![
+        Vertex3D::new([-hw, 0.0, hd], n, [0.0, uv_tile]),
+        Vertex3D::new([hw, 0.0, hd], n, [uv_tile, uv_tile]),
+        Vertex3D::new([hw, 0.0, -hd], n, [uv_tile, 0.0]),
+        Vertex3D::new([-hw, 0.0, -hd], n, [0.0, 0.0]),
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Smooth UV sphere centered at origin.
+pub fn sphere_mesh(radius: f32, segs: u32, rings: u32) -> MeshData {
+    let segs = segs.max(8);
+    let rings = rings.max(6);
+    let mut vertices = Vec::with_capacity(((segs + 1) * (rings + 1)) as usize);
+    let mut indices = Vec::with_capacity((segs * rings * 6) as usize);
+
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let phi = v * PI;
+        let y = phi.cos();
+        let sin_phi = phi.sin();
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let theta = u * TAU;
+            let x = sin_phi * theta.cos();
+            let z = sin_phi * theta.sin();
+            vertices.push(Vertex3D::new(
+                [x * radius, y * radius, z * radius],
+                [x, y, z],
+                [u, v],
+            ));
+        }
+    }
+    let stride = segs + 1;
+    for r in 0..rings {
+        for s in 0..segs {
+            let a = r * stride + s;
+            let b = (r + 1) * stride + s;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, c, b, a, d, c]);
+        }
+    }
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Smooth tapered cylinder / frustum along Y centered at origin.
+pub fn cylinder_mesh(r_bottom: f32, r_top: f32, height: f32, segs: u32) -> MeshData {
+    let segs = segs.max(8);
+    let hy = height * 0.5;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let slope = (r_bottom - r_top) / height.max(1e-5);
+
+    // Side surface
+    let side_base = vertices.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let ang = u * TAU;
+        let (sa, ca) = ang.sin_cos();
+        let n = Vec3::new(ca, slope, sa).normalize_or_zero().to_array();
+        vertices.push(Vertex3D::new([r_bottom * ca, -hy, r_bottom * sa], n, [u, 1.0]));
+        vertices.push(Vertex3D::new([r_top * ca, hy, r_top * sa], n, [u, 0.0]));
+    }
+    for i in 0..segs {
+        let b0 = side_base + i * 2;
+        let t0 = b0 + 1;
+        let b1 = b0 + 2;
+        let t1 = b0 + 3;
+        indices.extend_from_slice(&[b0, t0, b1, t0, t1, b1]);
+    }
+
+    // Top cap
+    if r_top > 1e-5 {
+        let center_idx = vertices.len() as u32;
+        vertices.push(Vertex3D::new([0.0, hy, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5]));
+        for i in 0..=segs {
+            let ang = (i as f32 / segs as f32) * TAU;
+            let (sa, ca) = ang.sin_cos();
+            vertices.push(Vertex3D::new(
+                [r_top * ca, hy, r_top * sa],
+                [0.0, 1.0, 0.0],
+                [0.5 + 0.5 * ca, 0.5 + 0.5 * sa],
+            ));
+        }
+        for i in 0..segs {
+            indices.extend_from_slice(&[center_idx, center_idx + 1 + i + 1, center_idx + 1 + i]);
+        }
+    }
+
+    // Bottom cap
+    if r_bottom > 1e-5 {
+        let center_idx = vertices.len() as u32;
+        vertices.push(Vertex3D::new([0.0, -hy, 0.0], [0.0, -1.0, 0.0], [0.5, 0.5]));
+        for i in 0..=segs {
+            let ang = (i as f32 / segs as f32) * TAU;
+            let (sa, ca) = ang.sin_cos();
+            vertices.push(Vertex3D::new(
+                [r_bottom * ca, -hy, r_bottom * sa],
+                [0.0, -1.0, 0.0],
+                [0.5 + 0.5 * ca, 0.5 - 0.5 * sa],
+            ));
+        }
+        for i in 0..segs {
+            indices.extend_from_slice(&[center_idx, center_idx + 1 + i, center_idx + 1 + i + 1]);
+        }
+    }
+
+    MeshData::from_parts(vertices, indices)
+}
+
+pub fn cone_mesh(radius: f32, height: f32, segs: u32) -> MeshData {
+    cylinder_mesh(radius, 0.002, height, segs)
+}
+
+/// Smooth UV torus in the XZ plane centered at origin.
+pub fn torus_mesh(major_r: f32, minor_r: f32, major_segs: u32, minor_segs: u32) -> MeshData {
+    let major_segs = major_segs.max(12);
+    let minor_segs = minor_segs.max(8);
+    let mut vertices = Vec::with_capacity(((major_segs + 1) * (minor_segs + 1)) as usize);
+    let mut indices = Vec::with_capacity((major_segs * minor_segs * 6) as usize);
+
+    for i in 0..=major_segs {
+        let u = i as f32 / major_segs as f32;
+        let phi = u * TAU;
+        let (sp, cp) = phi.sin_cos();
+        for j in 0..=minor_segs {
+            let v = j as f32 / minor_segs as f32;
+            let theta = v * TAU;
+            let (st, ct) = theta.sin_cos();
+            let r = major_r + minor_r * ct;
+            let pos = [r * cp, minor_r * st, r * sp];
+            let n = [ct * cp, st, ct * sp];
+            vertices.push(Vertex3D::new(pos, n, [u, v]));
+        }
+    }
+    let stride = minor_segs + 1;
+    for i in 0..major_segs {
+        for j in 0..minor_segs {
+            let a = i * stride + j;
+            let b = (i + 1) * stride + j;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Lathe surface revolved around the Y axis from `(radius, y)` profile points (bottom to top).
+pub fn lathe_mesh(profile: &[(f32, f32)], segs: u32) -> MeshData {
+    if profile.len() < 2 {
+        return box_mesh(0.2, 0.2, 0.2);
+    }
+    let segs = segs.max(12);
+    let n_pts = profile.len();
+    // Compute 2D outward profile normals
+    let mut p_norms = Vec::with_capacity(n_pts);
+    for i in 0..n_pts {
+        let prev = profile[i.saturating_sub(1)];
+        let next = profile[(i + 1).min(n_pts - 1)];
+        let dr = next.0 - prev.0;
+        let dy = next.1 - prev.1;
+        // Outward normal for bottom->top profile: (dy, -dr)
+        let len = (dr * dr + dy * dy).sqrt().max(1e-5);
+        p_norms.push((dy / len, -dr / len));
+    }
+
+    let mut vertices = Vec::with_capacity(n_pts * (segs as usize + 1));
+    let mut indices = Vec::with_capacity((n_pts - 1) * (segs as usize) * 6);
+
+    for (pi, &(r, y)) in profile.iter().enumerate() {
+        let v = pi as f32 / (n_pts - 1) as f32;
+        let (nr, ny) = p_norms[pi];
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let ang = u * TAU;
+            let (sa, ca) = ang.sin_cos();
+            let pos = [r * ca, y, r * sa];
+            let norm = Vec3::new(nr * ca, ny, nr * sa)
+                .normalize_or_zero()
+                .to_array();
+            vertices.push(Vertex3D::new(pos, norm, [u, 1.0 - v]));
+        }
+    }
+    let stride = segs + 1;
+    for pi in 0..(n_pts as u32 - 1) {
+        for s in 0..segs {
+            let a = pi * stride + s;
+            let b = (pi + 1) * stride + s;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Sculpted heart/arrowhead botanical leaf mesh (Syngonium / Alocasia) with subtle midrib fold
+/// and natural tip droop, extending along `+Z` from petiole attachment `(0, 0, 0)`.
+pub fn leaf_blade_mesh(length: f32, width: f32, arch: f32) -> MeshData {
+    // 2D grid (u across width -1..1, v along length 0..1) shaped into arrowhead-heart leaf
+    let u_segs = 8usize;
+    let v_segs = 10usize;
+    let mut vertices = Vec::with_capacity((u_segs + 1) * (v_segs + 1) * 2);
+    let mut indices = Vec::new();
+
+    let eval_pt = |u_norm: f32, v_norm: f32| -> (Vec3, [f32; 2]) {
+        // v_norm in 0..1 from stem base lobes to pointed tip
+        // Heart-shaped outline: wide twin lobes near base, tapering smoothly to a crisp point
+        let half_w = if v_norm < 0.22 {
+            let t = v_norm / 0.22;
+            (0.28 + 0.72 * t.sqrt()) * width * 0.5
+        } else {
+            let t = (v_norm - 0.22) / 0.78;
+            (1.0 - t.powf(1.35)).max(0.0) * width * 0.5
+        };
+        let x = u_norm * half_w;
+        // Twin basal lobes dip backward slightly on the outer edges near v_norm == 0
+        let lobe_back = (1.0 - v_norm).powi(3) * u_norm.abs().powf(0.8) * length * 0.20;
+        let z = v_norm * length - lobe_back;
+        // Arch lengthwise + gentle V-cup across midrib
+        let y_arch = (v_norm * PI).sin() * arch - v_norm * v_norm * arch * 0.55;
+        let y_cup = u_norm.abs() * width * 0.08 * (1.0 - v_norm * 0.5);
+        let y = y_arch + y_cup;
+        let uv = [0.5 + u_norm * 0.5, v_norm];
+        (Vec3::new(x, y, z), uv)
+    };
+
+    // Build top surface + bottom surface so leaf is solid from every orbit angle
+    for side in [1.0f32, -1.0f32] {
+        let base = vertices.len() as u32;
+        let y_off = side * 0.0025;
+        for vi in 0..=v_segs {
+            let vn = vi as f32 / v_segs as f32;
+            for ui in 0..=u_segs {
+                let un = (ui as f32 / u_segs as f32) * 2.0 - 1.0;
+                let (p, uv) = eval_pt(un, vn);
+                let (pu, _) = eval_pt((un + 0.05).min(1.0), vn);
+                let (pv, _) = eval_pt(un, (vn + 0.05).min(1.0));
+                let n = (pv - p).cross(pu - p).normalize_or_zero() * side;
+                let norm = if n.length_squared() > 1e-6 {
+                    n.to_array()
+                } else {
+                    [0.0, side, 0.0]
+                };
+                vertices.push(Vertex3D::new([p.x, p.y + y_off, p.z], norm, uv));
+            }
+        }
+        let stride = (u_segs + 1) as u32;
+        for vi in 0..(v_segs as u32) {
+            for ui in 0..(u_segs as u32) {
+                let a = base + vi * stride + ui;
+                let b = a + 1;
+                let c = base + (vi + 1) * stride + ui;
+                let d = c + 1;
+                if side > 0.0 {
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                } else {
+                    indices.extend_from_slice(&[a, b, c, b, d, c]);
+                }
+            }
+        }
+    }
+
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Curved tube sweeping along 3D control points (used for plant stems & articulated cables).
+pub fn tube_mesh(points: &[Vec3], r_start: f32, r_end: f32, radial_segs: u32) -> MeshData {
+    if points.len() < 2 {
+        return cylinder_mesh(r_start, r_end, 0.2, 8);
+    }
+    let segs = radial_segs.max(6);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let n = points.len();
+    for (i, &p) in points.iter().enumerate() {
+        let t = i as f32 / (n - 1) as f32;
+        let radius = r_start + (r_end - r_start) * t;
+        let tangent = if i == 0 {
+            (points[1] - points[0]).normalize_or_zero()
+        } else if i + 1 == n {
+            (points[n - 1] - points[n - 2]).normalize_or_zero()
+        } else {
+            (points[i + 1] - points[i - 1]).normalize_or_zero()
+        };
+        let up_ref = if tangent.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+        let right = tangent.cross(up_ref).normalize_or_zero();
+        let bitangent = right.cross(tangent).normalize_or_zero();
+
+        for s in 0..=segs {
+            let u = s as f32 / segs as f32;
+            let ang = u * TAU;
+            let (sa, ca) = ang.sin_cos();
+            let dir = (right * ca + bitangent * sa).normalize_or_zero();
+            let pos = p + dir * radius;
+            vertices.push(Vertex3D::new(pos.to_array(), dir.to_array(), [u, t]));
+        }
+    }
+    let stride = segs + 1;
+    for i in 0..(n as u32 - 1) {
+        for s in 0..segs {
+            let a = i * stride + s;
+            let b = (i + 1) * stride + s;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    MeshData::from_parts(vertices, indices)
+}

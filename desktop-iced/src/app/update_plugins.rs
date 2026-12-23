@@ -48,6 +48,9 @@ impl QuickAgentApp {
                 if slot_id == "nes" {
                     return self.update(Message::Nes(NesMessage::Enter(None)));
                 }
+                if slot_id == "studio3d" {
+                    return self.update(Message::Studio3D(Studio3DMessage::Enter));
+                }
                 // If another Studio app already has an active session/document open, resume it
                 // directly so navigating back never feels like losing work.
                 if self.state.running_office_summary(&slot_id).is_some()

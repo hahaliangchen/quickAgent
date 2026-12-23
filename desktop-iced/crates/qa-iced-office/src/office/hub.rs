@@ -16,7 +16,7 @@ struct HubModuleSpec {
     formats: &'static str,
 }
 
-const HUB_MODULES: [HubModuleSpec; 9] = [
+const HUB_MODULES: [HubModuleSpec; 10] = [
     HubModuleSpec {
         slot_id: "word",
         title: "Word 文档",
@@ -71,6 +71,12 @@ const HUB_MODULES: [HubModuleSpec; 9] = [
         subtitle: "纯 Rust 60 FPS 双核主机（FC 红白机 + GBA 掌机）、全游戏持久存档与手机 2P 联机",
         formats: ".nes / .gba / .zip",
     },
+    HubModuleSpec {
+        slot_id: "studio3d",
+        title: "建模工厂",
+        subtitle: "纯 Rust WGPU 4×MSAA 实时 PBR 建模与光影引擎、三维拖拽、场景大纲与 glTF / OBJ 资产互通",
+        formats: ".glb / .obj",
+    },
 ];
 
 fn render_module_card<'a>(
@@ -107,6 +113,14 @@ fn render_module_card<'a>(
         .into()
     } else if spec.slot_id == "nes" {
         text("点击直接进入游戏主机")
+            .size(10.8)
+            .font(ui_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(brand_deep.scale_alpha(0.85))
+            .into()
+    } else if spec.slot_id == "studio3d" {
+        text("点击直接进入建模工厂")
             .size(10.8)
             .font(ui_font())
             .wrapping(text::Wrapping::None)

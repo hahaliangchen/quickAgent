@@ -2784,6 +2784,9 @@ name = "glam"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "globset"
@@ -6111,6 +6114,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qa-3d-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qa-3d-renderer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "qa-3d-core",
+ "wgpu",
+]
+
+[[package]]
 name = "qa-agent-vm"
 version = "0.2.1"
 dependencies = [
@@ -6226,6 +6251,8 @@ dependencies = [
  "iced",
  "iced_highlighter",
  "iced_runtime",
+ "qa-3d-core",
+ "qa-3d-renderer",
  "qa-iced-core",
  "qa-iced-kernel",
  "qa-iced-state",
@@ -6249,6 +6276,7 @@ dependencies = [
  "iced",
  "image",
  "png 0.17.16",
+ "qa-3d-core",
  "qa-editor-core",
  "qa-iced-core",
  "qa-iced-kernel",
@@ -6487,6 +6515,8 @@ dependencies = [
  "libc",
  "mimalloc",
  "png 0.17.16",
+ "qa-3d-core",
+ "qa-3d-renderer",
  "qa-editor-core",
  "qa-iced-core",
  "qa-iced-kernel",
