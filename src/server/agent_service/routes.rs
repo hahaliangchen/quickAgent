@@ -430,12 +430,28 @@ pub(crate) async fn send_message(
             let f = req_fast.unwrap_or_else(|| saved_fast_mode != 0 || default_fast_mode);
             (m, p, e, f)
         } else {
-            let target_model = req_model.unwrap_or(model);
-            let target_provider = req_provider.or(saved_provider);
+            // Externally imported sessions (e.g. Claude Code / Codex) store `model = ""`
+            // until their first QuickAgent turn; fall back to the active default model.
+            let unassigned_model = model.trim().is_empty();
+            let target_model = req_model
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| (!unassigned_model).then_some(model))
+                .unwrap_or(default_model);
+            let target_provider = req_provider
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| saved_provider.filter(|p| !p.trim().is_empty()));
             let Some(provider_name) = task_provider_name(&routes, &default_provider, target_provider.as_deref(), &target_model)
                 else { return Ok(ResumeLoad::ModelUnavailable); };
-            let reasoning_effort = req_effort.or(saved_effort);
-            let fast_mode = req_fast.unwrap_or(saved_fast_mode != 0);
+            let reasoning_effort = if unassigned_model {
+                req_effort.or(saved_effort).or(default_effort)
+            } else {
+                req_effort.or(saved_effort)
+            };
+            let fast_mode = if unassigned_model {
+                req_fast.unwrap_or_else(|| saved_fast_mode != 0 || default_fast_mode)
+            } else {
+                req_fast.unwrap_or(saved_fast_mode != 0)
+            };
             (target_model, provider_name, reasoning_effort, fast_mode)
         };
         let reasoning_effort=reasoning_effort.filter(|e|!e.is_empty());

@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 mod context_doc;
-mod context_engine;
+pub(crate) mod context_engine;
 mod flow_runtime;
 mod host_folder;
 mod host_tools;

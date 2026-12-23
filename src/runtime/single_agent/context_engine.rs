@@ -123,13 +123,99 @@ fn encode_window_state(window: &Window) -> Result<String> {
     Ok(encoded)
 }
 
-pub(super) fn decode_window_state(raw: &str) -> Result<Window> {
+pub(crate) fn decode_window_state(raw: &str) -> Result<Window> {
     if let Some(encoded) = raw.strip_prefix(WINDOW_STATE_PREFIX) {
         let compressed = STANDARD.decode(encoded).context("invalid window snapshot base64")?;
         let decoder = BufReader::new(GzDecoder::new(compressed.as_slice()));
         return serde_json::from_reader(decoder).context("invalid compressed window snapshot");
     }
     serde_json::from_str(raw).context("invalid legacy window snapshot")
+}
+
+fn extract_event_message_text(data: &Value) -> String {
+    let content = &data["message"]["content"];
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => data["text"]
+            .as_str()
+            .or_else(|| data["content"].as_str())
+            .unwrap_or("")
+            .to_owned(),
+    };
+    text.trim().to_owned()
+}
+
+/// Rehydrate a `Window` from persisted `user/message` + `assistant/message` events
+/// when `agent_runtime_windows` has no entry yet (e.g. externally imported Claude Code
+/// or Codex sessions, or sessions rewound to an imported history turn).
+pub(crate) fn hydrate_window_state_from_events(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    before_turn: usize,
+) -> Result<Option<String>> {
+    if before_turn <= 1 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT kind, data FROM agent_task_events
+         WHERE task_id=?1 AND kind IN ('user/message','assistant/message')
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt
+        .query_map([task_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let mut w = Window::default();
+    let mut current_turn = 0usize;
+    for (kind, raw) in rows {
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let ev_turn = data["turn"]
+            .as_u64()
+            .map(|t| t as usize)
+            .unwrap_or(current_turn);
+        if ev_turn >= before_turn {
+            continue;
+        }
+        let text = extract_event_message_text(&data);
+        if text.is_empty() {
+            continue;
+        }
+        if kind == "user/message" {
+            current_turn = ev_turn.max(current_turn + 1);
+            if current_turn < before_turn {
+                w.context_doc.begin_turn(current_turn, text);
+            }
+        } else if kind == "assistant/message" {
+            if w.context_doc.active_turn().is_some() {
+                w.context_doc.finish_turn(text);
+            } else if let Some(last) = w.context_doc.turns.last_mut() {
+                match &mut last.assistant_reply {
+                    Some(existing) if !existing.is_empty() => {
+                        existing.push_str("\n\n");
+                        existing.push_str(&text);
+                    }
+                    slot => *slot = Some(text),
+                }
+            }
+        }
+    }
+
+    if w.context_doc.turns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(encode_window_state(&w)?))
 }
 
 pub(super) struct ContextEngine<'s, 'a> {
@@ -155,6 +241,10 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
                     |r| r.get(0),
                 )
                 .optional()?;
+            let main = match main {
+                Some(raw) => Some(raw),
+                None => hydrate_window_state_from_events(conn, &task_copy, turn)?,
+            };
             crate::context::rewind::snapshot(conn, &task_copy, turn, main.as_deref())?;
             Ok(main)
         })

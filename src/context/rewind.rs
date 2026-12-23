@@ -108,6 +108,13 @@ pub fn rewind(root: &std::path::Path, task: &str, turn: usize) -> Result<Value> 
         !matches!(status.as_str(), "running" | "cancelling"),
         "conflict: 请先停止正在进行的任务再回退"
     );
+    let start: i64 = conn
+        .query_row(
+            "SELECT MIN(seq) FROM agent_task_events WHERE task_id=?1 AND json_extract(data,'$.turn')>=?2",
+            params![task, turn as i64],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .context("找不到这一轮的记录")?;
     let snapshot: Option<Option<String>> = conn
         .query_row(
             "SELECT state FROM agent_window_snapshots WHERE task_id=?1 AND turn=?2",
@@ -115,8 +122,25 @@ pub fn rewind(root: &std::path::Path, task: &str, turn: usize) -> Result<Value> 
             |r| r.get(0),
         )
         .optional()?;
-    let Some(snapshot) = snapshot else {
-        bail!("conflict: 这一轮没有可用的回退快照（可能已过期），无法恢复当时的对话状态");
+    let snapshot: Option<String> = match snapshot {
+        Some(snap) => snap,
+        None => {
+            // Externally imported sessions (e.g. Claude Code / Codex) only store
+            // `user/message` & `assistant/message` without QuickAgent `turn/start`
+            // VM turns. Rewinding to an imported turn cleanly drops later events;
+            // the next turn re-hydrates remaining history from `agent_task_events`.
+            let has_native_turn_up_to_target: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_task_events WHERE task_id=?1 AND kind='turn/start' AND COALESCE(CAST(json_extract(data,'$.turn') AS INTEGER), 0) <= ?2)",
+                params![task, turn as i64],
+                |r| r.get(0),
+            )?;
+            if has_native_turn_up_to_target {
+                bail!(
+                    "conflict: 这一轮的回退快照已过期（超过 14 天清理期），无法精确恢复当时的运行状态；如需继续请直接发新消息或新建会话"
+                );
+            }
+            None
+        }
     };
     let frames: Option<String> = conn
         .query_row(
@@ -125,13 +149,6 @@ pub fn rewind(root: &std::path::Path, task: &str, turn: usize) -> Result<Value> 
             |r| r.get(0),
         )
         .optional()?;
-    let start: i64 = conn
-        .query_row(
-            "SELECT MIN(seq) FROM agent_task_events WHERE task_id=?1 AND json_extract(data,'$.turn')>=?2",
-            params![task, turn as i64],
-            |r| r.get::<_, Option<i64>>(0),
-        )?
-        .context("找不到这一轮的记录")?;
     let prompt = turn_prompt(&conn, task, turn)?;
 
     let has_git_write: bool = conn.query_row(
@@ -475,5 +492,100 @@ mod tests {
         assert_eq!(next_after_reopen, next);
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewind_allows_imported_sessions_without_window_snapshots() {
+        let root = std::env::temp_dir().join(format!(
+            "rewind-imported-{}",
+            agent_service::uuid_like()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut conn = agent_service::open_db(&root).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('imp','hi','','completed',0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_runtime_windows(task_id TEXT NOT NULL,scope TEXT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(task_id,scope));",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        for (turn, user_text, reply_text) in [
+            (1, "hello from claude code", "hi there"),
+            (2, "fix auth bug", "done fixing auth"),
+        ] {
+            agent_service::append_event_tx(
+                &tx,
+                "imp",
+                "user/message",
+                &json!({"turn":turn,"message":{"role":"user","content":user_text}}),
+                None,
+            )
+            .unwrap();
+            agent_service::append_event_tx(
+                &tx,
+                "imp",
+                "assistant/message",
+                &json!({"turn":turn,"message":{"role":"assistant","content":reply_text}}),
+                None,
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        // Hydrating before turn 3 should recover both imported turns in order.
+        let hydrated_raw =
+            crate::runtime::single_agent::context_engine::hydrate_window_state_from_events(
+                &conn, "imp", 3,
+            )
+            .unwrap()
+            .expect("should hydrate imported turns");
+        let hydrated =
+            crate::runtime::single_agent::context_engine::decode_window_state(&hydrated_raw)
+                .unwrap();
+        assert_eq!(hydrated.context_doc.turns.len(), 2);
+        assert_eq!(hydrated.context_doc.turns[0].user_text, "hello from claude code");
+        assert_eq!(
+            hydrated.context_doc.turns[0].assistant_reply.as_deref(),
+            Some("hi there")
+        );
+        assert_eq!(hydrated.context_doc.turns[1].user_text, "fix auth bug");
+
+        // Rewinding turn 2 on an imported session (no snapshot, no turn/start) succeeds cleanly.
+        let rewound = rewind(&root, "imp", 2).unwrap();
+        assert_eq!(rewound["prompt"], "fix auth bug");
+
+        // Re-hydrating before the new turn 2 keeps turn 1 intact and drops turn 2.
+        let after_raw =
+            crate::runtime::single_agent::context_engine::hydrate_window_state_from_events(
+                &conn, "imp", 2,
+            )
+            .unwrap()
+            .expect("turn 1 remains");
+        let after =
+            crate::runtime::single_agent::context_engine::decode_window_state(&after_raw).unwrap();
+        assert_eq!(after.context_doc.turns.len(), 1);
+        assert_eq!(after.context_doc.turns[0].user_text, "hello from claude code");
+
+        // Native QuickAgent turn with missing snapshot is still refused with a clear expired-snapshot error.
+        let tx = conn.transaction().unwrap();
+        agent_service::append_event_tx(&tx, "imp", "turn/start", &json!({"turn": 2}), None)
+            .unwrap();
+        agent_service::append_event_tx(
+            &tx,
+            "imp",
+            "user/message",
+            &json!({"turn": 2, "message": {"role": "user", "content": "native turn"}}),
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let err = rewind(&root, "imp", 2).unwrap_err().to_string();
+        assert!(err.contains("已过期"), "unexpected error: {err}");
+
+        drop(conn);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
