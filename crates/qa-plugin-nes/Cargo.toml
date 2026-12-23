@@ -17,6 +17,7 @@ gba-core = { git = "https://github.com/jsgroth/jgenesis.git", tag = "v0.11.4" }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 jgenesis-common = { git = "https://github.com/jsgroth/jgenesis.git", tag = "v0.11.4" }
 libloading = "0.8"
+rayon = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tetanes-core = "1.0.0"

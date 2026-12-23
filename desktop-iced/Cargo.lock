@@ -6356,6 +6356,7 @@ dependencies = [
  "jgenesis-common",
  "libc",
  "libloading",
+ "rayon",
  "serde",
  "serde_json",
  "tetanes-core",

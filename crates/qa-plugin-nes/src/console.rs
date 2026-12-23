@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex, OnceLock, RwLock,
+    Arc, Condvar, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -525,7 +525,40 @@ fn apply_mask_to_pad(pad: &mut tetanes_core::input::Joypad, mask: u16) {
     pad.set_button(JoypadBtn::Right, (mask & NesButton::Right.mask()) != 0);
 }
 
-/// Shared handle to the dual-core retro console runtime (FC/NES + GBA) + 1P~4P netplay.
+/// Single-slot latest-frame-only mailbox decoupling xBRZ 4× CPU upscaling from the 60 Hz
+/// emulation + audio thread so gameplay speed and audio never slow down on large arcade frames.
+struct XbrzMailbox {
+    pending: Mutex<Option<(u64, u32, u32, Arc<Vec<u8>>)>>,
+    cv: Condvar,
+    generation: AtomicU64,
+}
+
+impl XbrzMailbox {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+            generation: AtomicU64::new(1),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = None;
+        }
+    }
+
+    fn submit_latest(&self, width: u32, height: u32, raw: Arc<Vec<u8>>) {
+        let epoch = self.generation.load(Ordering::Acquire);
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = Some((epoch, width, height, raw));
+            self.cv.notify_one();
+        }
+    }
+}
+
+/// Shared handle to the tri-core retro console runtime (FC/NES + GBA + FBNeo Arcade) + 1P~4P netplay.
 #[derive(Clone)]
 pub struct NesConsole {
     inner: Arc<Mutex<ConsoleInner>>,
@@ -533,6 +566,7 @@ pub struct NesConsole {
     latest_raw_frame: Arc<RwLock<(u32, u32, Arc<Vec<u8>>)>>,
     frame_seq: Arc<AtomicU64>,
     running_flag: Arc<AtomicBool>,
+    xbrz_mailbox: Arc<XbrzMailbox>,
     frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     raw_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
@@ -573,6 +607,7 @@ impl NesConsole {
         let latest_raw_frame = Arc::new(RwLock::new((NES_WIDTH, NES_HEIGHT, blank)));
         let frame_seq = Arc::new(AtomicU64::new(0));
         let running_flag = Arc::new(AtomicBool::new(false));
+        let xbrz_mailbox = Arc::new(XbrzMailbox::new());
         let (frame_tx, _) = broadcast::channel(4);
         let (raw_frame_tx, _) = broadcast::channel(2);
         let (audio_tx, _) = broadcast::channel(4);
@@ -585,6 +620,7 @@ impl NesConsole {
             latest_raw_frame,
             frame_seq,
             running_flag,
+            xbrz_mailbox,
             frame_tx,
             raw_frame_tx,
             audio_tx,
@@ -592,12 +628,52 @@ impl NesConsole {
             netplay_guest,
         };
         if spawn_thread {
+            console.spawn_xbrz_worker_thread();
             console.spawn_emulation_thread();
         }
         console
     }
 
+    fn spawn_xbrz_worker_thread(&self) {
+        let mailbox = self.xbrz_mailbox.clone();
+        let latest_frame = self.latest_frame.clone();
+        let frame_seq = self.frame_seq.clone();
+        let _ = std::thread::Builder::new()
+            .name("qa-retro-xbrz".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(mut guard) = mailbox.pending.lock() else {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        };
+                        while guard.is_none() {
+                            guard = match mailbox.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        guard.take()
+                    };
+                    let Some((epoch, w, h, raw)) = job else {
+                        continue;
+                    };
+                    if mailbox.generation.load(Ordering::Acquire) != epoch {
+                        continue;
+                    }
+                    let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw, w, h);
+                    if mailbox.generation.load(Ordering::Acquire) == epoch {
+                        if let Ok(mut slot) = latest_frame.write() {
+                            *slot = (ow, oh, Arc::new(up));
+                        }
+                        frame_seq.fetch_add(1, Ordering::Release);
+                    }
+                }
+            });
+    }
+
     fn publish_frame(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        self.xbrz_mailbox.invalidate();
         let shared = Arc::new(rgba);
         if let Ok(mut slot) = self.latest_frame.write() {
             *slot = (width, height, shared);
@@ -606,15 +682,10 @@ impl NesConsole {
     }
 
     fn publish_filtered_frame(&self, filter: DisplayFilter, width: u32, height: u32, rgba: Vec<u8>) {
+        self.xbrz_mailbox.invalidate();
         let raw_shared = Arc::new(rgba);
         if let Ok(mut raw_slot) = self.latest_raw_frame.write() {
             *raw_slot = (width, height, raw_shared.clone());
-        }
-        let seq = self.frame_seq.fetch_add(1, Ordering::Release) + 1;
-        if self.raw_frame_tx.receiver_count() > 0 {
-            if let Ok(pkt) = encode_video_packet(seq as u32, width as u16, height as u16, &raw_shared) {
-                let _ = self.raw_frame_tx.send(Arc::new(pkt));
-            }
         }
         if filter == DisplayFilter::Xbrz4x {
             let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw_shared, width, height);
@@ -622,7 +693,13 @@ impl NesConsole {
                 *slot = (ow, oh, Arc::new(up));
             }
         } else if let Ok(mut slot) = self.latest_frame.write() {
-            *slot = (width, height, raw_shared);
+            *slot = (width, height, raw_shared.clone());
+        }
+        let seq = self.frame_seq.fetch_add(1, Ordering::Release) + 1;
+        if self.raw_frame_tx.receiver_count() > 0 {
+            if let Ok(pkt) = encode_video_packet(seq as u32, width as u16, height as u16, &raw_shared) {
+                let _ = self.raw_frame_tx.send(Arc::new(pkt));
+            }
         }
     }
 
@@ -632,6 +709,7 @@ impl NesConsole {
         let latest_raw_frame = self.latest_raw_frame.clone();
         let frame_seq = self.frame_seq.clone();
         let running_flag = self.running_flag.clone();
+        let xbrz_mailbox = self.xbrz_mailbox.clone();
         let frame_tx = self.frame_tx.clone();
         let raw_frame_tx = self.raw_frame_tx.clone();
         let audio_tx = self.audio_tx.clone();
@@ -642,6 +720,8 @@ impl NesConsole {
                 let mut hi_res_guard: Option<WinHiResTimerGuard> = None;
                 let mut next_tick = Instant::now();
                 let mut ws_decimate = 0u64;
+                let mut netplay_seq = 0u32;
+                let mut was_xbrz = false;
                 loop {
                     if !running_flag.load(Ordering::Relaxed) {
                         hi_res_guard = None;
@@ -668,22 +748,28 @@ impl NesConsole {
                         if let Ok(mut raw_slot) = latest_raw_frame.write() {
                             *raw_slot = (w, h, raw_shared.clone());
                         }
-                        let (out_w, out_h, display_shared) = if filter == DisplayFilter::Xbrz4x {
-                            let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw_shared, w, h);
-                            (ow, oh, Arc::new(up))
+                        if filter == DisplayFilter::Xbrz4x {
+                            was_xbrz = true;
+                            // Offload xBRZ 4x to the dedicated latest-frame worker so the 60 Hz
+                            // emulation + audio loop NEVER drops into slow motion on large arcade frames!
+                            xbrz_mailbox.submit_latest(w, h, raw_shared.clone());
                         } else {
-                            (w, h, raw_shared.clone())
-                        };
-                        if let Ok(mut slot) = latest_frame.write() {
-                            *slot = (out_w, out_h, display_shared);
+                            if was_xbrz {
+                                xbrz_mailbox.invalidate();
+                                was_xbrz = false;
+                            }
+                            if let Ok(mut slot) = latest_frame.write() {
+                                *slot = (w, h, raw_shared.clone());
+                            }
+                            frame_seq.fetch_add(1, Ordering::Release);
                         }
-                        let seq = frame_seq.fetch_add(1, Ordering::Release) + 1;
+                        netplay_seq = netplay_seq.wrapping_add(1);
 
                         // Broadcast lightweight compressed native frames to desktop netplay guests at 60 FPS
                         // (guests apply xBRZ 4x locally for zero extra bandwidth).
                         if raw_frame_tx.receiver_count() > 0 {
                             if let Ok(pkt) =
-                                encode_video_packet(seq as u32, w as u16, h as u16, &raw_shared)
+                                encode_video_packet(netplay_seq, w as u16, h as u16, &raw_shared)
                             {
                                 let _ = raw_frame_tx.send(Arc::new(pkt));
                             }
@@ -761,6 +847,7 @@ impl NesConsole {
 
     /// Apply the guest's local video filter (including xBRZ 4x) to a decoded native frame from the host.
     pub fn publish_guest_remote_frame(&self, width: u32, height: u32, raw_shared: Arc<Vec<u8>>) {
+        self.xbrz_mailbox.invalidate();
         let filter = self
             .inner
             .lock()
