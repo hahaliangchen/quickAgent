@@ -529,6 +529,31 @@ impl Service {
             (self.profile(&w, &args.target, action)?, None)
         };
         diagnostics::driver(p.driver);
+        if action == "studio_action" {
+            // Planning must not create a missing SQLite file or enable write access.
+            if rpc {
+                ensure!(input.as_object().is_some_and(|obj|obj.keys().all(|key|matches!(key.as_str(),
+                    "connection_id"|"sqlite_path"|"schema"|"table"|"intent"))), "AI 仅能传入目标与结构化操作");
+            }
+            let mut open_profile = p.clone();
+            if input["reviewed"].is_null() || rpc { open_profile.read_only = true; }
+            let driver = self.pools.open(attachment_root.as_ref().unwrap_or(&w), &open_profile)?;
+            let default = match p.driver {
+                Kind::Postgres => "public", Kind::Mysql => p.database.as_deref().context("missing database")?,
+                Kind::Sqlite => "main",
+            };
+            let schema = args.schema.as_deref().unwrap_or(default);
+            let table = args.table.as_deref().unwrap_or_default();
+            let result = crate::studio::run(&p, &driver, schema, table, &input, rpc).await
+                .map_err(|e| p.clean_error(e))?;
+            let safe = redact(result.clone(), p.password.as_deref());
+            ensure!(safe == result, "预览包含凭据，已阻止返回");
+            let mut response = safe;
+            if rpc {
+                response["workspace_root"] = json!(w.root.to_string_lossy().replace('\\', "/"));
+            }
+            return Ok(Output::Json(response));
+        }
         let result = self
             .on_driver(
                 action,
@@ -799,7 +824,13 @@ impl Service {
                 }
             }
             "export_xlsx" => {
-                let stmt = sql_guard::readonly(p.driver, &a.sql)?;
+                let stmt = if let Some(table) = a.table.as_deref() {
+                    ensure!(a.sql.is_empty() && a.params.is_empty(), "整表导出不能同时传入 SQL 或参数");
+                    let table = drivers::qualified(p.driver, schema, table)?;
+                    sql_guard::readonly(p.driver, &format!("SELECT * FROM {table}"))?
+                } else {
+                    sql_guard::readonly(p.driver, &a.sql)?
+                };
                 let max = a.max_rows.unwrap_or(50000);
                 ensure!((1..=50000).contains(&max), "max_rows must be 1..50000");
                 let (sql, skip) = sql_guard::paged(&stmt, max + 1, 0);

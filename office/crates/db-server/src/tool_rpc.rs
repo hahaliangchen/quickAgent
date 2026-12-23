@@ -11,11 +11,12 @@ use std::{
 };
 pub const MAX_OUT: usize = 200 * 1024;
 const MAX_IN: u64 = 1024 * 1024;
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "db__list_connections",
     "db__save_connection",
     "db__inspect_schema",
     "db__query",
+    "db__studio_action",
     "db__explain",
     "db__execute",
     "db__export_xlsx",

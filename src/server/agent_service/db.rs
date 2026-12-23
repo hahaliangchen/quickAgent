@@ -52,7 +52,7 @@ fn agent_schema(conn: &rusqlite::Connection, root: &std::path::Path) -> anyhow::
             PRIMARY KEY(task_id,review_id), FOREIGN KEY(task_id) REFERENCES agent_tasks(id) ON DELETE CASCADE
          );",
     )?;
-    for column in ["surface_op", "node_id"] {
+    for column in ["surface_op", "node_id", "tree_meta"] {
         add_column(conn, "agent_task_events", column, "TEXT")?;
     }
     crate::tools::plan_tools::schema(conn)?;
@@ -74,6 +74,7 @@ fn agent_schema(conn: &rusqlite::Connection, root: &std::path::Path) -> anyhow::
     crate::context::session_browser::schema(conn, root)?;
     crate::context::request_context::schema(conn)?;
     crate::context::rewind::schema(conn)?;
+    crate::context::session_history::tree::store::schema(conn)?;
     Ok(())
 }
 
@@ -205,6 +206,7 @@ pub async fn recover_orphaned_tasks(workspace_root: &std::path::Path) -> anyhow:
             )?;
             tx.commit()?;
         }
+        crate::server::builtin_plugins::blueprint::archivist::recovery::reconcile(&mut conn)?;
         Ok(())
     })
     .await??;
@@ -498,9 +500,10 @@ pub(crate) fn append_event_tx(
         other => other,
     };
     let raw_json = serde_json::to_string(&data)?;
+    let tree_meta = crate::context::session_history::tree::metadata(kind, data);
     tx.execute(
-        "INSERT INTO agent_task_events(task_id,seq,timestamp,kind,data,surface_op,node_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![task_id, seq, now(), kind, &raw_json, surface_op, node],
+        "INSERT INTO agent_task_events(task_id,seq,timestamp,kind,data,surface_op,node_id,tree_meta) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![task_id, seq, now(), kind, &raw_json, surface_op, node, tree_meta.to_string()],
     )?;
     if kind == "tool/result"
         && raw_json.len() > super::routes::RESULT_THRESHOLD

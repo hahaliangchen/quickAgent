@@ -140,6 +140,9 @@ impl KernelClient {
         )
     }
 
+    pub fn db_studio(&self, payload: &Value) -> Result<Value> {
+        self.db_post_traced(&format!("{DB_API}studio"), "studio_action", payload)
+    }
     pub fn db_query(&self, payload: &Value) -> Result<Value> {
         self.db_post_traced(&format!("{DB_API}query"), "query", payload)
     }

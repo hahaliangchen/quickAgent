@@ -28,6 +28,7 @@
     "sqlite3"
   ],
   "tools": [
+    "db__studio_action",
     "db__list_connections",
     "db__save_connection",
     "db__inspect_schema",
@@ -39,6 +40,330 @@
     "db__focus_view"
   ],
   "command_tools": [
+    {
+      "name": "db__studio_action",
+      "description": "优先操作数据库工作台而非写 SQL。指定 connection_id 或 sqlite_path、表名和 intent：structure 看结构，browse 筛选排序，create_index 批量普通/唯一/联合索引，drop_index，create_table，add_column，rename_column，alter_column（name/change），copy_table（to/with_data，仅结果列），rename_table（to），clear_table，drop_table，edit_rows（含主键及原值校验）。变更仅提交工作台预览，等待用户确认，不得报告已执行。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "description": "已保存连接 ID"
+          },
+          "sqlite_path": {
+            "type": "string",
+            "description": "工作区内 SQLite 文件路径；与 connection_id 二选一"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "intent": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "structure",
+                  "browse",
+                  "create_table",
+                  "add_column",
+                  "rename_column",
+                  "create_index",
+                  "drop_index",
+                  "edit_rows",
+                  "alter_column",
+                  "copy_table",
+                  "rename_table",
+                  "clear_table",
+                  "drop_table"
+                ]
+              },
+              "filter": {
+                "type": "object",
+                "properties": {
+                  "column": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "type": "string",
+                    "enum": [
+                      "=",
+                      "!=",
+                      ">",
+                      ">=",
+                      "<",
+                      "<=",
+                      "LIKE",
+                      "IS NULL",
+                      "IS NOT NULL"
+                    ]
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "column",
+                  "op"
+                ],
+                "additionalProperties": false
+              },
+              "sort": {
+                "type": "string"
+              },
+              "descending": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "column": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "data_type": {
+                    "type": "string",
+                    "enum": [
+                      "text",
+                      "integer",
+                      "bigint",
+                      "boolean",
+                      "date",
+                      "timestamp",
+                      "decimal",
+                      "varchar"
+                    ]
+                  },
+                  "primary_key": {
+                    "type": "boolean"
+                  },
+                  "not_null": {
+                    "type": "boolean"
+                  },
+                  "default_value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "data_type"
+                ],
+                "additionalProperties": false
+              },
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "data_type": {
+                      "type": "string",
+                      "enum": [
+                        "text",
+                        "integer",
+                        "bigint",
+                        "boolean",
+                        "date",
+                        "timestamp",
+                        "decimal",
+                        "varchar"
+                      ]
+                    },
+                    "primary_key": {
+                      "type": "boolean"
+                    },
+                    "not_null": {
+                      "type": "boolean"
+                    },
+                    "default_value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "data_type"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "indexes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "columns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "unique": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "columns"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "with_data": {
+                "type": "boolean"
+              },
+              "change": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "type",
+                      "set_default",
+                      "drop_default",
+                      "set_not_null",
+                      "drop_not_null"
+                    ]
+                  },
+                  "data_type": {
+                    "type": "string",
+                    "enum": [
+                      "text",
+                      "integer",
+                      "bigint",
+                      "boolean",
+                      "date",
+                      "timestamp",
+                      "decimal",
+                      "varchar"
+                    ]
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              "changes": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "enum": [
+                      1
+                    ]
+                  },
+                  "updates": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "column": {
+                          "type": "string"
+                        },
+                        "keys": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "previous": {},
+                        "value": {}
+                      },
+                      "required": [
+                        "column",
+                        "keys",
+                        "previous",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "inserts": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "deletes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "keys": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "previous": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      },
+                      "required": [
+                        "keys",
+                        "previous"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "version",
+                  "updates",
+                  "inserts",
+                  "deletes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "table",
+          "intent"
+        ],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "connection_id"
+            ]
+          },
+          {
+            "required": [
+              "sqlite_path"
+            ]
+          }
+        ]
+      },
+      "program": "bin/db-server",
+      "args": [
+        "--tool",
+        "db__studio_action"
+      ],
+      "timeout_seconds": 60
+    },
     {
       "name": "db__list_connections",
       "description": "列出脱敏连接及工作区内 SQLite 文件。",
@@ -416,7 +741,7 @@
     },
     {
       "name": "db__export_xlsx",
-      "description": "把只读查询结果导出到工作区内标准 XLSX。",
+      "description": "导出工作区 XLSX。整表请直接传 schema、table，不写 SQL；复杂查询才传只读 sql。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -452,10 +777,16 @@
           "overwrite": {
             "type": "boolean",
             "description": "覆盖已有文件"
+          },
+          "table": {
+            "type": "string",
+            "description": "完整导出此表；与 sql 二选一"
+          },
+          "schema": {
+            "type": "string"
           }
         },
         "required": [
-          "sql",
           "output_path"
         ],
         "additionalProperties": false,
@@ -468,6 +799,18 @@
           {
             "required": [
               "sqlite_path"
+            ]
+          }
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "table"
+            ]
+          },
+          {
+            "required": [
+              "sql"
             ]
           }
         ]

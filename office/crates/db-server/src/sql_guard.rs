@@ -42,7 +42,7 @@ const UNSAFE_FUNCTIONS: &[&str] = &[
     "pg_stat_file",
 ];
 
-fn parse(kind: Kind, sql: &str) -> Result<Statement> {
+fn validate_input(kind: Kind, sql: &str) -> Result<()> {
     ensure!(
         !sql.trim().is_empty() && sql.len() <= 128 * 1024 && !sql.contains('\0'),
         "expected SQL (max 128 KiB)"
@@ -54,11 +54,18 @@ fn parse(kind: Kind, sql: &str) -> Result<Statement> {
             "executable comments are forbidden"
         );
     }
-    let dialect: &dyn Dialect = match kind {
+    Ok(())
+}
+fn dialect(kind: Kind) -> &'static dyn Dialect {
+    match kind {
         Kind::Sqlite => &SQLiteDialect {},
         Kind::Mysql => &MySqlDialect {},
         Kind::Postgres => &PostgreSqlDialect {},
-    };
+    }
+}
+fn parse(kind: Kind, sql: &str) -> Result<Statement> {
+    validate_input(kind, sql)?;
+    let dialect = dialect(kind);
     let mut statements =
         Parser::parse_sql(dialect, sql).context("SQL parser rejected statement")?;
     ensure!(
@@ -67,6 +74,107 @@ fn parse(kind: Kind, sql: &str) -> Result<Statement> {
     );
     Ok(statements.remove(0))
 }
+/// Use the driver's lexer, not `split(';')`: comments, quoted identifiers and
+/// PostgreSQL dollar strings may contain delimiters. Cursor offsets are UTF-8 bytes.
+pub(crate) fn script(kind: Kind, sql: &str, cursor: Option<usize>) -> Result<Vec<(bool, String)>> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    validate_input(kind, sql)?;
+    let tokens = Tokenizer::new(dialect(kind), sql).tokenize_with_location()?;
+    let mut separators = tokens
+        .iter()
+        .filter(|t| t.token == Token::SemiColon)
+        .peekable();
+    let mut ranges = Vec::new();
+    let (mut line, mut col, mut begin) = (1, 1, 0);
+    for (byte, ch) in sql.char_indices() {
+        if let Some(sep) = separators.peek()
+            && (line, col) == (sep.span.start.line, sep.span.start.column)
+        {
+            ensure!(ch == ';', "无法安全定位语句边界");
+            ranges.push((begin, byte));
+            begin = byte + 1;
+            separators.next();
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    ensure!(separators.next().is_none(), "无法安全定位语句边界");
+    ranges.push((begin, sql.len()));
+    let mut nonempty = Vec::new();
+    let mut tokens = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    for (start, end) in ranges {
+        if tokens.peek().is_some_and(|t| t.token != Token::SemiColon) {
+            nonempty.push((start, end));
+            while tokens.peek().is_some_and(|t| t.token != Token::SemiColon) {
+                tokens.next();
+            }
+        }
+        tokens.next();
+    }
+    ensure!(!nonempty.is_empty(), "没有可执行的语句");
+    if let Some(at) = cursor {
+        ensure!(sql.is_char_boundary(at), "无效的光标位置");
+        let range = nonempty
+            .iter()
+            .find(|&&(start, end)| start <= at && at <= end)
+            .or_else(|| nonempty.iter().rev().find(|&&(_, end)| end < at))
+            .unwrap_or(&nonempty[0]);
+        nonempty = vec![*range];
+    }
+    ensure!(nonempty.len() <= 64, "每批最多 64 条语句");
+    nonempty
+        .into_iter()
+        .enumerate()
+        .map(|(i, (start, end))| {
+            let raw = sql[start..end].trim();
+            let stmt = parse(kind, raw).with_context(|| format!("第 {} 条 SQL 解析失败", i + 1))?;
+            if matches!(
+                stmt.visit(&mut ReadOnly { kind }),
+                ControlFlow::Continue(())
+            ) {
+                Ok((false, raw.to_owned()))
+            } else {
+                let sql =
+                    write(kind, raw).with_context(|| format!("第 {} 条不受支持或不安全", i + 1))?;
+                ensure!(write(kind, &sql)? == sql, "该语句无法安全往返解析");
+                Ok((true, sql))
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+    #[test]
+    fn script_uses_dialect_spans_and_keeps_the_single_statement_guard() {
+        let s = "-- ;\nSELECT '中;文'; /* ; */ SELECT $$a;b$$; -- tail";
+        assert_eq!(script(Kind::Postgres, s, None).unwrap().len(), 2);
+        assert!(
+            script(Kind::Postgres, s, Some(s.len())).unwrap()[0]
+                .1
+                .contains("$$a;b$$")
+        );
+        assert!(
+            script(Kind::Postgres, s, Some(0)).unwrap()[0]
+                .1
+                .contains('中')
+        );
+        assert!(readonly(Kind::Postgres, s).is_err());
+        assert!(script(Kind::Mysql, "SELECT 1; /*! DROP TABLE t */", None).is_err());
+        assert!(script(Kind::Sqlite, "; --nothing", None).is_err());
+        assert!(script(Kind::Sqlite, "SELECT 1; ATTACH 'test' AS t", None).is_err());
+        assert!(script(Kind::Postgres,"SELECT 1; CREATE UNIQUE INDEX IF NOT EXISTS uk ON public.t (id); CREATE INDEX IF NOT EXISTS ix ON public.t(phone)",None).unwrap().iter().map(|s|s.0).eq([false,true,true]));
+    }
+}
+
 fn parts(name: &ObjectName) -> Option<Vec<String>> {
     name.0
         .iter()

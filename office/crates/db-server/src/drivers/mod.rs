@@ -45,6 +45,12 @@ pub struct Window {
     pub grid_snapshot: bool,
 }
 
+#[derive(Serialize)]
+pub struct WriteStep {
+    pub rows_affected: u64,
+    pub elapsed_ms: u128,
+}
+
 pub trait DbDriver {
     fn test_conn(&self) -> impl Future<Output = Result<String>> + Send;
     fn list_schemas(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
@@ -62,6 +68,7 @@ pub trait DbDriver {
         window: Window,
         cancel: Option<&ReadCancel>,
     ) -> impl Future<Output = Result<Page>> + Send;
+    fn execute_report(&self, commands: &[Command]) -> impl Future<Output = Result<Vec<WriteStep>>> + Send;
     fn execute_write(&self, commands: &[Command]) -> impl Future<Output = Result<u64>> + Send;
     fn explain(
         &self,
@@ -90,6 +97,7 @@ dispatch! {
     list_tables(schema: &str) -> Vec<Value>;
     describe_table(schema: &str, table: &str, ddl: bool) -> Value;
     query_readonly(sql: &str, params: &[Value], window: Window, cancel: Option<&ReadCancel>) -> Page;
+    execute_report(commands: &[Command]) -> Vec<WriteStep>;
     execute_write(commands: &[Command]) -> u64;
     explain(sql: &str, params: &[Value], analyze: bool, window: Window) -> Page;
 }

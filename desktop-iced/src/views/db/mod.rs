@@ -5,6 +5,7 @@ mod grid;
 mod modals;
 mod row_inspector;
 mod sidebar;
+mod studio;
 
 use crate::icons::{UiIcon, ui_icon};
 use crate::state::{AppRuntime, DbMessage, DbStudioState, DbTabKind, DbTarget, Message};
@@ -473,6 +474,10 @@ pub fn view_db(app: &AppRuntime, p: Palette) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     if db.diagnosis.is_some() {
         tabbar_row = tabbar_row.push(control("诊治图", Some(OpenDiagnosis), p));
+    }
+    if db.target.is_some() {
+        let create = crate::state::DbStudioOp::Design(crate::state::DbDesignKind::Create);
+        tabbar_row = tabbar_row.push(control("+ 新建表",Some(Studio(create)),p));
     }
     let tabbar = tabbar_row.push(selected("+ 新建 SQL 查询", NewSql, p));
     let header = row![

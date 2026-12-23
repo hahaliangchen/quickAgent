@@ -28,6 +28,7 @@ pub fn router(state: Service) -> Router {
         .route("/api/connections/{id}", axum::routing::delete(delete))
         .route("/api/schema", get(schema))
         .route("/api/sqlite/attachment", post(attach))
+        .route("/api/studio", post(studio))
         .route("/api/query", post(query))
         .route("/api/query/cancel", post(cancel_query))
         .route("/api/execute", post(execute))
@@ -192,7 +193,7 @@ macro_rules! json_route {
         }
     )*};
 }
-json_route!(save=>"save_connection",test=>"test_connection",query=>"query",execute=>"execute",explain=>"explain",export=>"export_xlsx",import=>"import_xlsx");
+json_route!(studio=>"studio_action",save=>"save_connection",test=>"test_connection",query=>"query",execute=>"execute",explain=>"explain",export=>"export_xlsx",import=>"import_xlsx");
 async fn from_query(s: Service, action: &str, mut q: BTreeMap<String, String>) -> Response {
     let id = q.remove("diagnostic_id").as_deref().and_then(diagnostics::parse_request_id);
     s.observe(action, id, async {

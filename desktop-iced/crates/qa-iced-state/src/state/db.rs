@@ -1,3 +1,5 @@
+mod studio;
+pub use studio::*;
 use crate::kernel::{DbApiPage, DbCatalogObject, DbDialect, build_where};
 use iced::widget::text_editor;
 use serde::{Deserialize, Serialize};
@@ -626,6 +628,7 @@ impl DbGrid {
 
 #[derive(Debug)]
 pub struct DbTab {
+    pub execution: DbExecution,
     pub id: u64,
     pub kind: DbTabKind,
     pub title: String,
@@ -785,6 +788,7 @@ pub struct DbStudioState {
     pub tabs: Vec<DbTab>,
     pub active_tab: Option<u64>,
     pub next_tab: u64,
+    pub designer: Option<DbDesigner>,
     pub query_history: VecDeque<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -853,6 +857,7 @@ impl DbStudioState {
         self.next_tab += 1;
         let id = self.next_tab;
         self.tabs.push(DbTab {
+            execution: DbExecution::default(),
             id,
             kind,
             title,
@@ -946,15 +951,14 @@ pub enum DbMessage {
     SqlAction(text_editor::Action),
     History(String),
     Run(bool),
+    Studio(DbStudioOp),
     CancelQuery,
     QueryCancelDone(u64, String, Result<bool, String>),
-    SqlLoaded(u64, String, bool, Result<Value, String>),
     ExportDialog,
     ExportPath(String),
     Export,
     Exported(Result<Value, String>),
     ActionPoll(Result<Value, String>),
-    Shortcut,
     OpenDiagnosis,
     SelectDiagnosisNode(Option<String>),
     MoveDiagnosisNode(String, f32, f32),

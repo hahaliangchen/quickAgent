@@ -1,3 +1,4 @@
+mod studio;
 use crate::{QuickAgentApp, kernel::*, state::*};
 use iced::{
     Task,
@@ -502,6 +503,9 @@ impl QuickAgentApp {
                             t.grid.browse_metadata = Some(metadata);
                             t.structure = Some(structure);
                             if t.kind == DbTabKind::Table {
+                                if t.focus.as_ref().is_some_and(|f| f["action"] == "browse") {
+                                    return self.db_apply_browse(id);
+                                }
                                 return self.db_reload(id);
                             }
                             return self.db_finish_focus(id);
@@ -683,7 +687,16 @@ impl QuickAgentApp {
                 }
             }
             CancelDialog => {
-                if self.state.db.quick_jump_open {
+                if self.state.db.designer.take().is_some() {
+                    self.state.db.error = None;
+                } else if let Some(t) = self.state.db.tab_mut().filter(|t| t.execution.review) {
+                    if t.title.starts_with("AI 待审核 · ") {
+                        t.title = format!("已取消 · {}", t.table);
+                    }
+                    t.execution.review = false;
+                    t.execution.confirmed = false;
+                    t.execution.messages = vec!["已取消，未提交任何变更".into()];
+                } else if self.state.db.quick_jump_open {
                     self.state.db.quick_jump_open = false;
                 } else if self.state.db.commit.take().is_none()
                     && self.state.db.diagnosis_commit.take().is_none()
@@ -735,7 +748,8 @@ impl QuickAgentApp {
                     t.sql = text_editor::Content::with_text(&sql);
                 }
             }
-            Run(explain) => return self.db_run(explain),
+            Studio(op) => return self.db_studio_op(op),
+            Run(explain) => return self.db_run(explain, false),
             CancelQuery => return self.db_cancel_query(),
             QueryCancelDone(id, query, result) => {
                 if let Some(t) = self
@@ -754,37 +768,6 @@ impl QuickAgentApp {
                     }
                 }
             }
-            SqlLoaded(id, sql, explain, result) => {
-                let db = &mut self.state.db;
-                if let Some(t) = db.tab_by_id(id) {
-                    t.busy = false;
-                    t.query_id = None;
-                    t.cancelling = false;
-                    let result = result.and_then(|value| {
-                        if explain {
-                            t.explain =
-                                Some(serde_json::to_string_pretty(&value).unwrap_or_default());
-                        } else {
-                            let page = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                            t.grid = DbGrid {
-                                limit: 500,
-                                ..Default::default()
-                            };
-                            t.grid.load(page, None);
-                            t.explain = None;
-                        }
-                        t.executed_sql = sql.clone();
-                        Ok(())
-                    });
-                    if let Err(e) = result {
-                        t.error = Some(e);
-                    } else {
-                        db.query_history.retain(|item| item != &sql);
-                        db.query_history.push_front(sql);
-                        db.query_history.truncate(20);
-                    }
-                }
-            }
             ExportDialog => self.state.db.export_path = Some("query-result.xlsx".into()),
             ExportPath(path) => self.state.db.export_path = Some(path),
             Export => return self.db_export(),
@@ -798,19 +781,6 @@ impl QuickAgentApp {
                 Err(e) => self.state.db.error = Some(e),
             },
             ActionPoll(result) => return self.db_actions(result),
-            Shortcut => {
-                if self.state.active_dock == ActiveDock::Database
-                    && self.state.db.commit.is_none()
-                    && self.state.db.export_path.is_none()
-                    && self
-                        .state
-                        .db
-                        .tab()
-                        .is_some_and(|t| t.kind == DbTabKind::Sql)
-                {
-                    return self.db_run(false);
-                }
-            }
             OpenDiagnosis
             | SelectDiagnosisNode(_)
             | MoveDiagnosisNode(_, _, _)
@@ -888,12 +858,25 @@ impl QuickAgentApp {
                 .get(&table)
                 .and_then(|object| object.estimated_rows);
         }
+        t.grid.offset = focus.as_ref().map_or(0, |f| focus_offset(f, t.grid.limit));
+        t.focus = focus;
+        self.db_refresh_metadata(id,client)
+    }
+
+    fn db_refresh_metadata(&mut self, id: u64, client: std::sync::Arc<KernelClient>) -> Task<Message> {
+        let db = &mut self.state.db;
+        let Some(t) = db.tabs.iter_mut().find(|t| t.id == id && !t.busy) else {
+            return Task::none();
+        };
+        let Some(target) = t.target.clone() else { return Task::none() };
+        let schema = t.schema.clone();
+        let table = t.table.clone();
+        t.error = None;
+        t.structure = None;
         t.busy = true;
         let connection_dialect = t
             .connection(&db.connections)
             .map(|c| DbDialect::from_driver(&c.driver));
-        t.grid.offset = focus.as_ref().map_or(0, |f| focus_offset(f, t.grid.limit));
-        t.focus = focus;
         let mut target = request_target(&target, &t.workspace);
         let query_id = uuid::Uuid::new_v4().to_string();
         target["diagnostic_id"] = json!(&query_id);
@@ -932,6 +915,9 @@ impl QuickAgentApp {
         };
         if t.busy {
             return Task::none();
+        }
+        if t.focus.as_ref().is_some_and(|f| f["action"] == "browse") {
+            return self.db_apply_browse(id);
         }
         if let Some(offset) = focus_reload_offset(t) {
             if t.grid.changes() > 0 || t.grid.editing.is_some() {
@@ -1171,53 +1157,6 @@ impl QuickAgentApp {
                     .map(|v| cancel_accepted(&v))
             },
             move |result| DbMessage::QueryCancelDone(tab_id, query.clone(), result),
-        )
-    }
-
-    fn db_run(&mut self, explain: bool) -> Task<Message> {
-        let Some(client) = self.state.client.clone() else {
-            return Task::none();
-        };
-        let db = &mut self.state.db;
-        let selected = db.target.clone();
-        let Some(t) = db.tab_mut().filter(|t| t.kind == DbTabKind::Sql && !t.busy) else {
-            return Task::none();
-        };
-        if t.target.is_none() {
-            t.target = selected;
-        }
-        let Some(target) = t.target.clone() else {
-            t.error = Some("请选择连接".into());
-            return Task::none();
-        };
-        let sql = editor_text(&t.sql);
-        if sql.trim().is_empty() {
-            return Task::none();
-        }
-        let id = t.id;
-        let target = request_target(&target, &t.workspace);
-        let request = if explain {
-            let mut body = target;
-            body["sql"] = json!(sql);
-            body
-        } else {
-            let id = uuid::Uuid::new_v4().to_string();
-            let mut request = payload(&target, &sql, 500, 0);
-            request["diagnostic_id"] = json!(&id);
-            t.query_id = Some(id);
-            request
-        };
-        t.busy = true;
-        t.error = None;
-        work(
-            move || {
-                if explain {
-                    client.db_explain(&request)
-                } else {
-                    client.db_query(&request)
-                }
-            },
-            move |r| DbMessage::SqlLoaded(id, sql.clone(), explain, r),
         )
     }
 
@@ -1576,6 +1515,10 @@ impl QuickAgentApp {
             for a in actions {
                 let p = &a["params"];
                 let kind = a["action"].as_str().unwrap_or_default();
+                if kind == "studio_action" {
+                    tasks.push(self.db_accept_studio_action(p));
+                    continue;
+                }
                 if kind == "present_diagnosis" {
                     tasks.push(self.db_apply_diagnosis_action(p));
                     continue;

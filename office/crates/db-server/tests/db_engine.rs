@@ -64,6 +64,155 @@ impl Fixture {
     }
 }
 #[test]
+fn studio_rpc_prepares_structured_changes_but_never_commits() {
+    let f = Fixture::new();
+    f.write("CREATE TABLE city(id INTEGER PRIMARY KEY, code TEXT, phone TEXT)");
+    f.write("INSERT INTO city VALUES(1,'a','b')");
+    let request = json!({"table":"city","intent":{"action":"create_index","indexes":[
+        {"name":"uk_code","columns":["code"],"unique":true},
+        {"name":"ix_phone","columns":["phone","id"]}
+    ]}});
+    let plan = f.ok("studio_action", request.clone());
+    assert_eq!(plan["writes"], 2);
+    assert!(
+        plan["steps"][0]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("UNIQUE INDEX")
+    );
+    let mut replay = request.clone();
+    replay["reviewed"] = plan;
+    f.err("studio_action", replay, "AI");
+    f.err(
+        "studio_action",
+        json!({"intent":{"action":"script","sql":"DELETE FROM city"}}),
+        "AI",
+    );
+    f.err("studio_action",json!({"table":"city","intent":{"action":"create_index","indexes":[{"name":"bad","columns":["unknown"]}]}}),"列不存在");
+    assert_eq!(
+        f.ok("inspect_schema", json!({"table":"city"}))["indexes"],
+        json!([])
+    );
+    for intent in [
+        json!({"action":"structure"}),
+        json!({"action":"browse","sort":"id","filter":{"column":"code","op":"=","value":"a"}}),
+        json!({"action":"add_column","column":{"name":"note","data_type":"text"}}),
+        json!({"action":"rename_column","from":"code","to":"new_code"}),
+        json!({"action":"edit_rows","changes":{"version":1,"updates":[{"column":"code","previous":"a","keys":{"id":1},"value":"c"}],"inserts":[],"deletes":[]}}),
+    ] {
+        f.ok("studio_action", json!({"table":"city","intent":intent}));
+    }
+    assert_eq!(
+        f.ok("query", json!({"sql":"SELECT code FROM city"}))["rows"],
+        json!([["a"]])
+    );
+    f.ok("save_connection",json!({"id":"ro","name":"read only","driver":"sqlite","read_only":true,"file_path":"main.db"}));
+    let mut locked = request;
+    locked["connection_id"] = json!("ro");
+    f.err("studio_action", locked, "read_only");
+}
+
+#[tokio::test]
+async fn studio_desktop_checks_review_and_rolls_back_failed_batches() {
+    use db_studio_engine::service::{Output, Service};
+    let f = Fixture::new();
+    f.write("CREATE TABLE city(id INTEGER PRIMARY KEY, code TEXT, phone TEXT)");
+    let service = Service::new().unwrap();
+    let call = |input| service.call("studio_action", f.root.path().to_str(), input, false);
+    let mut request = json!({"sqlite_path":"main.db","intent":{"action":"script","sql":"CREATE UNIQUE INDEX IF NOT EXISTS uk ON city(code); CREATE INDEX IF NOT EXISTS idx ON city(phone);"}});
+    let Output::Json(plan) = call(request.clone()).await.unwrap() else {
+        panic!()
+    };
+    request["reviewed"] = plan;
+    let mut stale = request.clone();
+    stale["intent"]["sql"] = json!("DROP TABLE city");
+    assert!(call(stale).await.is_err());
+    let Output::Json(done) = call(request.clone()).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(done["results"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        f.ok("inspect_schema", json!({"table":"city"}))["indexes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut failed = json!({"sqlite_path":"main.db","intent":{"action":"script","sql":"INSERT INTO city VALUES(1,'a;b','x');INSERT INTO city VALUES(2,'a;b','y');"}});
+    let Output::Json(review) = call(failed.clone()).await.unwrap() else {
+        panic!()
+    };
+    failed["reviewed"] = review;
+    assert!(
+        call(failed)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("第 2 条")
+    );
+    assert_eq!(
+        f.ok("query", json!({"sql":"SELECT * FROM city"}))["rows"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn studio_ai_preview_matches_desktop_review_and_row_snapshots() {
+    use db_studio_engine::service::{Output, Service};
+    let f = Fixture::new();
+    f.write("CREATE TABLE seed(id INTEGER)");
+    let service = Service::new().unwrap();
+    let call = |input| service.call("studio_action", f.root.path().to_str(), input, false);
+    for intent in [
+        json!({"action":"create_table","columns":[{"name":"id","data_type":"integer","primary_key":true},{"name":"code","data_type":"text"}]}),
+        json!({"action":"add_column","column":{"name":"phone","data_type":"text"}}),
+        json!({"action":"rename_column","from":"phone","to":"mobile"}),
+        json!({"action":"create_index","indexes":[{"name":"uk_code","columns":["code"],"unique":true},{"name":"ix_mobile","columns":["mobile","id"]}]}),
+        json!({"action":"drop_index","name":"ix_mobile"}),
+        json!({"action":"edit_rows","changes":{"version":1,"updates":[],"inserts":[{"id":1,"code":"A"}],"deletes":[]}}),
+    ] {
+        let mut body =
+            json!({"sqlite_path":"main.db","schema":"main","table":"city","intent":intent});
+        let mut plan = f.ok("studio_action", body.clone());
+        assert!(
+            plan.as_object_mut()
+                .unwrap()
+                .remove("workspace_root")
+                .is_some()
+        );
+        body["reviewed"] = plan;
+        let Output::Json(result) = call(body).await.unwrap() else {
+            panic!()
+        };
+        assert!(result["results"].is_array());
+    }
+    let mut stale = json!({"sqlite_path":"main.db","table":"city","intent":{"action":"edit_rows","changes":{"version":1,"inserts":[],"deletes":[],"updates":[{"column":"code","keys":{"id":1},"previous":"A","value":"B"}]}}});
+    let Output::Json(plan) = call(stale.clone()).await.unwrap() else {
+        panic!()
+    };
+    stale["reviewed"] = plan;
+    f.write("UPDATE city SET code='C' WHERE id=1");
+    assert!(call(stale).await.is_err());
+    assert_eq!(
+        f.ok("query", json!({"sql":"SELECT code FROM city"}))["rows"],
+        json!([["C"]])
+    );
+    assert_eq!(
+        f.ok(
+            "export_xlsx",
+            json!({"table":"city","output_path":"city.xlsx"})
+        )["rows"],
+        1
+    );
+    f.err(
+        "export_xlsx",
+        json!({"table":"city","sql":"SELECT 1","output_path":"bad.xlsx"}),
+        "不能",
+    );
+}
+
+#[test]
 fn diagnostics_persist_between_tool_calls_without_request_data() {
     let f = Fixture::new();
     f.write("CREATE TABLE private_table_name (x TEXT)");
@@ -72,15 +221,28 @@ fn diagnostics_persist_between_tool_calls_without_request_data() {
         json!({"sql":"SELECT ? AS private_column_name", "params":["private_row_value"], "limit":3}),
     );
     assert_eq!(result["rows"][0][0], "private_row_value");
-    f.err("query", json!({"sql":"SELECT * FROM private_missing_table"}), "private_missing_table");
-    f.ok("list_connections", json!({"include_workspace_sqlite":false}));
+    f.err(
+        "query",
+        json!({"sql":"SELECT * FROM private_missing_table"}),
+        "private_missing_table",
+    );
+    f.ok(
+        "list_connections",
+        json!({"include_workspace_sqlite":false}),
+    );
 
     let storage = f.private.path().join("credentials").join("diagnostics");
     let text = std::fs::read_to_string(storage.join("db-service.jsonl")).unwrap();
     for forbidden in ["private_", "main.db", "SELECT", "params", "no such table"] {
-        assert!(!text.contains(forbidden), "diagnostic log contains {forbidden:?}");
+        assert!(
+            !text.contains(forbidden),
+            "diagnostic log contains {forbidden:?}"
+        );
     }
-    let events: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let events: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(events.len(), 6);
     for pair in events.chunks_exact(2) {
         assert_eq!(pair[0]["event"], "start");
@@ -96,7 +258,11 @@ fn diagnostics_persist_between_tool_calls_without_request_data() {
     assert!(events[3]["connect_ms"].is_number());
     assert!(events[3]["sql_ms"].is_number());
     assert!(events[3]["encode_ms"].is_number());
-    assert!(events[3]["response_bytes"].as_u64().is_some_and(|size| size > 0));
+    assert!(
+        events[3]["response_bytes"]
+            .as_u64()
+            .is_some_and(|size| size > 0)
+    );
     assert_eq!(events[5]["ok"], false);
     assert_eq!(events[5]["error_category"], "database");
     assert_eq!(events[5]["error_phase"], "sql");
@@ -375,7 +541,10 @@ fn diagnosis_batch_statements_execute_atomically_and_present_validates_target() 
         }),
         "",
     );
-    let check = f.ok("query", json!({"sql": "SELECT status FROM orders WHERE id = 3"}));
+    let check = f.ok(
+        "query",
+        json!({"sql": "SELECT status FROM orders WHERE id = 3"}),
+    );
     assert_eq!(check["rows"][0][0], "ok");
 
     // Guard-rejected statement in batch fails before any write
@@ -389,7 +558,10 @@ fn diagnosis_batch_statements_execute_atomically_and_present_validates_target() 
         }),
         "",
     );
-    let check2 = f.ok("query", json!({"sql": "SELECT status FROM orders WHERE id = 3"}));
+    let check2 = f.ok(
+        "query",
+        json!({"sql": "SELECT status FROM orders WHERE id = 3"}),
+    );
     assert_eq!(check2["rows"][0][0], "ok");
 
     // present_diagnosis rejects hallucinated connection_id upfront

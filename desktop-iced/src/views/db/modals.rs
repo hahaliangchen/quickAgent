@@ -28,6 +28,21 @@ pub(super) fn structure(tab: &DbTab, p: Palette) -> Element<'_, Message> {
             .shaping(text::Shaping::Advanced)
     };
     let mut items = column![heading("字段 · 类型 · 可空 · 默认值 · 主键")].spacing(7);
+    use crate::state::{DbDesignKind as Kind,DbStudioOp};
+    let action=|k|Some(DbMessage::Studio(DbStudioOp::Design(k)));
+    items=items.push(row![
+        control("新建索引",action(Kind::Index),p),
+        control("删除索引",(!meta.indexes.is_empty()).then(||action(Kind::Drop).unwrap()),p),
+        control("添加字段",action(Kind::Add),p),
+        control("重命名字段",action(Kind::Rename),p),
+    ].spacing(6));
+    items=items.push(row![
+        control("修改字段属性",action(Kind::Alter),p),
+        control("复制表",action(Kind::CopyTable),p),
+        control("重命名表",action(Kind::RenameTable),p),
+        control("清空表",action(Kind::ClearTable),p),
+        control("删除表",action(Kind::DropTable),p),
+    ].spacing(6));
     for c in &meta.columns {
         let flags = format!(
             "{}{}{}",
@@ -75,6 +90,10 @@ pub(super) fn structure(tab: &DbTab, p: Palette) -> Element<'_, Message> {
 pub(super) fn dialog(db: &DbStudioState, p: Palette) -> Option<Element<'_, Message>> {
     use DbMessage::*;
     let mut contents = column![].spacing(10);
+    if let Some(content)=super::studio::dialog(db,p) {
+        return Some(container(content).width(Length::Fill).max_width(640.0).padding(18)
+            .style(move |_|flat_surface(p.bg_paper,10.0.into())).into());
+    }
     if let Some(commit) = &db.commit {
         let t = db.tabs.iter().find(|t| t.id == commit.tab)?;
         let source = t.target.as_ref().map_or("未绑定", |target| target.label());

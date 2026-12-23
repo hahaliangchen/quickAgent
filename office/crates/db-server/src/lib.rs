@@ -5,6 +5,7 @@ mod grid_patch;
 pub mod server;
 pub mod service;
 pub mod sql_guard;
+mod studio;
 pub mod tool_rpc;
 pub mod workspace;
 pub mod xlsx_bridge;

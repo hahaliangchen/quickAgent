@@ -465,22 +465,29 @@ impl DbDriver for Mysql {
         Ok(page)
     }
     async fn execute_write(&self, commands: &[Command]) -> Result<u64> {
+        Ok(self.execute_report(commands).await?.iter().map(|s| s.rows_affected).sum())
+    }
+    async fn execute_report(&self, commands: &[Command]) -> Result<Vec<super::WriteStep>> {
         let mut c = self.acquire().await?;
         let mut tx = c.begin().await?;
-        let mut total = 0;
-        for cmd in commands {
+        let mut report = Vec::with_capacity(commands.len());
+        for (i, cmd) in commands.iter().enumerate() {
+            let start = std::time::Instant::now();
             let affected = query(&cmd.sql, &cmd.params)?
                 .execute(&mut *tx)
-                .await?
+                .await.map_err(|e| anyhow::anyhow!("第 {} 条执行失败，后续已停止：{e}", i + 1))?
                 .rows_affected();
             ensure!(
                 !cmd.expect_one || affected == 1,
                 "row changed since preview; no changes committed"
             );
-            total += affected;
+            report.push(super::WriteStep {
+                rows_affected: affected,
+                elapsed_ms: start.elapsed().as_millis(),
+            });
         }
         tx.commit().await?;
-        Ok(total)
+        Ok(report)
     }
     async fn explain(
         &self,
