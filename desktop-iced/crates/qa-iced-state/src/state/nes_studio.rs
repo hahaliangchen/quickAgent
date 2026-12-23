@@ -16,6 +16,9 @@ pub const NES_BTN_TURBO_A: u16 = 1 << 8;
 pub const NES_BTN_TURBO_B: u16 = 1 << 9;
 pub const NES_BTN_L: u16 = 1 << 10;
 pub const NES_BTN_R: u16 = 1 << 11;
+pub const NES_BTN_Y: u16 = 1 << 12;
+pub const NES_BTN_X: u16 = 1 << 13;
+pub const NES_BTN_COIN: u16 = 1 << 14;
 
 fn default_up() -> String { "KeyW".into() }
 fn default_down() -> String { "KeyS".into() }
@@ -29,6 +32,7 @@ fn default_l() -> String { "KeyQ".into() }
 fn default_r() -> String { "KeyE".into() }
 fn default_select() -> String { "ShiftLeft".into() }
 fn default_start() -> String { "Enter".into() }
+fn default_coin() -> String { "KeyC".into() }
 fn default_combo_hurricane() -> String { "KeyL".into() }
 fn default_combo_knee() -> String { "KeyO".into() }
 fn default_combo_uppercut() -> String { "KeyP".into() }
@@ -60,6 +64,8 @@ pub struct NesKeyBindings {
     pub select: String,
     #[serde(default = "default_start")]
     pub start: String,
+    #[serde(default = "default_coin")]
+    pub coin: String,
     #[serde(default = "default_combo_hurricane")]
     pub combo_hurricane: String,
     #[serde(default = "default_combo_knee")]
@@ -85,6 +91,7 @@ impl Default for NesKeyBindings {
             r: default_r(),
             select: default_select(),
             start: default_start(),
+            coin: default_coin(),
             combo_hurricane: default_combo_hurricane(),
             combo_knee: default_combo_knee(),
             combo_uppercut: default_combo_uppercut(),
@@ -138,6 +145,7 @@ impl NesKeyBindings {
             "r" => self.r = code,
             "select" => self.select = code,
             "start" => self.start = code,
+            "coin" => self.coin = code,
             "combo_hurricane" => self.combo_hurricane = code,
             "combo_knee" => self.combo_knee = code,
             "combo_uppercut" => self.combo_uppercut = code,
@@ -161,10 +169,11 @@ impl NesKeyBindings {
             "r" => "GBA R 肩键",
             "select" => "SELECT 选择",
             "start" => "START 开始",
-            "combo_hurricane" => "旋风脚",
-            "combo_knee" => "大点炮 (飞膝)",
-            "combo_uppercut" => "冲天升龙拳",
-            "combo_jump" => "一键跳跃",
+            "coin" => "街机投币 Coin",
+            "combo_hurricane" => "旋风脚 / 绝招1",
+            "combo_knee" => "大点炮 / 绝招2",
+            "combo_uppercut" => "升龙拳 / 绝招3",
+            "combo_jump" => "跳 / 爆气",
             _ => "按键",
         }
     }
@@ -183,6 +192,7 @@ impl NesKeyBindings {
             &self.r,
             &self.select,
             &self.start,
+            &self.coin,
             &self.combo_hurricane,
             &self.combo_knee,
             &self.combo_uppercut,
@@ -230,7 +240,7 @@ impl NesKeyBindings {
 pub struct NesStudioState {
     pub snapshot: NesSnapshot,
     pub frame_handle: Option<iced::widget::image::Handle>,
-    pub frame_handle_bottom: Option<iced::widget::image::Handle>,
+    pub frame_strips: Vec<(iced::widget::image::Handle, u32)>,
     pub frame_size: (u32, u32),
     pub frame_seq: u64,
     pub frame_in_flight: bool,
@@ -239,6 +249,7 @@ pub struct NesStudioState {
     pub mobile_pad_url: String,
     pub library_dir: Option<String>,
     pub library_gba_dir: Option<String>,
+    pub library_arcade_dir: Option<String>,
     pub library_system_filter: String,
     pub library_roms: Vec<NesRomEntry>,
     pub library_lower_names: Vec<String>,
@@ -253,6 +264,12 @@ pub struct NesStudioState {
     pub library_query: String,
     pub library_only_saved: bool,
     pub library_loading: bool,
+    pub netplay_host_pin: String,
+    pub netplay_host_port: String,
+    pub netplay_join_open: bool,
+    pub netplay_join_addr: String,
+    pub netplay_join_pin: String,
+    pub netplay_nick: String,
     pub error: Option<String>,
     pub loading: bool,
 }
@@ -262,7 +279,7 @@ impl Default for NesStudioState {
         Self {
             snapshot: NesSnapshot::default(),
             frame_handle: None,
-            frame_handle_bottom: None,
+            frame_strips: Vec::new(),
             frame_size: (0, 0),
             frame_seq: 0,
             frame_in_flight: false,
@@ -271,6 +288,7 @@ impl Default for NesStudioState {
             mobile_pad_url: String::new(),
             library_dir: None,
             library_gba_dir: None,
+            library_arcade_dir: None,
             library_system_filter: String::new(),
             library_roms: Vec::new(),
             library_lower_names: Vec::new(),
@@ -285,6 +303,12 @@ impl Default for NesStudioState {
             library_query: String::new(),
             library_only_saved: false,
             library_loading: false,
+            netplay_host_pin: String::new(),
+            netplay_host_port: String::new(),
+            netplay_join_open: false,
+            netplay_join_addr: String::new(),
+            netplay_join_pin: String::new(),
+            netplay_nick: String::new(),
             error: None,
             loading: false,
         }
@@ -297,6 +321,22 @@ pub enum NesMessage {
     Exit,
     RefreshState,
     StateLoaded(Result<NesSnapshot, String>),
+    NetplayPoll,
+    NetplaySilentLoaded(Result<NesSnapshot, String>),
+    NetplayHostPinChanged(String),
+    NetplayHostPortChanged(String),
+    NetplayStartHost,
+    NetplayStopHost,
+    NetplayAssignSeat { target: String, seat: u8 },
+    NetplayToggleJoinForm,
+    NetplayJoinAddrChanged(String),
+    NetplayJoinPinChanged(String),
+    NetplayNickChanged(String),
+    NetplayJoin,
+    NetplayLeave,
+    NetplayRequestSeat(u8),
+    NetplayCopyText { text: String, label: String },
+    NetplayOpenUrl(String),
     RefreshLibrary,
     LibraryLoaded(Result<NesLibrarySnapshot, String>),
     PickLibraryDir,

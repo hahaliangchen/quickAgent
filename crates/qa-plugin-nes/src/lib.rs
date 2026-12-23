@@ -8,18 +8,26 @@
 //! - `pad_html`: responsive Famicom red-and-gold mobile/browser 2P virtual gamepad + live screen
 //! - `routes`: Axum HTTP + WebSocket routes (`/agent/nes/*`)
 
+pub mod arcade_macros;
 pub mod audio;
+pub mod cartridge;
 pub mod console;
+pub mod dd2_combo;
 pub mod demo_rom;
 pub mod gba;
+pub mod libretro;
 pub mod model;
+pub mod netplay;
+pub mod netplay_client;
 pub mod pad_html;
 pub mod routes;
 pub mod saves;
 pub mod xbrz;
 
 pub use console::NesConsole;
-pub use model::{NES_HEIGHT, NES_WIDTH, NesButton, NesSnapshot};
+pub use model::{
+    NES_HEIGHT, NES_WIDTH, NesButton, NesSnapshot, NetplayAddress, NetplayPeerInfo, NetplayStatus,
+};
 
 #[cfg(test)]
 mod tests;

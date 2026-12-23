@@ -465,3 +465,560 @@ fn easy_combo_macros_enqueue_exact_timings_and_track_facing_direction() {
     let _ = console.step_frames_sync(53).unwrap();
     assert_eq!(console.snapshot().p1_mask, ab);
 }
+
+#[test]
+fn netplay_packet_codecs_roundtrip_video_and_audio() {
+    use crate::netplay::{
+        decode_audio_packet, decode_video_packet, encode_audio_packet, encode_video_packet,
+    };
+
+    let console = NesConsole::new_headless_for_test();
+    let _ = console.load_demo().unwrap();
+    let _ = console.step_frames_sync(10).unwrap();
+    let (_, w, h, rgba) = console.latest_frame_rgba();
+    let pkt = encode_video_packet(42, w as u16, h as u16, &rgba).expect("encode video packet");
+    // Deflate RGB24 should be dramatically smaller than raw 245 KB RGBA frame
+    assert!(
+        pkt.len() < 32 * 1024,
+        "expected compact compressed NES frame, got {} bytes",
+        pkt.len()
+    );
+    let (seq, dw, dh, decoded) = decode_video_packet(&pkt).expect("decode video packet");
+    assert_eq!((seq, dw, dh), (42, w, h));
+    assert_eq!(decoded.len(), rgba.len());
+    for (orig, dec) in rgba.chunks_exact(4).zip(decoded.chunks_exact(4)) {
+        assert_eq!(&orig[..3], &dec[..3]);
+        assert_eq!(dec[3], 255);
+    }
+
+    let samples = vec![-1.0f32, -0.5, 0.0, 0.25, 0.99];
+    let apkt = encode_audio_packet(44_100, &samples);
+    let (rate, decoded_audio) = decode_audio_packet(&apkt).expect("decode audio packet");
+    assert_eq!(rate, 44_100);
+    assert_eq!(decoded_audio.len(), samples.len());
+    for (a, b) in samples.iter().zip(decoded_audio.iter()) {
+        assert!((a - b).abs() < 0.001, "audio sample mismatch {a} vs {b}");
+    }
+}
+
+#[test]
+fn netplay_interface_classifier_handles_windows_linux_macos_vpn_and_lan() {
+    use crate::netplay::{build_guest_ws_url, classify_interface};
+    use std::net::Ipv4Addr;
+
+    // OpenVPN Linux / Windows / macOS adapters -> "vpn"
+    assert_eq!(
+        classify_interface("tunx", "", Ipv4Addr::new(10, 10, 10, 120)),
+        Some("vpn")
+    );
+    assert_eq!(
+        classify_interface("本地连接", "TAP-Windows Adapter V9", Ipv4Addr::new(10, 10, 10, 118)),
+        Some("vpn")
+    );
+    assert_eq!(
+        classify_interface("utun3", "", Ipv4Addr::new(100, 88, 1, 5)),
+        Some("vpn")
+    );
+    // Physical Wi-Fi / Ethernet LAN -> "lan"
+    assert_eq!(
+        classify_interface("wlp194s0", "", Ipv4Addr::new(10, 234, 252, 140)),
+        Some("lan")
+    );
+    assert_eq!(
+        classify_interface("WLAN", "Intel Wi-Fi 6", Ipv4Addr::new(192, 168, 1, 88)),
+        Some("lan")
+    );
+    // Container / Proxy TUN / WSL / Loopback -> ignored
+    assert_eq!(
+        classify_interface("docker0", "", Ipv4Addr::new(172, 17, 0, 1)),
+        None
+    );
+    assert_eq!(
+        classify_interface("singbox_tun", "", Ipv4Addr::new(172, 18, 0, 1)),
+        None
+    );
+    assert_eq!(
+        classify_interface("vEthernet (WSL)", "Hyper-V Virtual Ethernet", Ipv4Addr::new(172, 24, 0, 1)),
+        None
+    );
+    assert_eq!(
+        classify_interface("lo", "", Ipv4Addr::new(127, 0, 0, 1)),
+        None
+    );
+
+    // Flexible URL normalization (host:port or pasted /pad?pin=... URL)
+    let (target, ws_url, pin) =
+        build_guest_ws_url("http://10.10.10.120:49321/pad?pin=4829", None, Some("小王"), None)
+            .unwrap();
+    assert_eq!(target, "10.10.10.120:49321");
+    assert_eq!(pin.as_deref(), Some("4829"));
+    assert!(ws_url.starts_with("ws://10.10.10.120:49321/ws?"));
+    assert!(ws_url.contains("mode=desktop"));
+    assert!(ws_url.contains("pin=4829"));
+}
+
+#[test]
+fn netplay_isolated_listener_exposes_only_game_routes_enforces_pin_and_frees_port_on_stop() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let console = NesConsole::new_headless_for_test();
+    let _ = console.load_demo().unwrap();
+    let started = console
+        .apply_action(json!({ "action": "netplay_start", "port": 0, "pin": "4829" }))
+        .expect("start isolated netplay room");
+    let port = started["netplay"]["port"].as_u64().unwrap() as u16;
+    assert!(port > 0);
+    assert_eq!(started["netplay"]["mode"], "host");
+    assert_eq!(started["netplay"]["pin"], "4829");
+
+    let http_get = |path: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect isolated port");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 1. `/pad` must serve the upgraded 1P-4P + spectator + keyboard browser gamepad page
+    let pad_resp = http_get("/pad");
+    assert!(pad_resp.starts_with("HTTP/1.1 200 OK"), "unexpected /pad response: {}", &pad_resp[..pad_resp.len().min(120)]);
+    assert!(pad_resp.contains("观战") && pad_resp.contains("KEY_MAP"));
+
+    // 2. Non-game QuickAgent routes MUST NOT exist on the isolated port (strict security isolation)
+    for forbidden in ["/agent/info", "/agent/nes/state", "/agent/tasks", "/api/settings"] {
+        let resp = http_get(forbidden);
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "isolated port must return 404 for {forbidden}, got: {}",
+            &resp[..resp.len().min(120)]
+        );
+    }
+
+    // 3. `/ws` without valid PIN must be rejected with 403 Forbidden
+    let bad_ws = http_get("/ws?pin=0000");
+    assert!(
+        bad_ws.starts_with("HTTP/1.1 403"),
+        "expected 403 for wrong PIN, got: {}",
+        &bad_ws[..bad_ws.len().min(120)]
+    );
+
+    // 4. Stopping the room immediately releases the TCP port
+    let stopped = console
+        .apply_action(json!({ "action": "netplay_stop" }))
+        .expect("stop isolated netplay room");
+    assert_eq!(stopped["netplay"]["mode"], "off");
+    let mut freed = false;
+    for _ in 0..20 {
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            freed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(freed, "port {port} must be released after netplay_stop");
+}
+
+#[test]
+fn netplay_desktop_guest_end_to_end_1p_to_4p_seats_swap_xbrz_and_input_routing() {
+    use std::time::Duration;
+
+    let host = NesConsole::new_headless_for_test();
+    let _ = host.load_demo().unwrap();
+    let _ = host.step_frames_sync(6).unwrap();
+
+    let started = host
+        .apply_action(json!({
+            "action": "netplay_start",
+            "port": 0,
+            "pin": "9527",
+            "max_players": 4
+        }))
+        .expect("start 4P netplay host");
+    let port = started["netplay"]["port"].as_u64().unwrap() as u16;
+    let addr = format!("127.0.0.1:{port}");
+
+    // Connect 4 desktop guests: should auto-assign 2P, 3P, 4P, and 0 (Spectator)
+    let g2 = NesConsole::new_headless_for_test();
+    let g3 = NesConsole::new_headless_for_test();
+    let g4 = NesConsole::new_headless_for_test();
+    let g_spec = NesConsole::new_headless_for_test();
+
+    for (g, name) in [(&g2, "二号"), (&g3, "三号"), (&g4, "四号"), (&g_spec, "观战")] {
+        let _ = g
+            .apply_action(json!({
+                "action": "netplay_join",
+                "addr": addr,
+                "pin": "9527",
+                "name": name
+            }))
+            .expect("join room");
+        // Wait until this guest connects in sequence so seat assignment order is deterministic
+        let mut connected = false;
+        for _ in 0..80 {
+            if g.snapshot().netplay.connection_state == "connected" {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(connected, "guest {name} failed to connect");
+    }
+
+    assert_eq!(g2.snapshot().netplay.my_seat, 2);
+    assert_eq!(g3.snapshot().netplay.my_seat, 3);
+    assert_eq!(g4.snapshot().netplay.my_seat, 4);
+    assert_eq!(g_spec.snapshot().netplay.my_seat, 0);
+
+    // Guests send local P1 key inputs -> must route to their assigned 2P / 3P / 4P masks on Host,
+    // while Spectator input must be ignored!
+    g2.set_pad_source(1, "local", NesButton::A.mask());
+    g3.set_pad_source(1, "local", NesButton::B.mask());
+    g4.set_pad_source(1, "local", NesButton::Start.mask());
+    g_spec.set_pad_source(1, "local", NesButton::Up.mask());
+
+    let mut routed = false;
+    for _ in 0..60 {
+        let s = host.snapshot();
+        if s.p2_mask == NesButton::A.mask()
+            && s.p3_mask == NesButton::B.mask()
+            && s.p4_mask == NesButton::Start.mask()
+        {
+            routed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(routed, "expected 2P/3P/4P guest inputs to reach host: {:?}", host.snapshot());
+    assert_eq!(host.snapshot().p1_mask & NesButton::Up.mask(), 0);
+
+    // Guest A enables local xBRZ 4x independently while Host remains pixellate (256x240)
+    let _ = g2
+        .apply_action(json!({ "action": "set_options", "filter": "xbrz4x" }))
+        .unwrap();
+    let _ = host.step_frames_sync(3).unwrap();
+    let mut got_xbrz = false;
+    for _ in 0..60 {
+        let (_, gw, gh, _) = g2.latest_frame_rgba();
+        if (gw, gh) == (NES_WIDTH * 4, NES_HEIGHT * 4) {
+            got_xbrz = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(got_xbrz, "guest should locally upscale host raw frame to xBRZ 4x (1024x960)");
+    let (_, hw, hh, _) = host.latest_frame_rgba();
+    assert_eq!((hw, hh), (NES_WIDTH, NES_HEIGHT));
+
+    // Host swaps seats with 2P (host -> 2P, g2 -> 1P)
+    let swapped = host
+        .apply_action(json!({ "action": "netplay_assign_seat", "target": "host", "seat": 2 }))
+        .expect("host swap seat to 2P");
+    assert_eq!(swapped["netplay"]["host_seat"], 2);
+
+    let mut g2_became_1p = false;
+    for _ in 0..60 {
+        if g2.snapshot().netplay.my_seat == 1 {
+            g2_became_1p = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(g2_became_1p, "g2 should be swapped to 1P when host moves to 2P");
+
+    // Clean teardown
+    for g in [&g2, &g3, &g4, &g_spec] {
+        let _ = g.apply_action(json!({ "action": "netplay_leave" })).unwrap();
+        assert_eq!(g.snapshot().netplay.mode, "off");
+    }
+    let _ = host.apply_action(json!({ "action": "netplay_stop" })).unwrap();
+    assert_eq!(host.snapshot().netplay.mode, "off");
+}
+
+#[test]
+fn libretro_pixel_conversion_rotation_resampler_and_retropad_mapping() {
+    use crate::libretro::{
+        MonoAudioResampler, RETRO_PIXEL_FORMAT_0RGB1555, RETRO_PIXEL_FORMAT_RGB565,
+        RETRO_PIXEL_FORMAT_XRGB8888, convert_libretro_frame_to_rgba, nes_mask_to_retropad_mask,
+    };
+
+    // 1. XRGB8888 2x2 with padded pitch (12 bytes per row instead of 8)
+    let px = |r: u8, g: u8, b: u8| -> [u8; 4] {
+        (((r as u32) << 16) | ((g as u32) << 8) | (b as u32)).to_ne_bytes()
+    };
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&px(255, 0, 0));
+    buf.extend_from_slice(&px(0, 255, 0));
+    buf.extend_from_slice(&[0u8; 4]); // pitch padding
+    buf.extend_from_slice(&px(0, 0, 255));
+    buf.extend_from_slice(&px(255, 255, 0));
+    buf.extend_from_slice(&[0u8; 4]); // pitch padding
+
+    let (w, h, rgba) =
+        convert_libretro_frame_to_rgba(&buf, 2, 2, 12, RETRO_PIXEL_FORMAT_XRGB8888, 0).unwrap();
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&rgba[4..8], &[0, 255, 0, 255]);
+    assert_eq!(&rgba[8..12], &[0, 0, 255, 255]);
+    assert_eq!(&rgba[12..16], &[255, 255, 0, 255]);
+
+    // 90° CCW rotation on 2x1 -> 1x2
+    let (rw, rh, rot) =
+        convert_libretro_frame_to_rgba(&buf[..8], 2, 1, 8, RETRO_PIXEL_FORMAT_XRGB8888, 1).unwrap();
+    assert_eq!((rw, rh), (1, 2));
+    assert_eq!(&rot[0..4], &[0, 255, 0, 255]);
+    assert_eq!(&rot[4..8], &[255, 0, 0, 255]);
+
+    // 2. RGB565 pure red (0xF800) + pure green (0x07E0)
+    let mut buf565 = Vec::new();
+    buf565.extend_from_slice(&0xF800u16.to_ne_bytes());
+    buf565.extend_from_slice(&0x07E0u16.to_ne_bytes());
+    let (_, _, rgba565) =
+        convert_libretro_frame_to_rgba(&buf565, 2, 1, 4, RETRO_PIXEL_FORMAT_RGB565, 0).unwrap();
+    assert_eq!(&rgba565[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&rgba565[4..8], &[0, 255, 0, 255]);
+
+    // 3. 0RGB1555 pure blue (0x001F)
+    let b1555 = 0x001Fu16.to_ne_bytes();
+    let (_, _, rgba1555) =
+        convert_libretro_frame_to_rgba(&b1555, 1, 1, 2, RETRO_PIXEL_FORMAT_0RGB1555, 0).unwrap();
+    assert_eq!(&rgba1555[0..4], &[0, 0, 255, 255]);
+
+    // 4. Audio resampler: 48 kHz stereo (480 frames = 10ms) -> ~441 mono samples at 44.1 kHz
+    let mut resampler = MonoAudioResampler::new(48_000.0, 44_100.0);
+    let stereo = vec![16384i16; 480 * 2];
+    let mut out = Vec::new();
+    resampler.push_stereo_i16(&stereo, &mut out);
+    assert!((438..=444).contains(&out.len()), "unexpected resampled count {}", out.len());
+    assert!((out[10] - 0.5).abs() < 0.02);
+
+    // 5. RetroPad mapping: B(J)->bit0, Y(U)->bit1, Coin->Select(bit2), Start->bit3, A(K)->bit8, X(I)->bit9
+    let mapped = nes_mask_to_retropad_mask(
+        NesButton::B.mask()
+            | NesButton::A.mask()
+            | NesButton::Y.mask()
+            | NesButton::X.mask()
+            | NesButton::Coin.mask()
+            | NesButton::Start.mask(),
+    );
+    assert_ne!(mapped & (1 << 0), 0); // RetroPad B (Arcade A)
+    assert_ne!(mapped & (1 << 8), 0); // RetroPad A (Arcade B)
+    assert_ne!(mapped & (1 << 1), 0); // RetroPad Y (Arcade C)
+    assert_ne!(mapped & (1 << 9), 0); // RetroPad X (Arcade D)
+    assert_ne!(mapped & (1 << 2), 0); // RetroPad Select (Coin)
+    assert_ne!(mapped & (1 << 3), 0); // RetroPad Start
+}
+
+#[test]
+fn libretro_core_resolution_priority_and_arcade_library_skips_bios_zips() {
+    use crate::libretro::{platform_fbneo_filename, resolve_core_path_from};
+
+    let tmp = unique_temp_dir("arcade_core_and_lib");
+    let fname = platform_fbneo_filename();
+
+    let env_dir = tmp.join("env_core");
+    let exe_dir = tmp.join("exe_dir");
+    let home_dir = tmp.join("home_cores");
+    std::fs::create_dir_all(&env_dir).unwrap();
+    std::fs::create_dir_all(exe_dir.join("cores")).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+
+    let home_core = home_dir.join(fname);
+    let exe_core = exe_dir.join("cores").join(fname);
+    let env_core = env_dir.join(fname);
+    std::fs::write(&home_core, b"dummy").unwrap();
+    assert_eq!(
+        resolve_core_path_from(None, Some(&exe_dir), Some(&home_dir), &[], fname),
+        Some(home_core.clone())
+    );
+    std::fs::write(&exe_core, b"dummy").unwrap();
+    assert_eq!(
+        resolve_core_path_from(None, Some(&exe_dir), Some(&home_dir), &[], fname),
+        Some(exe_core.clone())
+    );
+    std::fs::write(&env_core, b"dummy").unwrap();
+    assert_eq!(
+        resolve_core_path_from(Some(&env_dir), Some(&exe_dir), Some(&home_dir), &[], fname),
+        Some(env_core.clone())
+    );
+
+    // Arcade directory with BIOS files (`neogeo.zip`, `pgm.zip`) + real game zips (`kof97.zip`, `kovplus.zip`, `dino.zip`)
+    let arcade_dir = tmp.join("arcade");
+    let save_root = tmp.join("saves");
+    std::fs::create_dir_all(&arcade_dir).unwrap();
+    let write_zip = |name: &str, inner_file: &str| {
+        let p = arcade_dir.join(name);
+        let f = std::fs::File::create(&p).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file(inner_file, zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(&[0x42; 64]).unwrap();
+        zw.finish().unwrap();
+    };
+    write_zip("neogeo.zip", "sp-s2.sp1");
+    write_zip("pgm.zip", "pgm_t01s.rom");
+    write_zip("kof97.zip", "232-p1.p1");
+    write_zip("kovplus.zip", "kovplus_v119.rom");
+    write_zip("dino.zip", "cde_23a.8f");
+
+    let console = NesConsole::new_headless_with_save_dir(save_root.clone());
+    let lib = console.set_library_dir(&arcade_dir).unwrap();
+    assert!(lib.arcade_dir.is_some());
+    assert_eq!(lib.roms.len(), 3, "BIOS zips must be excluded: {:?}", lib.roms);
+    assert!(lib.roms.iter().all(|r| r.system == "arcade"));
+    assert!(lib.roms.iter().any(|r| r.name.contains("拳皇 97")));
+    assert!(lib.roms.iter().any(|r| r.name.contains("三国战纪·风云再起")));
+    assert!(lib.roms.iter().any(|r| r.name.contains("恐龙快打")));
+
+    // Attempting to directly load a BIOS zip returns a clear explanation
+    let bios_err = console.load_rom_path(&arcade_dir.join("neogeo.zip")).unwrap_err();
+    assert!(bios_err.to_string().contains("BIOS"));
+
+    // Persistence of `arcade_dir` in library.json across restart
+    let console2 = NesConsole::new_headless_with_save_dir(save_root);
+    let restored = console2.library_snapshot();
+    assert!(restored.arcade_dir.is_some());
+    assert_eq!(restored.roms.len(), 3);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn arcade_68000_ram_auto_facing_and_mirrored_special_macros() {
+    use crate::arcade_macros::{build_arcade_macro_queue, detect_p1_facing_right_from_ram};
+
+    // Simulate 64 KiB Neo Geo 68000 work RAM with P1 on left (0x0080) and P2 on right (0x0180)
+    let mut ram = vec![0u8; 0x10000];
+    ram[0x8118..0x811A].copy_from_slice(&0x0080u16.to_be_bytes());
+    ram[0x8318..0x831A].copy_from_slice(&0x0180u16.to_be_bytes());
+    assert_eq!(detect_p1_facing_right_from_ram("拳皇 97 (kof97)", &ram), Some(true));
+
+    // Jump cross-up: P1 is now to the right of P2 -> auto-mirror facing left!
+    ram[0x8118..0x811A].copy_from_slice(&0x01A0u16.to_be_bytes());
+    ram[0x8318..0x831A].copy_from_slice(&0x00A0u16.to_be_bytes());
+    assert_eq!(detect_p1_facing_right_from_ram("kof98", &ram), Some(false));
+
+    // Byte-swapped 16-bit LE buffer layout also detected accurately
+    ram[0x8118..0x811A].copy_from_slice(&0x0070u16.to_le_bytes());
+    ram[0x8318..0x831A].copy_from_slice(&0x0140u16.to_le_bytes());
+    assert_eq!(detect_p1_facing_right_from_ram("kof2002", &ram), Some(true));
+
+    // Verify mirrored Maiden Masher (八稚女) finishes with Back + A + C
+    let q_right = build_arcade_macro_queue("kof_maiden", true).unwrap();
+    let q_left = build_arcade_macro_queue("kof_maiden", false).unwrap();
+    let last_r = q_right.last().unwrap().0;
+    let last_l = q_left.last().unwrap().0;
+    assert_ne!(last_r & NesButton::Left.mask(), 0);
+    assert_ne!(last_l & NesButton::Right.mask(), 0);
+    assert_ne!(last_r & NesButton::B.mask(), 0); // Arcade A
+    assert_ne!(last_r & NesButton::Y.mask(), 0); // Arcade C
+
+    // Verify KOV burst (A+B) and Coin
+    let burst = build_arcade_macro_queue("kov_burst", true).unwrap();
+    assert_eq!(burst[0].0, NesButton::B.mask() | NesButton::A.mask());
+    let coin = build_arcade_macro_queue("arcade_coin", true).unwrap();
+    assert_ne!(coin[0].0 & NesButton::Coin.mask(), 0);
+}
+
+#[test]
+fn live_fbneo_core_smoke_test_when_rom_provided() {
+    let Ok(rom_path) = std::env::var("QUICKAGENT_LIVE_ARCADE_ROM") else {
+        return;
+    };
+    let console = NesConsole::new_headless_for_test();
+    let snap = console
+        .load_rom_path(Path::new(&rom_path))
+        .expect("load real arcade ROM with fbneo_libretro");
+    assert!(snap.loaded);
+    assert_eq!(snap.system, "arcade");
+
+    // Step 90 frames (1.5s) to get past board POST / boot sequence
+    let _ = console.step_frames_sync(90).expect("step 90 arcade frames");
+    let (_, w, h, rgba) = console.latest_frame_rgba();
+    assert!(w >= 160 && h >= 160, "unexpected arcade frame dims {w}x{h}");
+    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    let non_black = rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+        .count();
+    assert!(
+        non_black > 500,
+        "expected visible arcade pixels from FBNeo ({w}x{h}), got only {non_black}"
+    );
+
+    // Test Coin macro (`arcade_coin`) runs cleanly through RetroPad Select
+    let _ = console
+        .apply_action(json!({ "action": "macro", "name": "arcade_coin" }))
+        .expect("trigger arcade_coin macro");
+    let _ = console.step_frames_sync(12).expect("step after coin");
+
+    // Save state -> step 10 frames -> load state
+    let saved = console
+        .apply_action(json!({ "action": "save_state", "slot": 0 }))
+        .expect("save arcade state");
+    assert_eq!(saved["save_slots"][0], true);
+    let _ = console.step_frames_sync(10).unwrap();
+    let _ = console
+        .apply_action(json!({ "action": "load_state", "slot": 0 }))
+        .expect("load arcade state");
+
+    // Enable xBRZ 4x and verify 4x dimensions
+    let _ = console
+        .apply_action(json!({ "action": "set_options", "filter": "xbrz4x" }))
+        .expect("enable xbrz4x on arcade");
+    let (_, xw, xh, _) = console.latest_frame_rgba();
+    assert_eq!((xw, xh), (w * 4, h * 4));
+
+    if let Ok(out_png) = std::env::var("QUICKAGENT_LIVE_ARCADE_OUT_PNG") {
+        let png = console.render_frame_png().expect("encode arcade PNG");
+        std::fs::write(&out_png, &png).expect("write arcade PNG");
+    }
+    let _ = console.unload();
+}
+
+#[test]
+fn streaming_rom_hash_matches_in_memory_key_and_failed_arcade_load_cleans_state() {
+    use crate::libretro::path_for_c_libretro;
+    use crate::saves::{RomSaveStore, rom_save_key, rom_save_key_from_path};
+
+    let tmp = unique_temp_dir("streaming_and_zombie");
+
+    // 1. Multi-chunk (> 64 KiB) streaming FNV-1a hash must match in-memory `rom_save_key` byte-for-byte
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+    let big_file = tmp.join("big_arcade.zip");
+    std::fs::write(&big_file, &payload).unwrap();
+    let (stream_key, stream_size) = rom_save_key_from_path(&big_file).unwrap();
+    assert_eq!(stream_key, rom_save_key(false, &payload));
+    assert_eq!(stream_size, payload.len() as u64);
+    let store_a = RomSaveStore::new(&tmp.join("saves"), false, &payload);
+    let store_b = RomSaveStore::from_path(&tmp.join("saves"), &big_file).unwrap();
+    assert_eq!(store_a.dir(), store_b.dir());
+
+    // 2. Verbatim prefix stripping for C libretro paths
+    let cleaned = path_for_c_libretro(Path::new(r"\\?\D:\arcade\kof97.zip"));
+    assert!(!cleaned.starts_with(r"\\?\"));
+
+    // 3. Failed arcade load after a running FC game must NEVER leave a half-zombie state
+    let fake_rom = tmp.join("kof97.zip");
+    std::fs::write(&fake_rom, b"not-a-valid-rom").unwrap();
+    let corrupt_core = tmp.join("corrupt_fbneo.so");
+    std::fs::write(&corrupt_core, b"not-a-valid-shared-library").unwrap();
+
+    let console = NesConsole::new_headless_for_test();
+    let demo = console.load_demo().unwrap();
+    assert!(demo.loaded);
+    assert!(
+        console
+            .load_arcade_rom_with_core("拳皇 97", fake_rom.to_string_lossy().into_owned(), &corrupt_core)
+            .is_err()
+    );
+    let after = console.snapshot();
+    assert!(!after.loaded, "failed arcade load must clear `loaded` flag");
+    assert!(after.rom_name.is_empty(), "failed arcade load must clear stale `rom_name`");
+    assert!(after.rom_path.is_none());
+    assert!(!after.is_demo);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

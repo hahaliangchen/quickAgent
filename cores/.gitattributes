@@ -1,0 +1,5 @@
+# Keep the upstream binary artifacts and original (mixed-encoding) notice byte-exact.
+fbneo_libretro.dll binary
+fbneo_libretro.so binary
+FBNeo-LICENSE.txt binary
+MAME-LICENSE.txt -text

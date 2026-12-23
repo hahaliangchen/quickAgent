@@ -80,10 +80,13 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         .iter()
         .enumerate()
         .filter(|(idx, entry)| {
-            if sys_filter == "nes" && entry.system == "gba" {
+            if sys_filter == "nes" && entry.system != "nes" {
                 return false;
             }
             if sys_filter == "gba" && entry.system != "gba" {
+                return false;
+            }
+            if sys_filter == "arcade" && entry.system != "arcade" {
                 return false;
             }
             if st.library_only_saved && !entry.has_save {
@@ -108,16 +111,21 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
     let page_start = page * LIBRARY_PAGE_SIZE;
     let page_slice = &filtered[page_start..(page_start + LIBRARY_PAGE_SIZE).min(filtered_len)];
 
-    let active_dir_label = if sys_filter == "gba" {
+    let active_dir_label = if sys_filter == "arcade" {
+        st.library_arcade_dir.as_deref()
+    } else if sys_filter == "gba" {
         st.library_gba_dir.as_deref()
     } else if sys_filter == "nes" {
         st.library_dir.as_deref()
     } else {
-        st.library_gba_dir.as_deref().or(st.library_dir.as_deref())
+        st.library_arcade_dir
+            .as_deref()
+            .or(st.library_gba_dir.as_deref())
+            .or(st.library_dir.as_deref())
     };
     let dir_tip = active_dir_label
         .map(|d| format!("当前目录：{}", short_dir_label(d)))
-        .unwrap_or_else(|| "选择本地 FC / GBA 卡带目录".to_owned());
+        .unwrap_or_else(|| "选择本地 FC / GBA / 街机 ROM 目录".to_owned());
 
     let pick_dir_btn = tooltip(
         mini_pill("换目录", false, p, Message::Nes(NesMessage::PickLibraryDir)),
@@ -195,40 +203,62 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         .width(Length::Fill)
         .style(move |_| flat_surface(p.bg_tint_solid, capsule_cut_radius()));
 
-    // Row 3: Compact single-row pill filters (全部 / FC / GBA / 已存档)
-    let filter_pills = row![
-        mini_pill(
-            "全部",
-            sys_filter.is_empty() || sys_filter == "all",
-            p,
-            Message::Nes(NesMessage::SetLibrarySystemFilter("all".into())),
-        ),
-        mini_pill(
-            "FC",
-            sys_filter == "nes",
-            p,
-            Message::Nes(NesMessage::SetLibrarySystemFilter("nes".into())),
-        ),
-        mini_pill(
-            "GBA",
-            sys_filter == "gba",
-            p,
-            Message::Nes(NesMessage::SetLibrarySystemFilter("gba".into())),
-        ),
-        space::horizontal(),
-        mini_pill(
-            if saved_total > 0 {
-                format!("已存档 ({saved_total})")
+    // Row 3: Compact pill filters (全部 / FC / GBA / 街机 + 已存档)
+    let filter_pills = column![
+        row![
+            mini_pill(
+                "全部",
+                sys_filter.is_empty() || sys_filter == "all",
+                p,
+                Message::Nes(NesMessage::SetLibrarySystemFilter("all".into())),
+            ),
+            mini_pill(
+                "FC",
+                sys_filter == "nes",
+                p,
+                Message::Nes(NesMessage::SetLibrarySystemFilter("nes".into())),
+            ),
+            mini_pill(
+                "GBA",
+                sys_filter == "gba",
+                p,
+                Message::Nes(NesMessage::SetLibrarySystemFilter("gba".into())),
+            ),
+            mini_pill(
+                "街机",
+                sys_filter == "arcade",
+                p,
+                Message::Nes(NesMessage::SetLibrarySystemFilter("arcade".into())),
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        row![
+            mini_pill(
+                if saved_total > 0 {
+                    format!("已存档 ({saved_total})")
+                } else {
+                    "已存档".into()
+                },
+                st.library_only_saved,
+                p,
+                Message::Nes(NesMessage::ToggleLibraryOnlySaved),
+            ),
+            space::horizontal(),
+            text(if snap.arcade_core_available {
+                "FBNeo 就绪"
             } else {
-                "已存档".into()
-            },
-            st.library_only_saved,
-            p,
-            Message::Nes(NesMessage::ToggleLibraryOnlySaved),
-        ),
+                "FC/GBA 就绪"
+            })
+            .size(9.6)
+            .font(mono_font())
+            .color(if snap.arcade_core_available { brand_deep } else { ink4 }),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     ]
-    .spacing(4)
-    .align_y(Alignment::Center)
+    .spacing(5)
     .width(Length::Fill);
 
     // Optional pinned "正在游玩" highlight strip (only shown when active ROM is off the current page, avoiding duplicate row 1)
@@ -308,7 +338,10 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
-    } else if st.library_dir.is_none() && st.library_gba_dir.is_none() {
+    } else if st.library_dir.is_none()
+        && st.library_gba_dir.is_none()
+        && st.library_arcade_dir.is_none()
+    {
         container(
             column![
                 text("还没有指定卡带目录")
@@ -316,7 +349,7 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
                     .font(semibold_font())
                     .shaping(text::Shaping::Advanced)
                     .color(ink1),
-                text("选择存放 FC (.nes) 或 GBA (.gba) 卡带的文件夹，游戏会直接列在这里一键畅玩。")
+                text("选择存放 FC (.nes)、GBA (.gba) 或街机 (.zip) ROM 的文件夹，游戏会直接列在这里一键畅玩（自动跳过 neogeo.zip / pgm.zip 等 BIOS）。")
                     .size(11.0)
                     .line_height(1.48)
                     .shaping(text::Shaping::Advanced)
@@ -404,22 +437,34 @@ pub(super) fn view_library_rail<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             }
             if sys_filter.is_empty() || sys_filter == "all" {
                 let is_gba = entry.system == "gba";
-                let tag_color = if is_gba {
+                let is_arc = entry.system == "arcade";
+                let amber = Color::from_rgb8(217, 119, 6);
+                let tag_color = if is_arc {
+                    amber
+                } else if is_gba {
                     Color::from_rgb8(91, 97, 214)
                 } else {
                     ink3
                 };
-                let tag_bg = if is_gba {
+                let tag_bg = if is_arc {
+                    Color::from_rgba8(217, 119, 6, if is_dark { 0.24 } else { 0.13 })
+                } else if is_gba {
                     Color::from_rgba8(91, 97, 214, if is_dark { 0.24 } else { 0.11 })
                 } else {
                     p.bg_tint_solid
                 };
                 item_row = item_row.push(
                     container(
-                        text(if is_gba { "GBA" } else { "FC" })
-                            .size(9.2)
-                            .font(mono_font())
-                            .color(tag_color),
+                        text(if is_arc {
+                            "街机"
+                        } else if is_gba {
+                            "GBA"
+                        } else {
+                            "FC"
+                        })
+                        .size(9.2)
+                        .font(mono_font())
+                        .color(tag_color),
                     )
                     .padding([1, 6])
                     .style(move |_| flat_surface(tag_bg, capsule_cut_radius())),

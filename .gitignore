@@ -41,3 +41,12 @@ __pycache__/
 /office/web/ppt/rust-engine/target
 /office/web/ppt/rust-engine/pkg
 /office/web/ppt/rust-engine/pkg-node
+
+# Only ship the pinned FBNeo cores and notices; keep local ROMs and BIOS files private.
+/cores/*
+!/cores/fbneo_libretro.dll
+!/cores/fbneo_libretro.so
+!/cores/FBNeo-LICENSE.txt
+!/cores/MAME-LICENSE.txt
+!/cores/README.md
+!/cores/.gitattributes

@@ -16,7 +16,9 @@ use iced::widget::{button, column, container, image, responsive, row, space, tex
 use iced::{Alignment, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use super::studio_back_button;
+mod arcade_pad;
 mod library_rail;
+mod netplay_card;
 
 fn card_shadow(is_dark: bool) -> Shadow {
     Shadow {
@@ -278,6 +280,10 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
     let indigo = Color::from_rgb8(91, 97, 214);
 
     let is_gba = snap.loaded && snap.system == "gba";
+    let is_arcade = snap.loaded && snap.system == "arcade";
+    let is_guest = snap.netplay.mode == "guest";
+    let is_host = snap.netplay.mode == "host";
+    let amber = Color::from_rgb8(217, 119, 6);
     let speed_label = format!("{:.1}×", snap.speed.max(0.5));
     let filter_label = match snap.filter.as_str() {
         "xbrz4x" => "xBRZ 4× 高清",
@@ -287,20 +293,59 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
     let filter_active = snap.filter == "xbrz4x" || snap.filter == "ntsc";
 
     // 1. Frameless 56px Pure-Paper Topbar (all 999px capsule pills + Cinema Mode CTA)
-    let rom_badge_text = if snap.loaded {
+    let rom_badge_text = if is_guest {
+        let seat_txt = if (1..=4).contains(&snap.netplay.my_seat) {
+            format!("{}P", snap.netplay.my_seat)
+        } else {
+            "观战".into()
+        };
+        let rtt_txt = snap
+            .netplay
+            .rtt_ms
+            .map(|m| format!(" · {m}ms"))
+            .unwrap_or_default();
+        format!(
+            "联机 {seat_txt}{rtt_txt} · {}",
+            truncate_display_units(&snap.rom_name, 20)
+        )
+    } else if snap.loaded {
         format!(
             "{} · {}",
-            if is_gba { "GBA" } else { "FC" },
+            if is_arcade {
+                "街机"
+            } else if is_gba {
+                "GBA"
+            } else {
+                "FC"
+            },
             truncate_display_units(&snap.rom_name, 26)
         )
     } else {
-        "FC / GBA · 纯 Rust 双核".into()
+        "FC / GBA / 街机 · 三核".into()
     };
 
     let cinema_btn: Element<'a, Message> = if st.cinema_mode {
         pill("退出影院", true, p, Message::Nes(NesMessage::ToggleCinemaMode))
     } else {
         primary_pill("影院模式", p, Message::Nes(NesMessage::ToggleCinemaMode))
+    };
+
+    let netplay_top_btn: Element<'a, Message> = if is_guest {
+        pill("退出联机", true, p, Message::Nes(NesMessage::NetplayLeave))
+    } else if is_host {
+        pill(
+            format!("联机中 ({}人)", snap.netplay.peers.len() + 1),
+            true,
+            p,
+            Message::Nes(NesMessage::NetplayStopHost),
+        )
+    } else {
+        pill(
+            "加入联机",
+            st.netplay_join_open,
+            p,
+            Message::Nes(NesMessage::NetplayToggleJoinForm),
+        )
     };
 
     let topbar = container(
@@ -319,12 +364,20 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                     .font(semibold_font())
                     .wrapping(text::Wrapping::None)
                     .shaping(text::Shaping::Advanced)
-                    .color(if is_gba { indigo } else { brand_deep }),
+                    .color(if is_arcade {
+                        amber
+                    } else if is_gba {
+                        indigo
+                    } else {
+                        brand_deep
+                    }),
             )
             .padding([4, 10])
             .style(move |_| {
                 flat_surface(
-                    if is_gba {
+                    if is_arcade {
+                        Color::from_rgba8(217, 119, 6, if is_dark { 0.24 } else { 0.13 })
+                    } else if is_gba {
                         Color::from_rgba8(91, 97, 214, if is_dark { 0.24 } else { 0.11 })
                     } else {
                         p.brand_soft
@@ -378,6 +431,7 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                 p,
                 Message::Nes(NesMessage::ToggleMute),
             ),
+            netplay_top_btn,
             cinema_btn,
         ]
         .spacing(7)
@@ -390,72 +444,100 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
     .align_y(Alignment::Center);
 
     // 2. Center Console Screen Stage + Integrated Dark Bottom HUD
-    let screen_content: Element<'a, Message> = if snap.loaded {
+    let screen_content: Element<'a, Message> = if snap.loaded || is_guest {
         if let Some(handle) = &st.frame_handle {
-            let hud_left = format!(
-                "{} · {}",
-                if is_gba { "GBA" } else { "FC" },
-                truncate_display_units(&snap.rom_name, 38)
-            );
-            let hud_right = format!(
-                "60 FPS · {:.1}× · {} · F5 存档",
-                snap.speed.max(0.5),
-                filter_label
-            );
+            let hud_left = if is_guest {
+                let seat_txt = if (1..=4).contains(&snap.netplay.my_seat) {
+                    format!("{}P", snap.netplay.my_seat)
+                } else {
+                    "观战席".into()
+                };
+                format!(
+                    "联机 {seat_txt} · {}",
+                    truncate_display_units(&snap.rom_name, 34)
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    if is_arcade {
+                        "街机"
+                    } else if is_gba {
+                        "GBA"
+                    } else {
+                        "FC"
+                    },
+                    truncate_display_units(&snap.rom_name, 38)
+                )
+            };
+            let hud_right = if is_guest {
+                let rtt = snap
+                    .netplay
+                    .rtt_ms
+                    .map(|m| format!("{m} ms"))
+                    .unwrap_or_else(|| snap.netplay.connection_state.clone());
+                format!("60 FPS · {rtt} · 本机 {filter_label}")
+            } else {
+                format!(
+                    "60 FPS · {:.1}× · {} · F5 存档",
+                    snap.speed.max(0.5),
+                    filter_label
+                )
+            };
 
             let filter_method = if snap.filter == "xbrz4x" {
                 image::FilterMethod::Linear
             } else {
                 image::FilterMethod::Nearest
             };
-            let screen_viewport: Element<'a, Message> =
-                if let Some(bottom_handle) = &st.frame_handle_bottom {
-                    let top_h_clone = handle.clone();
-                    let bot_h_clone = bottom_handle.clone();
-                    let (fw, fh) = if st.frame_size.0 > 0 && st.frame_size.1 > 0 {
-                        st.frame_size
-                    } else if is_gba {
-                        (960, 640)
-                    } else {
-                        (1024, 960)
-                    };
-                    let aspect = (fw as f32) / (fh as f32).max(1.0);
-                    let top_ratio = ((fh / 2) as f32) / (fh as f32).max(1.0);
-                    responsive(move |bounds| {
-                        let fit_w = bounds.width.min(bounds.height * aspect).floor().max(1.0);
-                        let fit_h = (fit_w / aspect).floor().max(2.0);
-                        let top_px = (fit_h * top_ratio).round().max(1.0);
-                        let bot_px = (fit_h - top_px).max(1.0);
-                        container(
-                            column![
-                                image(top_h_clone.clone())
-                                    .width(Length::Fixed(fit_w))
-                                    .height(Length::Fixed(top_px))
-                                    .content_fit(iced::ContentFit::Fill)
-                                    .filter_method(filter_method),
-                                image(bot_h_clone.clone())
-                                    .width(Length::Fixed(fit_w))
-                                    .height(Length::Fixed(bot_px))
-                                    .content_fit(iced::ContentFit::Fill)
-                                    .filter_method(filter_method),
-                            ]
-                            .spacing(0),
-                        )
+            let screen_viewport: Element<'a, Message> = if st.frame_strips.len() > 1 {
+                let strips_clone = st.frame_strips.clone();
+                let (fw, fh) = if st.frame_size.0 > 0 && st.frame_size.1 > 0 {
+                    st.frame_size
+                } else if is_gba {
+                    (960, 640)
+                } else {
+                    (1024, 960)
+                };
+                let aspect = (fw as f32) / (fh as f32).max(1.0);
+                let total_h = fh.max(1) as f32;
+                responsive(move |bounds| {
+                    let fit_w = bounds.width.min(bounds.height * aspect).floor().max(1.0);
+                    let fit_h = (fit_w / aspect).floor().max(2.0);
+                    let mut col = column![].spacing(0);
+                    let mut used_px = 0.0f32;
+                    let n = strips_clone.len();
+                    for (idx, (shdl, sh)) in strips_clone.iter().enumerate() {
+                        let px_h = if idx + 1 == n {
+                            (fit_h - used_px).max(1.0)
+                        } else {
+                            let h_piece = (fit_h * (*sh as f32 / total_h)).round().max(1.0);
+                            used_px += h_piece;
+                            h_piece
+                        };
+                        col = col.push(
+                            image(shdl.clone())
+                                .width(Length::Fixed(fit_w))
+                                .height(Length::Fixed(px_h))
+                                .content_fit(iced::ContentFit::Fill)
+                                .filter_method(filter_method),
+                        );
+                    }
+                    container(col)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
                         .into()
-                    })
+                })
+                .into()
+            } else {
+                image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(iced::ContentFit::Contain)
+                    .filter_method(filter_method)
                     .into()
-                } else {
-                    image(handle.clone())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .content_fit(iced::ContentFit::Contain)
-                        .filter_method(filter_method)
-                        .into()
-                };
+            };
 
             let mut bezel_col = column![
                 container(screen_viewport)
@@ -521,10 +603,17 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
             bezel_col.into()
         } else {
             container(
-                text("正在启动游戏画面…")
-                    .size(13.0)
-                    .shaping(text::Shaping::Advanced)
-                    .color(Color::from_rgb8(148, 163, 184)),
+                text(if is_guest {
+                    format!(
+                        "正在连接房主画面（{}）…",
+                        snap.netplay.target_addr.as_deref().unwrap_or("联机房间")
+                    )
+                } else {
+                    "正在启动游戏画面…".into()
+                })
+                .size(13.0)
+                .shaping(text::Shaping::Advanced)
+                .color(Color::from_rgb8(148, 163, 184)),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -541,7 +630,7 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                     .font(bold_font())
                     .shaping(text::Shaping::Advanced)
                     .color(Color::from_rgb8(244, 234, 213)),
-                text("内置 FC 红白机 + GBA 掌机双核心 · 60 FPS 原生像素与音效 · 自动识别 .nes / .gba 卡带 · 全游戏本地存档")
+                text("内置 FC 红白机 + GBA 掌机 + FBNeo 街机三核 · xBRZ 4× 高清滤镜 · 1P~4P OpenVPN 联机 · 全游戏本地存档")
                     .size(12.2)
                     .line_height(1.5)
                     .shaping(text::Shaping::Advanced)
@@ -580,6 +669,22 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                         capsule_cut_radius(),
                     ))
                     .on_press(Message::Nes(NesMessage::LoadDemo)),
+                    button(
+                        text("加入联机房间")
+                            .size(11.6)
+                            .font(semibold_font())
+                            .wrapping(text::Wrapping::None)
+                            .shaping(text::Shaping::Advanced)
+                            .color(Color::from_rgb8(110, 231, 183)),
+                    )
+                    .padding([6, 14])
+                    .style(flat_button(
+                        Color::from_rgba8(16, 185, 129, 0.22),
+                        Color::from_rgba8(16, 185, 129, 0.34),
+                        Color::WHITE,
+                        capsule_cut_radius(),
+                    ))
+                    .on_press(Message::Nes(NesMessage::NetplayToggleJoinForm)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -612,7 +717,13 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         }
         let avail_h = (win_h - 56.0 - 20.0).max(240.0);
         let avail_w = avail_w.max(320.0);
-        let aspect = if is_gba { 240.0 / 160.0 } else { 4.0 / 3.0 };
+        let aspect = if is_arcade && st.frame_size.0 > 0 && st.frame_size.1 > 0 {
+            ((st.frame_size.0 as f32) / (st.frame_size.1 as f32)).clamp(0.65, 2.1)
+        } else if is_gba {
+            240.0 / 160.0
+        } else {
+            4.0 / 3.0
+        };
         let chrome_w = 24.0;
         let chrome_h = if snap.paused { 90.0 } else { 64.0 };
         let max_img_w = (avail_w - chrome_w).max(240.0);
@@ -825,7 +936,10 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         .into()
     };
 
-    let keys_col = if is_gba {
+    let keys_body: Element<'a, Message> = if is_arcade {
+        let dpad = mini_dpad(kb, editing_kb, rebinding, m1, amber, p);
+        arcade_pad::view_arcade_pad(app, p, dpad)
+    } else if is_gba {
         let mut gba_col = column![
             row![
                 text("GBA 掌机键位")
@@ -912,7 +1026,7 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         if editing_kb {
             gba_col = gba_col.push(edit_banner());
         }
-        gba_col
+        gba_col.into()
     } else {
         let mut fc_col = column![
             row![
@@ -1084,84 +1198,16 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
             .align_y(Alignment::Center)
             .width(Length::Fill),
         );
-        fc_col
+        fc_col.into()
     };
 
-    let keys_card = container(keys_col)
+    let keys_card = container(keys_body)
         .padding(16)
         .width(Length::Fill)
         .style(card_style);
 
-    // Card C (FC only): Mobile 2P Netplay Card
-    let netplay_status = if snap.remote_p2_count > 0 || snap.remote_p1_count > 0 {
-        format!(
-            "在线联机：1P 远程 {} · 2P 远程 {}",
-            snap.remote_p1_count, snap.remote_p2_count
-        )
-    } else {
-        "手机浏览器打开下方链接即可加入 2P".into()
-    };
-    let pad_url_display = if st.mobile_pad_url.is_empty() {
-        "http://127.0.0.1:<port>/agent/nes/pad".to_owned()
-    } else {
-        st.mobile_pad_url.clone()
-    };
-    let netplay_card = container(
-        column![
-            row![
-                text("手机 / 网页 2P 手柄")
-                    .size(12.8)
-                    .font(bold_font())
-                    .shaping(text::Shaping::Advanced)
-                    .color(ink1),
-                space::horizontal(),
-                container(
-                    text(if snap.remote_p2_count > 0 { "2P 已连" } else { "待加入" })
-                        .size(10.0)
-                        .font(semibold_font())
-                        .shaping(text::Shaping::Advanced)
-                        .color(if snap.remote_p2_count > 0 { brand_deep } else { ink3 }),
-                )
-                .padding([2, 8])
-                .style(move |_| {
-                    flat_surface(
-                        if snap.remote_p2_count > 0 {
-                            p.brand_soft
-                        } else {
-                            p.bg_tint_solid
-                        },
-                        capsule_cut_radius(),
-                    )
-                }),
-            ]
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            text(netplay_status)
-                .size(11.0)
-                .shaping(text::Shaping::Advanced)
-                .color(ink2),
-            container(
-                text(truncate_display_units(&pad_url_display, 34))
-                    .size(10.4)
-                    .font(mono_font())
-                    .wrapping(text::Wrapping::None)
-                    .color(ink2),
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .clip(true)
-            .style(move |_| flat_surface(p.bg_tint_solid, 10.0.into())),
-            row![
-                pill("复制链接", true, p, Message::Nes(NesMessage::CopyMobilePadUrl)),
-                pill("浏览器预览", false, p, Message::Nes(NesMessage::OpenMobilePadBrowser)),
-            ]
-            .spacing(6),
-        ]
-        .spacing(8),
-    )
-    .padding(15)
-    .width(Length::Fill)
-    .style(card_style);
+    // Card C: 1P~4P + Spectator Isolated LAN / OpenVPN Netplay Room Card
+    let netplay_card = netplay_card::view_netplay_card(app, p);
 
     // Card D: Compact Cartridge Quick Actions (keeps low-frequency actions off the topbar)
     let cartridge_actions_card = container(
@@ -1187,7 +1233,7 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                 capsule_cut_radius(),
             ))
             .on_press(Message::Nes(NesMessage::PickRom)),
-            if snap.loaded {
+            if snap.loaded && !is_guest {
                 button(
                     container(
                         text("弹出卡带")
@@ -1241,8 +1287,12 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
     .width(Length::Fill)
     .style(card_style);
 
-    let mut side_col = if is_gba {
-        column![save_card, keys_card, cartridge_actions_card]
+    let mut side_col = if is_guest {
+        column![netplay_card, keys_card]
+            .spacing(12)
+            .width(Length::Fill)
+    } else if is_host || st.netplay_join_open {
+        column![netplay_card, save_card, keys_card, cartridge_actions_card]
             .spacing(12)
             .width(Length::Fill)
     } else {

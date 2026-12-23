@@ -142,6 +142,26 @@ if [[ -f "$REPO_ROOT/desktop-iced/assets/icons/icon.png" ]]; then
   cp -p "$REPO_ROOT/desktop-iced/assets/icons/icon.png" "$APP_DIR/quickagent.png"
 fi
 
+# Stage optional FBNeo libretro arcade core if placed in `cores/` (or ~/.quickagent/cores/)
+FBNEO_CORE_SRC=""
+for cand in \
+  "$REPO_ROOT/cores/linux-$ARCH/fbneo_libretro.so" \
+  "$REPO_ROOT/cores/fbneo_libretro.so" \
+  "${HOME:-}/.quickagent/cores/fbneo_libretro.so"; do
+  # The repository fallback is x86-64 only; other architectures supply their own core.
+  if [[ "$cand" == "$REPO_ROOT/cores/fbneo_libretro.so" && "$ARCH" != x86_64 ]]; then continue; fi
+  if [[ -f "$cand" ]]; then
+    FBNEO_CORE_SRC="$cand"
+    break
+  fi
+done
+if [[ -n "$FBNEO_CORE_SRC" ]]; then
+  step "Staging FBNeo arcade core ($FBNEO_CORE_SRC)"
+  mkdir -p "$APP_DIR/cores"
+  install -m 0755 "$FBNEO_CORE_SRC" "$APP_DIR/cores/fbneo_libretro.so"
+  install -m 0644 "$REPO_ROOT"/cores/{FBNeo-LICENSE.txt,MAME-LICENSE.txt,README.md} "$APP_DIR/cores/"
+fi
+
 # Portable launch wrapper
 cat > "$APP_DIR/run-quickagent.sh" <<'EOF'
 #!/usr/bin/env bash

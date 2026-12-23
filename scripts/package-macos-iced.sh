@@ -68,6 +68,23 @@ if [[ "$SMART" == 1 ]]; then
     rsync -a "$ROOT/engines/smart_search/brain/" "$resources/engines/smart_search/brain/"
   fi
 fi
+# 若仓库 `cores/` 或 ~/.quickagent/cores/ 下有对应架构的 FBNeo 核心，自动打入 App 资源目录（随同 codesign 签名）
+fbneo_src=""
+for cand in \
+  "$ROOT/cores/macos-$arch/fbneo_libretro.dylib" \
+  "$ROOT/cores/fbneo_libretro.dylib" \
+  "${HOME:-}/.quickagent/cores/fbneo_libretro.dylib"; do
+  if [[ -f "$cand" ]]; then
+    fbneo_src="$cand"
+    break
+  fi
+done
+if [[ -n "$fbneo_src" ]]; then
+  echo "打包 FBNeo 街机核心：$fbneo_src"
+  mkdir -p "$resources/cores"
+  install -m 755 "$fbneo_src" "$resources/cores/fbneo_libretro.dylib"
+  install -m 644 "$ROOT"/cores/{FBNeo-LICENSE.txt,MAME-LICENSE.txt,README.md} "$resources/cores/"
+fi
 iconset="$stage/QuickAgent.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do

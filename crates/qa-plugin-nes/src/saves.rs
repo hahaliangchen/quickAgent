@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::arcade_macros::{friendly_arcade_title, is_arcade_bios_stem};
 use crate::gba::is_gba_rom_header;
 use crate::model::{NesRomEntry, SAVE_SLOT_COUNT};
 
@@ -51,12 +52,39 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Streaming 64-bit FNV-1a hash + file size using a fixed 64 KiB buffer (avoids loading 50~90 MB
+/// arcade `.zip` ROMs into memory just to compute a save key).
+pub fn fnv1a_64_file(path: &Path) -> Result<(u64, u64)> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("无法打开卡带文件计算哈希：{}", clean_display(path)))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        for &b in &buf[..n] {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok((hash, total))
+}
+
 pub fn rom_save_key(is_demo: bool, rom_bytes: &[u8]) -> String {
     if is_demo {
         "builtin_demo".to_owned()
     } else {
         format!("rom_{:016x}", fnv1a_64(rom_bytes))
     }
+}
+
+pub fn rom_save_key_from_path(path: &Path) -> Result<(String, u64)> {
+    let (hash, size) = fnv1a_64_file(path)?;
+    Ok((format!("rom_{hash:016x}"), size))
 }
 
 /// Disk persistence handle bound to a single loaded cartridge.
@@ -78,6 +106,15 @@ impl RomSaveStore {
             dir: root.join(key),
             rom_size: rom_bytes.len() as u64,
         }
+    }
+
+    /// Construct a `RomSaveStore` by streaming the ROM file from disk (constant 64 KiB memory).
+    pub fn from_path(root: &Path, path: &Path) -> Result<Self> {
+        let (key, rom_size) = rom_save_key_from_path(path)?;
+        Ok(Self {
+            dir: root.join(key),
+            rom_size,
+        })
     }
 
     fn write_meta(&self) {
@@ -223,6 +260,8 @@ pub struct LibraryConfig {
     pub dir: Option<String>,
     #[serde(default)]
     pub gba_dir: Option<String>,
+    #[serde(default)]
+    pub arcade_dir: Option<String>,
 }
 
 fn library_config_path(save_root: &Path) -> PathBuf {
@@ -236,6 +275,7 @@ pub fn load_library_config(save_root: &Path) -> LibraryConfig {
     let mut cfg: LibraryConfig = serde_json::from_str(&raw).unwrap_or_default();
     cfg.dir = cfg.dir.filter(|s| !s.trim().is_empty());
     cfg.gba_dir = cfg.gba_dir.filter(|s| !s.trim().is_empty());
+    cfg.arcade_dir = cfg.arcade_dir.filter(|s| !s.trim().is_empty());
     cfg
 }
 
@@ -319,6 +359,33 @@ fn clean_display(p: &Path) -> String {
     stripped.replace('\\', "/")
 }
 
+fn inspect_zip_system(path: &Path) -> &'static str {
+    let Ok(file) = std::fs::File::open(path) else {
+        return "arcade";
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return "nes";
+    };
+    let mut saw_any_file = false;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        saw_any_file = true;
+        let lower = entry.name().to_ascii_lowercase();
+        if lower.ends_with(".nes") {
+            return "nes";
+        }
+        if lower.ends_with(".gba") {
+            return "gba";
+        }
+    }
+    if saw_any_file { "arcade" } else { "nes" }
+}
+
 fn scan_single_dir(dir: &Path, existing_saves: &ExistingSavesIndex) -> Result<Vec<NesRomEntry>> {
     let read = std::fs::read_dir(dir)
         .with_context(|| format!("无法读取卡带目录：{}", clean_display(dir)))?;
@@ -364,6 +431,15 @@ fn scan_single_dir(dir: &Path, existing_saves: &ExistingSavesIndex) -> Result<Ve
             continue;
         }
 
+        let zip_stem = file_name
+            .strip_suffix(".zip")
+            .or_else(|| file_name.strip_suffix(".ZIP"));
+        if let Some(stem) = zip_stem
+            && is_arcade_bios_stem(stem)
+        {
+            continue;
+        }
+
         let (system, mapper, battery_backed) = if is_ines {
             let f6 = hdr[6];
             let f7 = hdr[7];
@@ -376,24 +452,32 @@ fn scan_single_dir(dir: &Path, existing_saves: &ExistingSavesIndex) -> Result<Ve
         } else if is_gba {
             ("gba", 0, true)
         } else {
-            ("nes", 0, false)
+            (inspect_zip_system(&path), 0, false)
         };
 
-        let has_save = if (is_ines || is_gba) && existing_saves.might_match(meta_len) {
-            std::fs::read(&path)
-                .map(|bytes| existing_saves.keys.contains(&rom_save_key(false, &bytes)))
+        let has_save = if existing_saves.might_match(meta_len) {
+            rom_save_key_from_path(&path)
+                .map(|(key, _)| existing_saves.keys.contains(&key))
                 .unwrap_or(false)
         } else {
             false
         };
 
-        let display_name = file_name
-            .strip_suffix(".nes")
-            .or_else(|| file_name.strip_suffix(".NES"))
-            .or_else(|| file_name.strip_suffix(".gba"))
-            .or_else(|| file_name.strip_suffix(".GBA"))
-            .unwrap_or(file_name)
-            .to_owned();
+        let display_name = if system == "arcade" {
+            if let Some(stem) = zip_stem {
+                friendly_arcade_title(stem)
+            } else {
+                file_name.to_owned()
+            }
+        } else {
+            file_name
+                .strip_suffix(".nes")
+                .or_else(|| file_name.strip_suffix(".NES"))
+                .or_else(|| file_name.strip_suffix(".gba"))
+                .or_else(|| file_name.strip_suffix(".GBA"))
+                .unwrap_or(file_name)
+                .to_owned()
+        };
 
         roms.push(NesRomEntry {
             name: display_name,
@@ -414,10 +498,7 @@ fn scan_single_dir(dir: &Path, existing_saves: &ExistingSavesIndex) -> Result<Ve
     Ok(roms)
 }
 
-/// Scan a local directory for NES cartridges (`.nes`, `.zip`, or extensionless iNES files).
-/// If the selected directory itself has no cartridges directly inside it but contains a `roms/`
-/// subdirectory with cartridges (e.g. selecting a repo root like `nesRoms`), automatically resolves
-/// to that `roms/` subdirectory.
+/// Scan a local directory for FC/NES, GBA, or Arcade ROMs.
 pub fn scan_rom_directory(dir: &Path, save_root: Option<&Path>) -> Result<(String, Vec<NesRomEntry>)> {
     if !dir.is_dir() {
         bail!("找不到卡带目录：{}", clean_display(dir));
@@ -427,7 +508,10 @@ pub fn scan_rom_directory(dir: &Path, save_root: Option<&Path>) -> Result<(Strin
     if !top_roms.is_empty() {
         return Ok((clean_display(dir), top_roms));
     }
-    for sub in ["roms", "ROMs", "Roms", "nes", "Binaries", "binaries", "gba", "GBA"] {
+    for sub in [
+        "roms", "ROMs", "Roms", "nes", "Binaries", "binaries", "gba", "GBA", "arcade", "Arcade",
+        "fbneo", "FBNeo", "mame", "MAME", "neogeo", "cps", "pgm",
+    ] {
         let candidate = dir.join(sub);
         if candidate.is_dir() {
             let sub_roms = scan_single_dir(&candidate, &existing_saves)?;
@@ -439,15 +523,17 @@ pub fn scan_rom_directory(dir: &Path, save_root: Option<&Path>) -> Result<(Strin
     Ok((clean_display(dir), top_roms))
 }
 
-/// Scan both the FC/NES directory and GBA directory (if configured), merging and deduplicating
+/// Scan FC/NES, GBA, and Arcade directories (if configured), merging and deduplicating
 /// all discovered cartridges into one unified sorted list.
 pub fn scan_combined_libraries(
     nes_dir: Option<&str>,
     gba_dir: Option<&str>,
+    arcade_dir: Option<&str>,
     save_root: Option<&Path>,
-) -> (Option<String>, Option<String>, Vec<NesRomEntry>) {
+) -> (Option<String>, Option<String>, Option<String>, Vec<NesRomEntry>) {
     let mut resolved_nes = nes_dir.map(str::to_owned);
     let mut resolved_gba = gba_dir.map(str::to_owned);
+    let mut resolved_arcade = arcade_dir.map(str::to_owned);
     let mut seen_paths = HashSet::new();
     let mut all = Vec::new();
 
@@ -471,6 +557,16 @@ pub fn scan_combined_libraries(
             }
         }
     }
+    if let Some(d) = arcade_dir
+        && let Ok((res, roms)) = scan_rom_directory(Path::new(d), save_root)
+    {
+        resolved_arcade = Some(res);
+        for rom in roms {
+            if seen_paths.insert(rom.path.clone()) {
+                all.push(rom);
+            }
+        }
+    }
 
     all.sort_by(|a, b| {
         a.name
@@ -478,5 +574,5 @@ pub fn scan_combined_libraries(
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
-    (resolved_nes, resolved_gba, all)
+    (resolved_nes, resolved_gba, resolved_arcade, all)
 }

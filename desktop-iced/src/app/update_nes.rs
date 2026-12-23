@@ -79,6 +79,7 @@ impl QuickAgentApp {
                             lib.roms.iter().map(|r| r.name.to_lowercase()).collect();
                         self.state.nes_studio.library_dir = lib.dir;
                         self.state.nes_studio.library_gba_dir = lib.gba_dir;
+                        self.state.nes_studio.library_arcade_dir = lib.arcade_dir;
                         self.state.nes_studio.library_roms = lib.roms;
                         self.state.nes_studio.library_page = 0;
                         if had_roms && !self.state.nes_studio.library_user_toggled {
@@ -96,7 +97,7 @@ impl QuickAgentApp {
             NesMessage::PickLibraryDir => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(|| {
-                        pick_local_folder_dialog_with_title("选择 FC / GBA 卡带文件夹")
+                        pick_local_folder_dialog_with_title("选择 FC / GBA / 街机 ROM 文件夹")
                             .map(|p| strip_verbatim_prefix(&p))
                     })
                     .await
@@ -224,45 +225,68 @@ impl QuickAgentApp {
                 }
 
                 use crate::state::{
-                    NES_BTN_A, NES_BTN_B, NES_BTN_DOWN, NES_BTN_L, NES_BTN_LEFT, NES_BTN_R,
-                    NES_BTN_RIGHT, NES_BTN_SELECT, NES_BTN_START, NES_BTN_TURBO_A,
-                    NES_BTN_TURBO_B, NES_BTN_UP,
+                    NES_BTN_A, NES_BTN_B, NES_BTN_COIN, NES_BTN_DOWN, NES_BTN_L, NES_BTN_LEFT,
+                    NES_BTN_R, NES_BTN_RIGHT, NES_BTN_SELECT, NES_BTN_START, NES_BTN_TURBO_A,
+                    NES_BTN_TURBO_B, NES_BTN_UP, NES_BTN_X, NES_BTN_Y,
                 };
-                let is_gba = self.state.nes_studio.snapshot.loaded
-                    && self.state.nes_studio.snapshot.system == "gba";
+                let sys = self.state.nes_studio.snapshot.system.as_str();
+                let is_gba = self.state.nes_studio.snapshot.loaded && sys == "gba";
+                let is_arcade = self.state.nes_studio.snapshot.loaded && sys == "arcade";
                 let easy = self.state.nes_studio.easy_combo_mode && !is_gba;
                 let kb = self.state.nes_studio.keybinds.clone();
 
-                // 2. FC Easy-Combo triggers (L / O / P / Space or user-rebound keys!)
+                // 2. Easy-Combo / Arcade One-Key Special triggers
                 if easy {
+                    let (m_hurr, m_knee, m_upper, m_jump) = if is_arcade {
+                        let lower = self.state.nes_studio.snapshot.rom_name.to_ascii_lowercase();
+                        let rn = &self.state.nes_studio.snapshot.rom_name;
+                        if lower.contains("kof") || lower.contains("kf2k") || rn.contains("拳皇") {
+                            ("kof_maiden", "kof_orochinagi", "kof_aoi_hana", "kof_max")
+                        } else if lower.contains("kov")
+                            || lower.contains("orleg")
+                            || lower.contains("dino")
+                            || lower.contains("wof")
+                            || lower.contains("captcomm")
+                            || lower.contains("knights")
+                            || rn.contains("三国战纪")
+                            || rn.contains("恐龙快打")
+                            || rn.contains("名将")
+                            || rn.contains("吞食天地")
+                        {
+                            ("kov_burst", "kov_dash_atk", "kov_item_next", "kov_item_use")
+                        } else {
+                            ("sf_hadouken", "sf_shoryuken", "kov_burst", "arcade_coin")
+                        }
+                    } else {
+                        ("hurricane", "hyper_knee", "hyper_uppercut", "jump")
+                    };
                     if code.eq_ignore_ascii_case(&kb.combo_hurricane) {
                         if pressed && !repeat {
-                            return self.update_nes(NesMessage::TriggerMacro("hurricane".into()));
+                            return self.update_nes(NesMessage::TriggerMacro(m_hurr.into()));
                         }
                         return Task::none();
                     }
                     if code.eq_ignore_ascii_case(&kb.combo_knee) {
                         if pressed && !repeat {
-                            return self.update_nes(NesMessage::TriggerMacro("hyper_knee".into()));
+                            return self.update_nes(NesMessage::TriggerMacro(m_knee.into()));
                         }
                         return Task::none();
                     }
                     if code.eq_ignore_ascii_case(&kb.combo_uppercut) {
                         if pressed && !repeat {
-                            return self
-                                .update_nes(NesMessage::TriggerMacro("hyper_uppercut".into()));
+                            return self.update_nes(NesMessage::TriggerMacro(m_upper.into()));
                         }
                         return Task::none();
                     }
                     if code.eq_ignore_ascii_case(&kb.combo_jump) {
                         if pressed && !repeat {
-                            return self.update_nes(NesMessage::TriggerMacro("jump".into()));
+                            return self.update_nes(NesMessage::TriggerMacro(m_jump.into()));
                         }
                         return Task::none();
                     }
                 }
 
-                // 3. P1 custom-bound buttons
+                // 3. P1 custom-bound buttons (on Arcade, turbo_b/turbo_a map to C/D and coin maps to Coin)
                 let p1_bit: Option<u16> = if code.eq_ignore_ascii_case(&kb.up) {
                     Some(NES_BTN_UP)
                 } else if code.eq_ignore_ascii_case(&kb.down) {
@@ -276,13 +300,15 @@ impl QuickAgentApp {
                 } else if code.eq_ignore_ascii_case(&kb.a) {
                     Some(NES_BTN_A)
                 } else if code.eq_ignore_ascii_case(&kb.turbo_b) {
-                    Some(NES_BTN_TURBO_B)
+                    Some(if is_arcade { NES_BTN_Y } else { NES_BTN_TURBO_B })
                 } else if code.eq_ignore_ascii_case(&kb.turbo_a) {
-                    Some(NES_BTN_TURBO_A)
+                    Some(if is_arcade { NES_BTN_X } else { NES_BTN_TURBO_A })
                 } else if code.eq_ignore_ascii_case(&kb.l) {
                     Some(NES_BTN_L)
                 } else if code.eq_ignore_ascii_case(&kb.r) {
                     Some(NES_BTN_R)
+                } else if code.eq_ignore_ascii_case(&kb.coin) {
+                    Some(if is_arcade { NES_BTN_COIN } else { NES_BTN_SELECT })
                 } else if code.eq_ignore_ascii_case(&kb.select) {
                     Some(NES_BTN_SELECT)
                 } else if code.eq_ignore_ascii_case(&kb.start) {
@@ -292,7 +318,8 @@ impl QuickAgentApp {
                     match code.as_str() {
                         "KeyZ" => Some(NES_BTN_B),
                         "KeyX" => Some(NES_BTN_A),
-                        "ShiftRight" | "KeyV" => Some(NES_BTN_SELECT),
+                        "ShiftRight" => Some(if is_arcade { NES_BTN_COIN } else { NES_BTN_SELECT }),
+                        "KeyV" => Some(NES_BTN_SELECT),
                         "Space" => Some(NES_BTN_START),
                         _ => None,
                     }
@@ -331,9 +358,137 @@ impl QuickAgentApp {
                     if code == "KeyM" {
                         return self.update_nes(NesMessage::ToggleMute);
                     }
-                    if code == "KeyP" {
+                    if code == "KeyP" && self.state.nes_studio.snapshot.netplay.mode != "guest" {
                         return self.update_nes(NesMessage::TogglePause);
                     }
+                }
+                Task::none()
+            }
+            NesMessage::NetplayPoll => {
+                let Some(client) = self.state.client.clone() else {
+                    return Task::none();
+                };
+                if client.is_embedded() {
+                    if let Ok(snap) = client.nes_state() {
+                        self.state.nes_studio.snapshot = snap;
+                    }
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            client.nes_state().map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    |res| Message::Nes(NesMessage::NetplaySilentLoaded(res)),
+                )
+            }
+            NesMessage::NetplaySilentLoaded(res) => {
+                if let Ok(snap) = res {
+                    self.state.nes_studio.snapshot = snap;
+                }
+                Task::none()
+            }
+            NesMessage::NetplayHostPinChanged(v) => {
+                self.state.nes_studio.netplay_host_pin = v
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(6)
+                    .collect();
+                Task::none()
+            }
+            NesMessage::NetplayHostPortChanged(v) => {
+                self.state.nes_studio.netplay_host_port =
+                    v.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                Task::none()
+            }
+            NesMessage::NetplayStartHost => {
+                let port: u16 = self
+                    .state
+                    .nes_studio
+                    .netplay_host_port
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(0);
+                let pin = self.state.nes_studio.netplay_host_pin.trim().to_owned();
+                let mut payload = json!({ "action": "netplay_start", "port": port });
+                if !pin.is_empty() {
+                    payload["pin"] = json!(pin);
+                }
+                self.run_nes_action(payload)
+            }
+            NesMessage::NetplayStopHost => {
+                self.run_nes_action(json!({ "action": "netplay_stop" }))
+            }
+            NesMessage::NetplayAssignSeat { target, seat } => self.run_nes_action(json!({
+                "action": "netplay_assign_seat",
+                "target": target,
+                "seat": seat,
+            })),
+            NesMessage::NetplayToggleJoinForm => {
+                self.state.nes_studio.netplay_join_open = !self.state.nes_studio.netplay_join_open;
+                if self.state.nes_studio.netplay_join_open && self.state.nes_studio.cinema_mode {
+                    self.state.nes_studio.cinema_mode = false;
+                }
+                Task::none()
+            }
+            NesMessage::NetplayJoinAddrChanged(v) => {
+                self.state.nes_studio.netplay_join_addr = v;
+                Task::none()
+            }
+            NesMessage::NetplayJoinPinChanged(v) => {
+                self.state.nes_studio.netplay_join_pin = v
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(6)
+                    .collect();
+                Task::none()
+            }
+            NesMessage::NetplayNickChanged(v) => {
+                self.state.nes_studio.netplay_nick = v.chars().take(24).collect();
+                Task::none()
+            }
+            NesMessage::NetplayJoin => {
+                let addr = self.state.nes_studio.netplay_join_addr.trim().to_owned();
+                if addr.is_empty() {
+                    let msg = "请输入房主联机地址（例如 10.10.10.120:49321）".to_string();
+                    self.state.nes_studio.error = Some(msg.clone());
+                    return self.notify_toast(msg, true);
+                }
+                let pin = self.state.nes_studio.netplay_join_pin.trim().to_owned();
+                let nick = self.state.nes_studio.netplay_nick.trim().to_owned();
+                let mut payload = json!({ "action": "netplay_join", "addr": addr });
+                if !pin.is_empty() {
+                    payload["pin"] = json!(pin);
+                }
+                if !nick.is_empty() {
+                    payload["name"] = json!(nick);
+                }
+                self.state.nes_studio.netplay_join_open = false;
+                Task::batch([
+                    iced::widget::operation::focus(iced::widget::Id::new("nes-stage-unfocus")),
+                    self.run_nes_action(payload),
+                ])
+            }
+            NesMessage::NetplayLeave => {
+                self.state.nes_studio.frame_handle = None;
+                self.state.nes_studio.frame_strips.clear();
+                self.state.nes_studio.frame_size = (0, 0);
+                self.run_nes_action(json!({ "action": "netplay_leave" }))
+            }
+            NesMessage::NetplayRequestSeat(seat) => {
+                self.run_nes_action(json!({ "action": "netplay_request_seat", "seat": seat }))
+            }
+            NesMessage::NetplayCopyText { text, label } => {
+                let copy = iced::clipboard::write::<Message>(text.clone());
+                let toast = self.notify_toast(format!("已复制{label}：{text}"), false);
+                Task::batch([copy, toast])
+            }
+            NesMessage::NetplayOpenUrl(url) => {
+                if !url.trim().is_empty() {
+                    let _ = open_path_in_os(Path::new(&url));
                 }
                 Task::none()
             }
@@ -362,10 +517,10 @@ impl QuickAgentApp {
                 match res {
                     Ok(snap) => {
                         let loaded = snap.loaded;
-                        let is_dd = snap.system != "gba"
+                        let is_dd = snap.system == "nes"
                             && (snap.rom_name.contains("双截龙")
                                 || snap.rom_name.to_ascii_lowercase().contains("double dragon"));
-                        if loaded && is_dd {
+                        if loaded && (is_dd || snap.system == "arcade") {
                             self.state.nes_studio.easy_combo_mode = true;
                         }
                         self.state.nes_studio.snapshot = snap;
@@ -374,7 +529,7 @@ impl QuickAgentApp {
                             return self.fetch_nes_frame_task();
                         }
                         self.state.nes_studio.frame_handle = None;
-                        self.state.nes_studio.frame_handle_bottom = None;
+                        self.state.nes_studio.frame_strips.clear();
                         self.state.nes_studio.frame_size = (0, 0);
                         Task::none()
                     }
@@ -386,7 +541,8 @@ impl QuickAgentApp {
                 }
             }
             NesMessage::FrameTick => {
-                if !self.state.nes_studio.snapshot.loaded {
+                let is_guest = self.state.nes_studio.snapshot.netplay.mode == "guest";
+                if !self.state.nes_studio.snapshot.loaded && !is_guest {
                     return Task::none();
                 }
                 if let Some(client) = self.state.client.as_ref()
@@ -422,7 +578,7 @@ impl QuickAgentApp {
                 async move {
                     tokio::task::spawn_blocking(|| {
                         pick_local_file_dialog_with_filter(
-                            "选择 FC / GBA 卡带 (.nes / .gba / .zip / 无后缀 ROM)",
+                            "选择 FC / GBA / 街机 ROM (.nes / .gba / .zip)",
                             "Retro Cartridge",
                             &[],
                         )
@@ -467,10 +623,11 @@ impl QuickAgentApp {
                 self.run_nes_action(json!({ "action": "set_options", "toggle_mute": true }))
             }
             NesMessage::ToggleFilter => {
-                let is_gba = self.state.nes_studio.snapshot.loaded
-                    && self.state.nes_studio.snapshot.system == "gba";
+                let is_guest = self.state.nes_studio.snapshot.netplay.mode == "guest";
+                let is_nes = !self.state.nes_studio.snapshot.loaded
+                    || self.state.nes_studio.snapshot.system == "nes";
                 let cur = self.state.nes_studio.snapshot.filter.as_str();
-                let next = if is_gba {
+                let next = if !is_nes || is_guest {
                     if cur == "xbrz4x" {
                         "pixellate"
                     } else {
@@ -572,7 +729,14 @@ impl QuickAgentApp {
             self.state.nes_studio.p2_local_mask = 0;
             tasks.push(self.send_nes_input_task(2, 0));
         }
-        if self.state.nes_studio.snapshot.loaded && !self.state.nes_studio.snapshot.paused {
+        let is_guest = self.state.nes_studio.snapshot.netplay.mode == "guest";
+        let has_remote_peers = self.state.nes_studio.snapshot.netplay.mode == "host"
+            && !self.state.nes_studio.snapshot.netplay.peers.is_empty();
+        if !is_guest
+            && !has_remote_peers
+            && self.state.nes_studio.snapshot.loaded
+            && !self.state.nes_studio.snapshot.paused
+        {
             self.state.nes_auto_paused_on_leave = true;
             tasks.push(self.run_nes_action(json!({ "action": "pause", "paused": true })));
         }
@@ -618,38 +782,37 @@ impl QuickAgentApp {
     fn set_nes_frame_rgba(&mut self, seq: u64, w: u32, h: u32, rgba: &[u8]) {
         // `iced_wgpu` switches to async background worker upload for textures >= 2 MiB
         // (`MAX_SYNC_SIZE`), returning `None` for the current frame and causing black-screen
-        // flicker at 60 FPS. Splitting >= 2 MiB frames (e.g. true 4x xBRZ 1024x960 = 3.93 MiB
-        // or GBA 960x640 = 2.46 MiB) into two horizontal strips keeps every strip strictly
-        // below 2 MiB so both upload synchronously in the same frame with full 4x sharpness!
-        const SYNC_UPLOAD_LIMIT: usize = 2 * 1024 * 1024;
+        // flicker at 60 FPS. Splitting >= 1.8 MiB frames (FC 4x 3.93 MiB, GBA 4x 2.46 MiB,
+        // Arcade 4x up to 6.4 MiB) into N horizontal strips keeps EVERY strip strictly below
+        // 2 MiB so all strips upload synchronously in the same frame with full 4x sharpness!
+        const MAX_STRIP_BYTES: usize = 1_800_000;
         let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if w == 0 || h == 0 || rgba.len() < expected {
             return;
         }
         self.state.nes_studio.frame_seq = seq;
         self.state.nes_studio.frame_size = (w, h);
-        if expected >= SYNC_UPLOAD_LIMIT && h >= 2 {
-            let top_h = h / 2;
-            let bot_h = h - top_h;
-            let split = (w as usize) * (top_h as usize) * 4;
-            self.state.nes_studio.frame_handle = Some(iced::widget::image::Handle::from_rgba(
-                w,
-                top_h,
-                rgba[..split].to_vec(),
-            ));
-            self.state.nes_studio.frame_handle_bottom =
-                Some(iced::widget::image::Handle::from_rgba(
-                    w,
-                    bot_h,
-                    rgba[split..expected].to_vec(),
+        let row_bytes = (w as usize).saturating_mul(4);
+        if expected >= MAX_STRIP_BYTES && h >= 2 && row_bytes > 0 {
+            let rows_per_strip = (MAX_STRIP_BYTES / row_bytes).max(1) as u32;
+            let mut strips = Vec::new();
+            let mut y = 0u32;
+            while y < h {
+                let sh = rows_per_strip.min(h - y);
+                let start = (y as usize) * row_bytes;
+                let end = start + (sh as usize) * row_bytes;
+                strips.push((
+                    iced::widget::image::Handle::from_rgba(w, sh, rgba[start..end].to_vec()),
+                    sh,
                 ));
+                y += sh;
+            }
+            self.state.nes_studio.frame_handle = strips.first().map(|(hdl, _)| hdl.clone());
+            self.state.nes_studio.frame_strips = strips;
         } else {
-            self.state.nes_studio.frame_handle = Some(iced::widget::image::Handle::from_rgba(
-                w,
-                h,
-                rgba[..expected].to_vec(),
-            ));
-            self.state.nes_studio.frame_handle_bottom = None;
+            let hdl = iced::widget::image::Handle::from_rgba(w, h, rgba[..expected].to_vec());
+            self.state.nes_studio.frame_handle = Some(hdl);
+            self.state.nes_studio.frame_strips.clear();
         }
     }
 
@@ -779,5 +942,58 @@ mod tests {
         // Restore user's original bindings on disk cleanly
         app.state.nes_studio.keybinds = orig;
         app.state.nes_studio.keybinds.save_to_disk();
+    }
+
+    #[test]
+    fn netplay_ui_state_sanitizes_inputs_and_renders_solo_host_guest_modes() {
+        use crate::state::NesMessage;
+        use qa_iced_kernel::{NetplayAddress, NetplayPeerInfo};
+
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        let _ = app.update(Message::OpenStudioHome("nes".into()));
+        assert_eq!(app.state.active_dock, ActiveDock::Nes);
+
+        // Input sanitization for PIN (alphanumeric <=6) and port (digits <=5)
+        let _ = app.update(Message::Nes(NesMessage::NetplayHostPinChanged("ab-123456".into())));
+        assert_eq!(app.state.nes_studio.netplay_host_pin, "ab1234");
+        let _ = app.update(Message::Nes(NesMessage::NetplayHostPortChanged("49a3219".into())));
+        assert_eq!(app.state.nes_studio.netplay_host_port, "49321");
+
+        // Toggling join form disables cinema mode and opens join inputs
+        app.state.nes_studio.cinema_mode = true;
+        let _ = app.update(Message::Nes(NesMessage::NetplayToggleJoinForm));
+        assert!(app.state.nes_studio.netplay_join_open);
+        assert!(!app.state.nes_studio.cinema_mode);
+
+        // Verify host & guest view trees render cleanly without panics
+        let p = app.state.tone.palette();
+        let _ = crate::views::office::view_nes_studio(&app.state, p);
+
+        app.state.nes_studio.snapshot.netplay.mode = "host".into();
+        app.state.nes_studio.snapshot.netplay.port = 49321;
+        app.state.nes_studio.snapshot.netplay.pin = Some("4829".into());
+        app.state.nes_studio.snapshot.netplay.max_players = 4;
+        app.state.nes_studio.snapshot.netplay.addresses = vec![NetplayAddress {
+            ip: "10.10.10.120".into(),
+            interface: "tunx".into(),
+            kind: "vpn".into(),
+            host_port: "10.10.10.120:49321".into(),
+            pad_url: "http://10.10.10.120:49321/pad?pin=4829".into(),
+        }];
+        app.state.nes_studio.snapshot.netplay.peers = vec![NetplayPeerInfo {
+            peer_id: "np:1".into(),
+            name: "同事A".into(),
+            client_kind: "desktop".into(),
+            seat: 2,
+            remote_addr: "10.10.10.118".into(),
+        }];
+        let _ = crate::views::office::view_nes_studio(&app.state, p);
+
+        app.state.nes_studio.snapshot.netplay.mode = "guest".into();
+        app.state.nes_studio.snapshot.netplay.connection_state = "connected".into();
+        app.state.nes_studio.snapshot.netplay.target_addr = Some("10.10.10.120:49321".into());
+        app.state.nes_studio.snapshot.netplay.my_seat = 2;
+        app.state.nes_studio.snapshot.netplay.rtt_ms = Some(45);
+        let _ = crate::views::office::view_nes_studio(&app.state, p);
     }
 }

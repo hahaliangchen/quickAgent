@@ -17,6 +17,85 @@ fn default_frame_height() -> u32 {
     240
 }
 
+fn default_netplay_mode() -> String {
+    "off".into()
+}
+fn default_max_players() -> u8 {
+    2
+}
+fn default_host_seat() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetplayAddress {
+    pub ip: String,
+    pub interface: String,
+    pub kind: String,
+    pub host_port: String,
+    pub pad_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetplayPeerInfo {
+    pub peer_id: String,
+    pub name: String,
+    pub client_kind: String,
+    pub seat: u8,
+    #[serde(default)]
+    pub remote_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetplayStatus {
+    #[serde(default = "default_netplay_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub pin: Option<String>,
+    #[serde(default = "default_max_players")]
+    pub max_players: u8,
+    #[serde(default = "default_host_seat")]
+    pub host_seat: u8,
+    #[serde(default)]
+    pub addresses: Vec<NetplayAddress>,
+    #[serde(default)]
+    pub peers: Vec<NetplayPeerInfo>,
+    #[serde(default)]
+    pub target_addr: Option<String>,
+    #[serde(default)]
+    pub connection_state: String,
+    #[serde(default)]
+    pub my_seat: u8,
+    #[serde(default)]
+    pub my_peer_id: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl Default for NetplayStatus {
+    fn default() -> Self {
+        Self {
+            mode: default_netplay_mode(),
+            port: 0,
+            pin: None,
+            max_players: default_max_players(),
+            host_seat: default_host_seat(),
+            addresses: Vec::new(),
+            peers: Vec::new(),
+            target_addr: None,
+            connection_state: "disconnected".into(),
+            my_seat: 0,
+            my_peer_id: None,
+            rtt_ms: None,
+            last_error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NesSnapshot {
     pub loaded: bool,
@@ -36,6 +115,10 @@ pub struct NesSnapshot {
     pub frame_count: u64,
     pub p1_mask: u16,
     pub p2_mask: u16,
+    #[serde(default)]
+    pub p3_mask: u16,
+    #[serde(default)]
+    pub p4_mask: u16,
     pub remote_p1_count: usize,
     pub remote_p2_count: usize,
     pub save_slots: [bool; 4],
@@ -45,6 +128,18 @@ pub struct NesSnapshot {
     pub save_dir: Option<String>,
     pub audio_available: bool,
     pub notice: Option<String>,
+    #[serde(default)]
+    pub netplay: NetplayStatus,
+    #[serde(default)]
+    pub arcade_core_available: bool,
+    #[serde(default)]
+    pub arcade_core_hint: Option<String>,
+    #[serde(default = "default_facing_right")]
+    pub p1_facing_right: bool,
+}
+
+fn default_facing_right() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +163,8 @@ pub struct NesLibrarySnapshot {
     pub dir: Option<String>,
     #[serde(default)]
     pub gba_dir: Option<String>,
+    #[serde(default)]
+    pub arcade_dir: Option<String>,
     #[serde(default)]
     pub roms: Vec<NesRomEntry>,
 }

@@ -3,7 +3,7 @@
 //! 4 instant save-state slots, NTSC CRT / crisp pixel video filters, and `.nes`/`.zip` cartridges.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
@@ -20,13 +20,24 @@ use tetanes_core::input::Player;
 use tetanes_core::video::VideoFilter;
 use tokio::sync::broadcast;
 
+use crate::arcade_macros::{build_arcade_macro_queue, detect_p1_facing_right_from_ram};
 use crate::audio::{AUDIO_SAMPLE_RATE, NesAudioSink};
+use crate::cartridge::{LoadedCartridge, clean_path_display, load_cartridge_from_path};
+use crate::dd2_combo::{
+    Dd2SmartCombo, FcMacroPlan, build_fc_macro_plan, is_double_dragon_ii_name,
+    poll_dd2_smart_combo,
+};
 use crate::demo_rom::build_demo_nes_rom;
-use crate::gba::{GBA_FRAME_US, GbaCore, is_gba_rom_header, resolve_gba_bios};
+use crate::gba::{GBA_FRAME_US, GbaCore, resolve_gba_bios};
+use crate::libretro::{LibretroCore, find_fbneo_core_path, missing_fbneo_core_guide};
 use crate::model::{
     GBA_HEIGHT, GBA_WIDTH, NES_HEIGHT, NES_RGBA_LEN, NES_WIDTH, NesButton, NesLibrarySnapshot,
-    NesSnapshot, SAVE_SLOT_COUNT, parse_button_list,
+    NesSnapshot, NetplayStatus, SAVE_SLOT_COUNT, parse_button_list,
 };
+use crate::netplay::{
+    NetplayRoomManager, encode_audio_packet, encode_video_packet,
+};
+use crate::netplay_client::NetplayGuestManager;
 use crate::saves::{
     LibraryConfig, RomSaveStore, default_save_root, load_library_config, save_library_config,
     scan_combined_libraries, scan_rom_directory,
@@ -37,6 +48,7 @@ use crate::xbrz;
 enum ConsoleSystem {
     Nes,
     Gba,
+    Arcade,
 }
 
 impl ConsoleSystem {
@@ -44,20 +56,23 @@ impl ConsoleSystem {
         match self {
             Self::Nes => "nes",
             Self::Gba => "gba",
+            Self::Arcade => "arcade",
         }
     }
 
-    fn dimensions(self) -> (u32, u32) {
+    fn dimensions(self, arcade: Option<&LibretroCore>) -> (u32, u32) {
         match self {
             Self::Nes => (NES_WIDTH, NES_HEIGHT),
             Self::Gba => (GBA_WIDTH, GBA_HEIGHT),
+            Self::Arcade => arcade.map(LibretroCore::dimensions).unwrap_or((320, 224)),
         }
     }
 
-    fn base_frame_us(self) -> f64 {
+    fn base_frame_us(self, arcade: Option<&LibretroCore>) -> f64 {
         match self {
             Self::Nes => 16_639.26, // NTSC ~60.0988 Hz
             Self::Gba => GBA_FRAME_US, // GBA ~59.7275 Hz
+            Self::Arcade => arcade.map(LibretroCore::base_frame_us).unwrap_or(16_666.67),
         }
     }
 }
@@ -102,36 +117,11 @@ struct TimedPress {
     frames_left: u32,
 }
 
-/// Pure read-only 6502 RAM state-driven combo engine for Double Dragon II (zero ROM edits,
-/// zero WRAM writes — watches Billy's real Z-height & crouch-rise state instead of blind frame counts).
-#[derive(Debug, Clone, Copy)]
-enum Dd2SmartCombo {
-    Hurricane {
-        /// 0 = wait idle & jump, 1 = watch Z-height apex, 2 = hold trigger A+B
-        phase: u8,
-        timer: u8,
-    },
-    RiseMove {
-        knee: bool,
-        facing_right: bool,
-        /// 0 = wait idle & jump (skipped if already crouching!), 1 = watch real crouch-rise in RAM, 2 = hold trigger
-        phase: u8,
-        timer: u8,
-    },
-}
-
-fn is_double_dragon_ii_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.contains("双截龙2")
-        || name.contains("双截龙Ⅱ")
-        || lower.contains("double dragon 2")
-        || lower.contains("double dragon ii")
-}
-
 struct ConsoleInner {
     system: ConsoleSystem,
     deck: ControlDeck,
     gba: Option<GbaCore>,
+    arcade: Option<LibretroCore>,
     audio: Option<NesAudioSink>,
     loaded: bool,
     rom_name: String,
@@ -142,7 +132,7 @@ struct ConsoleInner {
     filter: DisplayFilter,
     speed: f32,
     frame_count: u64,
-    /// Multi-source input map: `(player 1|2, source_id) -> button_mask`.
+    /// Multi-source input map: `(player 1..=4, source_id) -> button_mask`.
     pad_sources: HashMap<(u8, String), u16>,
     timed_presses: Vec<TimedPress>,
     /// Frame-exact macro playback queue for P1: `(button_mask, allow_live_dpad)`.
@@ -155,6 +145,7 @@ struct ConsoleInner {
     save_root: Option<PathBuf>,
     library_dir: Option<String>,
     gba_library_dir: Option<String>,
+    arcade_library_dir: Option<String>,
     save_store: Option<RomSaveStore>,
     battery_backed: bool,
     last_saved_sram: Vec<u8>,
@@ -189,6 +180,7 @@ impl ConsoleInner {
             system: ConsoleSystem::Nes,
             deck,
             gba: None,
+            arcade: None,
             audio,
             loaded: false,
             rom_name: String::new(),
@@ -207,6 +199,7 @@ impl ConsoleInner {
             save_slots: [None, None, None, None],
             library_dir: lib_cfg.dir,
             gba_library_dir: lib_cfg.gba_dir,
+            arcade_library_dir: lib_cfg.arcade_dir,
             save_root,
             save_store: None,
             battery_backed: false,
@@ -240,143 +233,31 @@ impl ConsoleInner {
         }
     }
 
-    /// Evaluate and advance the read-only 6502 RAM state-driven combo for Double Dragon II.
-    /// Returns `Some((mask, allow_live_dpad))` while active, or `None` once finished/cancelled.
+    fn clear_loaded_state(&mut self) {
+        let _ = self.deck.unload_rom();
+        self.gba = None;
+        self.arcade = None;
+        self.system = ConsoleSystem::Nes;
+        self.loaded = false;
+        self.rom_name.clear();
+        self.rom_path = None;
+        self.is_demo = false;
+        self.paused = false;
+        self.frame_count = 0;
+        self.timed_presses.clear();
+        self.p1_macro_queue.clear();
+        self.dd2_smart_combo = None;
+        self.p1_facing_right = true;
+        self.save_slots = [None, None, None, None];
+        self.save_store = None;
+        self.battery_backed = false;
+        self.last_saved_sram.clear();
+        self.sram_sync_counter = 0;
+    }
+
     fn poll_dd2_smart_combo(&mut self, advance: bool) -> Option<(u16, bool)> {
-        let mut combo = self.dd2_smart_combo?;
         let ram = self.deck.wram();
-        let c7 = ram[0x00C7]; // 0x82=stand/walk, 0x85=jump, 0x86=crouch, 0x87/8B=knee, 0x88=uppercut, 0x9F/A0=hurricane
-        let c9 = ram[0x00C9]; // 0x0E=crouch-ready, 0x0F=rising
-        let t55 = ram[0x0055]; // crouch sub-timer (>= 0x05 is sweet spot)
-        let z_height = ram[0x045C]; // vertical height above floor (apex >= 0x24)
-        let ab = NesButton::A.mask() | NesButton::B.mask();
-
-        let (out_mask, allow_dpad, done) = match &mut combo {
-            Dd2SmartCombo::Hurricane { phase, timer } => match *phase {
-                0 => {
-                    // Wait until idle/walk (or already airborne); never chain punches if mid-attack.
-                    if z_height > 0 || c7 == 0x85 {
-                        *phase = 1;
-                        *timer = 0;
-                        (0, true, false)
-                    } else if *timer >= 20 {
-                        (0, true, true)
-                    } else if c7 == 0x82 || c7 == 0x83 || *timer >= 6 {
-                        // Tap clean A+B for 3 frames to initiate jump
-                        let m = if (*timer % 5) < 3 { ab } else { 0 };
-                        if advance {
-                            *timer += 1;
-                        }
-                        (m, true, false)
-                    } else {
-                        if advance {
-                            *timer += 1;
-                        }
-                        (0, true, false)
-                    }
-                }
-                1 => {
-                    if z_height >= 0x24 {
-                        *phase = 2;
-                        *timer = 0;
-                        (ab, true, false)
-                    } else if *timer >= 36 || (z_height == 0 && *timer > 4) {
-                        (0, true, true)
-                    } else {
-                        if advance {
-                            *timer += 1;
-                        }
-                        (0, true, false)
-                    }
-                }
-                _ => {
-                    if advance {
-                        *timer += 1;
-                    }
-                    (ab, true, *timer >= 5)
-                }
-            },
-            Dd2SmartCombo::RiseMove {
-                knee,
-                facing_right,
-                phase,
-                timer,
-            } => {
-                let fwd = if *facing_right {
-                    NesButton::Right.mask()
-                } else {
-                    NesButton::Left.mask()
-                };
-                let fire_mask = if *knee { fwd | ab } else { ab };
-                match *phase {
-                    0 => {
-                        // If already landing/crouching (e.g. after jump or knockdown), fire immediately!
-                        if c7 == 0x86 {
-                            *phase = 1;
-                            *timer = 0;
-                            if c9 == 0x0E && t55 >= 0x05 {
-                                *phase = 2;
-                                (fire_mask, false, false)
-                            } else {
-                                (0, false, false)
-                            }
-                        } else if z_height > 0 || c7 == 0x85 {
-                            // Airborne! Move to crouch-watch phase.
-                            *phase = 1;
-                            *timer = 0;
-                            (0, false, false)
-                        } else if *timer >= 22 {
-                            (0, false, true)
-                        } else if c7 == 0x82 || c7 == 0x83 || *timer >= 8 {
-                            // Neutralize 1 frame before clean standing jump so walking velocity doesn't interfere
-                            let m = if *timer == 0 {
-                                0
-                            } else if (*timer % 5) < 3 {
-                                ab
-                            } else {
-                                0
-                            };
-                            if advance {
-                                *timer += 1;
-                            }
-                            (m, false, false)
-                        } else {
-                            if advance {
-                                *timer += 1;
-                            }
-                            (0, false, false)
-                        }
-                    }
-                    1 => {
-                        // Watch Billy's REAL 6502 crouch-rise state in WRAM!
-                        if c7 == 0x86 && c9 == 0x0E && t55 >= 0x05 {
-                            *phase = 2;
-                            *timer = 0;
-                            (fire_mask, false, false)
-                        } else if *timer >= 90 {
-                            // Safety timeout (e.g., hit/grabbed by enemy mid-jump)
-                            (0, false, true)
-                        } else {
-                            if advance {
-                                *timer += 1;
-                            }
-                            (0, false, false)
-                        }
-                    }
-                    _ => {
-                        if advance {
-                            *timer += 1;
-                        }
-                        (fire_mask, false, *timer >= 6)
-                    }
-                }
-            }
-        };
-
-        if advance {
-            self.dd2_smart_combo = if done { None } else { Some(combo) };
-        }
-        Some((out_mask, allow_dpad))
+        poll_dd2_smart_combo(&mut self.dd2_smart_combo, ram, advance)
     }
 
     fn effective_pad_mask(&self, player: u8) -> u16 {
@@ -427,7 +308,7 @@ impl ConsoleInner {
         apply_mask_to_pad(self.deck.joypad_mut(Player::Two), m2);
     }
 
-    fn step_one_display_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    fn step_one_display_frame(&mut self, capture_audio: bool) -> Option<(u32, u32, Vec<u8>, Vec<f32>)> {
         if !self.loaded || self.paused {
             return None;
         }
@@ -458,6 +339,11 @@ impl ConsoleInner {
                 let _ = self.p1_macro_queue.pop_front();
                 let _ = self.poll_dd2_smart_combo(true);
 
+                let captured_audio = if capture_audio {
+                    self.deck.audio_samples().to_vec()
+                } else {
+                    Vec::new()
+                };
                 if let Some(ref audio) = self.audio {
                     audio.push_samples(self.deck.audio_samples());
                 }
@@ -467,7 +353,12 @@ impl ConsoleInner {
                 if self.battery_backed && self.sram_sync_counter % 60 == 0 {
                     self.flush_sram_if_dirty();
                 }
-                Some((NES_WIDTH, NES_HEIGHT, self.deck.frame_buffer().to_vec()))
+                Some((
+                    NES_WIDTH,
+                    NES_HEIGHT,
+                    self.deck.frame_buffer().to_vec(),
+                    captured_audio,
+                ))
             }
             ConsoleSystem::Gba => {
                 let m1 = self.effective_pad_mask(1);
@@ -475,6 +366,11 @@ impl ConsoleInner {
                 match gba.step_frame(m1) {
                     Ok((rgba, samples)) => {
                         let out = rgba.to_vec();
+                        let captured_audio = if capture_audio {
+                            samples.to_vec()
+                        } else {
+                            Vec::new()
+                        };
                         if let Some(ref audio) = self.audio {
                             audio.push_samples(samples);
                         }
@@ -483,11 +379,51 @@ impl ConsoleInner {
                         }
                         self.timed_presses.retain(|tp| tp.frames_left > 0);
                         self.frame_count = self.frame_count.wrapping_add(1);
-                        Some((GBA_WIDTH, GBA_HEIGHT, out))
+                        Some((GBA_WIDTH, GBA_HEIGHT, out, captured_audio))
                     }
                     Err(err) => {
                         self.paused = true;
                         self.notice = Some(format!("GBA 模拟运行暂停：{err}"));
+                        None
+                    }
+                }
+            }
+            ConsoleSystem::Arcade => {
+                let masks = [
+                    self.effective_pad_mask(1),
+                    self.effective_pad_mask(2),
+                    self.effective_pad_mask(3),
+                    self.effective_pad_mask(4),
+                ];
+                let rom_name = self.rom_name.clone();
+                let arcade = self.arcade.as_mut()?;
+                match arcade.step_frame(masks) {
+                    Ok((w, h, rgba, samples)) => {
+                        let out = rgba.to_vec();
+                        let captured_audio = if capture_audio {
+                            samples.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(ref audio) = self.audio {
+                            audio.push_samples(samples);
+                        }
+                        let ram_facing =
+                            detect_p1_facing_right_from_ram(&rom_name, arcade.system_ram_readonly());
+                        if let Some(facing) = ram_facing {
+                            self.p1_facing_right = facing;
+                        }
+                        for tp in &mut self.timed_presses {
+                            tp.frames_left = tp.frames_left.saturating_sub(1);
+                        }
+                        self.timed_presses.retain(|tp| tp.frames_left > 0);
+                        let _ = self.p1_macro_queue.pop_front();
+                        self.frame_count = self.frame_count.wrapping_add(1);
+                        Some((w, h, out, captured_audio))
+                    }
+                    Err(err) => {
+                        self.paused = true;
+                        self.notice = Some(format!("街机模拟运行暂停：{err}"));
                         None
                     }
                 }
@@ -499,7 +435,7 @@ impl ConsoleInner {
         let mut remote_p1 = 0usize;
         let mut remote_p2 = 0usize;
         for (p, src) in self.pad_sources.keys() {
-            if src.starts_with("ws:") {
+            if src.starts_with("ws:") || src.starts_with("np:") {
                 if *p == 1 {
                     remote_p1 += 1;
                 } else if *p == 2 {
@@ -507,12 +443,13 @@ impl ConsoleInner {
                 }
             }
         }
-        let (base_w, base_h) = self.system.dimensions();
+        let (base_w, base_h) = self.system.dimensions(self.arcade.as_ref());
         let (frame_width, frame_height) = if self.filter == DisplayFilter::Xbrz4x {
             (base_w * 4, base_h * 4)
         } else {
             (base_w, base_h)
         };
+        let arcade_core_available = find_fbneo_core_path().is_some();
         NesSnapshot {
             loaded: self.loaded,
             system: self.system.as_str().into(),
@@ -528,6 +465,8 @@ impl ConsoleInner {
             frame_count: self.frame_count,
             p1_mask: self.effective_pad_mask(1),
             p2_mask: self.effective_pad_mask(2),
+            p3_mask: self.effective_pad_mask(3),
+            p4_mask: self.effective_pad_mask(4),
             remote_p1_count: remote_p1,
             remote_p2_count: remote_p2,
             save_slots: [
@@ -540,6 +479,14 @@ impl ConsoleInner {
             save_dir: self.save_store.as_ref().map(|s| clean_path_display(s.dir())),
             audio_available: self.audio.as_ref().is_some_and(|a| a.is_available()),
             notice: self.notice.clone(),
+            netplay: NetplayStatus::default(),
+            arcade_core_available,
+            arcade_core_hint: if arcade_core_available {
+                None
+            } else {
+                Some(missing_fbneo_core_guide())
+            },
+            p1_facing_right: self.p1_facing_right,
         }
     }
 }
@@ -571,136 +518,19 @@ fn apply_mask_to_pad(pad: &mut tetanes_core::input::Joypad, mask: u16) {
     pad.set_button(JoypadBtn::Right, (mask & NesButton::Right.mask()) != 0);
 }
 
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn clean_path_display(p: &Path) -> String {
-    let raw = p.to_string_lossy();
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    let without_uri = if let Some(rest) = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("FILE:///"))
-    {
-        let decoded = percent_decode_path(rest);
-        // Windows `file:///D:/...` -> `D:/...`; Unix `file:///home/...` -> `/home/...`
-        if decoded.as_bytes().get(1) == Some(&b':') {
-            decoded
-        } else {
-            format!("/{decoded}")
-        }
-    } else {
-        trimmed.to_owned()
-    };
-    let stripped = without_uri
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| without_uri.strip_prefix(r"\\?\").map(str::to_owned))
-        .unwrap_or(without_uri);
-    stripped.replace('\\', "/")
-}
-
-fn is_ines_header(bytes: &[u8]) -> bool {
-    bytes.len() >= 16 && &bytes[0..4] == b"NES\x1A"
-}
-
-fn load_cartridge_bytes_from_path(path: &Path) -> Result<(ConsoleSystem, String, Vec<u8>)> {
-    if !path.is_file() {
-        bail!("找不到卡带文件：{}", clean_path_display(path));
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "zip" {
-        let file = std::fs::File::open(path).context("无法打开卡带压缩包")?;
-        let mut archive = zip::ZipArchive::new(file).context("无效的 .zip 压缩包")?;
-        let mut fallback: Option<(ConsoleSystem, String, Vec<u8>)> = None;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().to_owned();
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            let lower = name.to_ascii_lowercase();
-            let sys = if is_ines_header(&bytes) {
-                Some(ConsoleSystem::Nes)
-            } else if is_gba_rom_header(&bytes) || lower.ends_with(".gba") {
-                Some(ConsoleSystem::Gba)
-            } else {
-                None
-            };
-            let Some(sys) = sys else {
-                continue;
-            };
-            let base = Path::new(&name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("cartridge")
-                .to_owned();
-            if lower.ends_with(".nes") || lower.ends_with(".gba") {
-                return Ok((sys, base, bytes));
-            }
-            if fallback.is_none() {
-                fallback = Some((sys, base, bytes));
-            }
-        }
-        if let Some(found) = fallback {
-            return Ok(found);
-        }
-        bail!("压缩包中未找到有效的 FC (.nes) 或 GBA (.gba) 卡带文件");
-    }
-    let bytes = std::fs::read(path).context("读取游戏卡带文件失败")?;
-    let sys = if is_ines_header(&bytes) {
-        ConsoleSystem::Nes
-    } else if is_gba_rom_header(&bytes) || ext == "gba" {
-        ConsoleSystem::Gba
-    } else {
-        bail!("无效的卡带文件（支持 .nes / .gba / .zip 及无后缀 FC/GBA 卡带）");
-    };
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cartridge")
-        .to_owned();
-    Ok((sys, name, bytes))
-}
-
-/// Shared handle to the dual-core retro console runtime (FC/NES + GBA).
+/// Shared handle to the dual-core retro console runtime (FC/NES + GBA) + 1P~4P netplay.
 #[derive(Clone)]
 pub struct NesConsole {
     inner: Arc<Mutex<ConsoleInner>>,
     latest_frame: Arc<RwLock<(u32, u32, Arc<Vec<u8>>)>>,
+    latest_raw_frame: Arc<RwLock<(u32, u32, Arc<Vec<u8>>)>>,
     frame_seq: Arc<AtomicU64>,
     running_flag: Arc<AtomicBool>,
     frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    raw_frame_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    netplay_host: NetplayRoomManager,
+    netplay_guest: NetplayGuestManager,
 }
 
 impl Default for NesConsole {
@@ -732,17 +562,27 @@ impl NesConsole {
     ) -> Self {
         let inner = Arc::new(Mutex::new(ConsoleInner::new(enable_audio, save_root)));
         let blank = Arc::new(vec![0u8; NES_RGBA_LEN]);
-        let latest_frame = Arc::new(RwLock::new((NES_WIDTH, NES_HEIGHT, blank)));
+        let latest_frame = Arc::new(RwLock::new((NES_WIDTH, NES_HEIGHT, blank.clone())));
+        let latest_raw_frame = Arc::new(RwLock::new((NES_WIDTH, NES_HEIGHT, blank)));
         let frame_seq = Arc::new(AtomicU64::new(0));
         let running_flag = Arc::new(AtomicBool::new(false));
         let (frame_tx, _) = broadcast::channel(4);
+        let (raw_frame_tx, _) = broadcast::channel(2);
+        let (audio_tx, _) = broadcast::channel(4);
+        let netplay_host = NetplayRoomManager::new();
+        let netplay_guest = NetplayGuestManager::new();
 
         let console = Self {
             inner,
             latest_frame,
+            latest_raw_frame,
             frame_seq,
             running_flag,
             frame_tx,
+            raw_frame_tx,
+            audio_tx,
+            netplay_host,
+            netplay_guest,
         };
         if spawn_thread {
             console.spawn_emulation_thread();
@@ -751,27 +591,43 @@ impl NesConsole {
     }
 
     fn publish_frame(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        let shared = Arc::new(rgba);
         if let Ok(mut slot) = self.latest_frame.write() {
-            *slot = (width, height, Arc::new(rgba));
+            *slot = (width, height, shared);
         }
         self.frame_seq.fetch_add(1, Ordering::Release);
     }
 
     fn publish_filtered_frame(&self, filter: DisplayFilter, width: u32, height: u32, rgba: Vec<u8>) {
+        let raw_shared = Arc::new(rgba);
+        if let Ok(mut raw_slot) = self.latest_raw_frame.write() {
+            *raw_slot = (width, height, raw_shared.clone());
+        }
+        let seq = self.frame_seq.fetch_add(1, Ordering::Release) + 1;
+        if self.raw_frame_tx.receiver_count() > 0 {
+            if let Ok(pkt) = encode_video_packet(seq as u32, width as u16, height as u16, &raw_shared) {
+                let _ = self.raw_frame_tx.send(Arc::new(pkt));
+            }
+        }
         if filter == DisplayFilter::Xbrz4x {
-            let (ow, oh, up) = xbrz::upscale_4x_rgba(&rgba, width, height);
-            self.publish_frame(ow, oh, up);
-        } else {
-            self.publish_frame(width, height, rgba);
+            let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw_shared, width, height);
+            if let Ok(mut slot) = self.latest_frame.write() {
+                *slot = (ow, oh, Arc::new(up));
+            }
+        } else if let Ok(mut slot) = self.latest_frame.write() {
+            *slot = (width, height, raw_shared);
         }
     }
 
     fn spawn_emulation_thread(&self) {
         let inner = self.inner.clone();
         let latest_frame = self.latest_frame.clone();
+        let latest_raw_frame = self.latest_raw_frame.clone();
         let frame_seq = self.frame_seq.clone();
         let running_flag = self.running_flag.clone();
         let frame_tx = self.frame_tx.clone();
+        let raw_frame_tx = self.raw_frame_tx.clone();
+        let audio_tx = self.audio_tx.clone();
 
         let _ = std::thread::Builder::new()
             .name("qa-retro-60hz".into())
@@ -789,33 +645,53 @@ impl NesConsole {
                     if hi_res_guard.is_none() {
                         hi_res_guard = Some(WinHiResTimerGuard::acquire());
                     }
+                    let want_audio = audio_tx.receiver_count() > 0;
                     let (frame_opt, speed, base_us, filter) = {
                         let Ok(mut g) = inner.lock() else {
                             std::thread::sleep(Duration::from_millis(10));
                             continue;
                         };
                         let sp = g.speed.clamp(0.5, 2.0);
-                        let us = g.system.base_frame_us();
+                        let us = g.system.base_frame_us(g.arcade.as_ref());
                         let flt = g.filter;
-                        (g.step_one_display_frame(), sp, us, flt)
+                        (g.step_one_display_frame(want_audio), sp, us, flt)
                     };
-                    if let Some((w, h, rgba)) = frame_opt {
-                        let (out_w, out_h, display_rgba) = if filter == DisplayFilter::Xbrz4x {
-                            xbrz::upscale_4x_rgba(&rgba, w, h)
-                        } else {
-                            (w, h, rgba.clone())
-                        };
-                        let shared = Arc::new(display_rgba);
-                        if let Ok(mut slot) = latest_frame.write() {
-                            *slot = (out_w, out_h, shared);
+                    if let Some((w, h, rgba, audio_samples)) = frame_opt {
+                        let raw_shared = Arc::new(rgba);
+                        if let Ok(mut raw_slot) = latest_raw_frame.write() {
+                            *raw_slot = (w, h, raw_shared.clone());
                         }
-                        frame_seq.fetch_add(1, Ordering::Release);
+                        let (out_w, out_h, display_shared) = if filter == DisplayFilter::Xbrz4x {
+                            let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw_shared, w, h);
+                            (ow, oh, Arc::new(up))
+                        } else {
+                            (w, h, raw_shared.clone())
+                        };
+                        if let Ok(mut slot) = latest_frame.write() {
+                            *slot = (out_w, out_h, display_shared);
+                        }
+                        let seq = frame_seq.fetch_add(1, Ordering::Release) + 1;
 
-                        // Broadcast native-resolution PNG frames to remote mobile WebSocket peers at ~30 FPS
-                        // only when at least one WebSocket peer is actually subscribed!
+                        // Broadcast lightweight compressed native frames to desktop netplay guests at 60 FPS
+                        // (guests apply xBRZ 4x locally for zero extra bandwidth).
+                        if raw_frame_tx.receiver_count() > 0 {
+                            if let Ok(pkt) =
+                                encode_video_packet(seq as u32, w as u16, h as u16, &raw_shared)
+                            {
+                                let _ = raw_frame_tx.send(Arc::new(pkt));
+                            }
+                        }
+                        if want_audio && !audio_samples.is_empty() {
+                            let pkt =
+                                encode_audio_packet(AUDIO_SAMPLE_RATE as u32, &audio_samples);
+                            let _ = audio_tx.send(Arc::new(pkt));
+                        }
+
+                        // Broadcast native-resolution PNG frames to browser WebSocket peers at ~30 FPS
+                        // only when at least one browser peer is subscribed.
                         ws_decimate = ws_decimate.wrapping_add(1);
                         if frame_tx.receiver_count() > 0 && ws_decimate % 2 == 0 {
-                            if let Ok(png) = encode_rgba_to_png_dims(&rgba, w, h) {
+                            if let Ok(png) = encode_rgba_to_png_dims(&raw_shared, w, h) {
                                 let _ = frame_tx.send(Arc::new(png));
                             }
                         }
@@ -835,33 +711,165 @@ impl NesConsole {
         self.frame_tx.subscribe()
     }
 
+    pub fn subscribe_netplay_raw_frames(&self) -> broadcast::Receiver<Arc<Vec<u8>>> {
+        self.raw_frame_tx.subscribe()
+    }
+
+    pub fn subscribe_netplay_audio(&self) -> broadcast::Receiver<Arc<Vec<u8>>> {
+        self.audio_tx.subscribe()
+    }
+
+    pub fn current_system_name(&self) -> String {
+        self.inner
+            .lock()
+            .map(|g| g.system.as_str().to_owned())
+            .unwrap_or_else(|_| "nes".into())
+    }
+
+    pub fn room_meta_for_netplay(&self) -> (bool, String, bool) {
+        self.inner
+            .lock()
+            .map(|g| (g.loaded, g.rom_name.clone(), g.paused))
+            .unwrap_or((false, String::new(), false))
+    }
+
+    pub fn encode_current_raw_video_packet(&self) -> Option<Vec<u8>> {
+        let seq = self.frame_seq.load(Ordering::Acquire) as u32;
+        let (w, h, raw) = self
+            .latest_raw_frame
+            .read()
+            .ok()
+            .map(|g| (g.0, g.1, g.2.clone()))?;
+        encode_video_packet(seq, w as u16, h as u16, &raw).ok()
+    }
+
+    pub fn render_native_frame_png(&self) -> Result<Vec<u8>> {
+        let (w, h, raw) = self
+            .latest_raw_frame
+            .read()
+            .map(|g| (g.0, g.1, g.2.clone()))
+            .unwrap_or_else(|_| (NES_WIDTH, NES_HEIGHT, Arc::new(vec![0u8; NES_RGBA_LEN])));
+        encode_rgba_to_png_dims(&raw, w, h)
+    }
+
+    /// Apply the guest's local video filter (including xBRZ 4x) to a decoded native frame from the host.
+    pub fn publish_guest_remote_frame(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        let filter = self
+            .inner
+            .lock()
+            .map(|g| g.filter)
+            .unwrap_or(DisplayFilter::Pixellate);
+        let raw_shared = Arc::new(rgba);
+        if let Ok(mut raw_slot) = self.latest_raw_frame.write() {
+            *raw_slot = (width, height, raw_shared.clone());
+        }
+        if filter == DisplayFilter::Xbrz4x {
+            let (ow, oh, up) = xbrz::upscale_4x_rgba(&raw_shared, width, height);
+            if let Ok(mut slot) = self.latest_frame.write() {
+                *slot = (ow, oh, Arc::new(up));
+            }
+        } else if let Ok(mut slot) = self.latest_frame.write() {
+            *slot = (width, height, raw_shared);
+        }
+        self.frame_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Feed low-latency host PCM audio into the guest's local audio sink (respecting guest mute).
+    pub fn push_guest_audio_samples(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        if let Ok(g) = self.inner.lock() {
+            if !g.muted
+                && let Some(ref audio) = g.audio
+            {
+                audio.push_samples(samples);
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> NesSnapshot {
-        self.inner.lock().expect("nes lock").snapshot()
+        let mut snap = self.inner.lock().expect("nes lock").snapshot();
+        if let Some(guest) = self.netplay_guest.snapshot() {
+            snap.loaded = guest.remote_loaded || guest.last_raw_frame.is_some();
+            if !guest.remote_system.is_empty() {
+                snap.system = guest.remote_system.clone();
+            }
+            snap.rom_name = if !guest.remote_rom_name.is_empty() {
+                guest.remote_rom_name.clone()
+            } else {
+                format!("联机房间 {}", guest.target_addr)
+            };
+            snap.paused = guest.remote_paused;
+            let (rw, rh) = guest
+                .last_raw_frame
+                .as_ref()
+                .map(|(w, h, _)| (*w, *h))
+                .unwrap_or_else(|| {
+                    if snap.system == "gba" {
+                        (GBA_WIDTH, GBA_HEIGHT)
+                    } else {
+                        (NES_WIDTH, NES_HEIGHT)
+                    }
+                });
+            let (fw, fh) = if snap.filter == "xbrz4x" {
+                (rw * 4, rh * 4)
+            } else {
+                (rw, rh)
+            };
+            snap.frame_width = fw;
+            snap.frame_height = fh;
+            snap.netplay = self.netplay_guest.netplay_status().unwrap_or_default();
+        } else {
+            let np = self.netplay_host.status(&snap.system);
+            let mut r1 = snap.remote_p1_count;
+            let mut r2 = snap.remote_p2_count;
+            for peer in &np.peers {
+                if peer.seat == 1 {
+                    r1 = r1.max(1);
+                } else if peer.seat == 2 {
+                    r2 = r2.max(1);
+                }
+            }
+            snap.remote_p1_count = r1;
+            snap.remote_p2_count = r2;
+            snap.netplay = np;
+        }
+        snap
     }
 
     pub fn library_snapshot(&self) -> NesLibrarySnapshot {
-        let (nes_dir, gba_dir, save_root) = {
+        let (nes_dir, gba_dir, arcade_dir, save_root) = {
             let mut g = self.inner.lock().expect("nes lock");
             if g.library_dir.is_none()
                 && g.gba_library_dir.is_none()
+                && g.arcade_library_dir.is_none()
                 && let Some(ref root) = g.save_root
             {
                 let cfg = load_library_config(root);
                 g.library_dir = cfg.dir;
                 g.gba_library_dir = cfg.gba_dir;
+                g.arcade_library_dir = cfg.arcade_dir;
             }
             (
                 g.library_dir.clone(),
                 g.gba_library_dir.clone(),
+                g.arcade_library_dir.clone(),
                 g.save_root.clone(),
             )
         };
-        let (dir, gba_dir, roms) = scan_combined_libraries(
+        let (dir, gba_dir, arcade_dir, roms) = scan_combined_libraries(
             nes_dir.as_deref(),
             gba_dir.as_deref(),
+            arcade_dir.as_deref(),
             save_root.as_deref(),
         );
-        NesLibrarySnapshot { dir, gba_dir, roms }
+        NesLibrarySnapshot {
+            dir,
+            gba_dir,
+            arcade_dir,
+            roms,
+        }
     }
 
     pub fn set_library_dir(&self, raw_dir: &Path) -> Result<NesLibrarySnapshot> {
@@ -879,23 +887,37 @@ impl NesConsole {
             g.save_root.clone()
         };
         let (resolved, scanned) = scan_rom_directory(Path::new(&clean), save_root.as_deref())?;
-        let is_gba_dir = match explicit_system {
-            Some(s) if s.eq_ignore_ascii_case("gba") => true,
-            Some(s) if s.eq_ignore_ascii_case("nes") || s.eq_ignore_ascii_case("fc") => false,
+        let target_sys = match explicit_system {
+            Some(s) if s.eq_ignore_ascii_case("arcade") || s.eq_ignore_ascii_case("fbneo") => {
+                "arcade"
+            }
+            Some(s) if s.eq_ignore_ascii_case("gba") => "gba",
+            Some(s) if s.eq_ignore_ascii_case("nes") || s.eq_ignore_ascii_case("fc") => "nes",
             _ => {
                 let gba_cnt = scanned.iter().filter(|r| r.system == "gba").count();
                 let nes_cnt = scanned.iter().filter(|r| r.system == "nes").count();
-                gba_cnt > nes_cnt
+                let arc_cnt = scanned.iter().filter(|r| r.system == "arcade").count();
+                if arc_cnt > gba_cnt && arc_cnt > nes_cnt {
+                    "arcade"
+                } else if gba_cnt > nes_cnt {
+                    "gba"
+                } else {
+                    "nes"
+                }
             }
         };
-        let (nes_dir, gba_dir) = {
+        let (nes_dir, gba_dir, arcade_dir) = {
             let mut g = self.inner.lock().expect("nes lock");
-            if is_gba_dir {
-                g.gba_library_dir = Some(resolved.clone());
-            } else {
-                g.library_dir = Some(resolved.clone());
+            match target_sys {
+                "arcade" => g.arcade_library_dir = Some(resolved.clone()),
+                "gba" => g.gba_library_dir = Some(resolved.clone()),
+                _ => g.library_dir = Some(resolved.clone()),
             }
-            (g.library_dir.clone(), g.gba_library_dir.clone())
+            (
+                g.library_dir.clone(),
+                g.gba_library_dir.clone(),
+                g.arcade_library_dir.clone(),
+            )
         };
         if let Some(ref root) = save_root {
             save_library_config(
@@ -903,22 +925,32 @@ impl NesConsole {
                 &LibraryConfig {
                     dir: nes_dir.clone(),
                     gba_dir: gba_dir.clone(),
+                    arcade_dir: arcade_dir.clone(),
                 },
             )?;
         }
-        let (dir, gba_dir, all_roms) =
-            scan_combined_libraries(nes_dir.as_deref(), gba_dir.as_deref(), save_root.as_deref());
+        let (dir, gba_dir, arcade_dir, all_roms) = scan_combined_libraries(
+            nes_dir.as_deref(),
+            gba_dir.as_deref(),
+            arcade_dir.as_deref(),
+            save_root.as_deref(),
+        );
         {
             let mut g = self.inner.lock().expect("nes lock");
+            let label = match target_sys {
+                "arcade" => " 街机 ",
+                "gba" => " GBA ",
+                _ => " FC ",
+            };
             g.notice = Some(format!(
-                "已载入{}卡带目录（当前库共 {} 款游戏）",
-                if is_gba_dir { " GBA " } else { " FC " },
+                "已载入{label}卡带目录（当前库共 {} 款游戏）",
                 all_roms.len()
             ));
         }
         Ok(NesLibrarySnapshot {
             dir,
             gba_dir,
+            arcade_dir,
             roms: all_roms,
         })
     }
@@ -979,11 +1011,104 @@ impl NesConsole {
 
     pub fn load_rom_path(&self, path: &Path) -> Result<NesSnapshot> {
         let clean = clean_path_display(path);
-        let (sys, name, bytes) = load_cartridge_bytes_from_path(Path::new(&clean))?;
-        match sys {
-            ConsoleSystem::Nes => self.load_rom_bytes(&name, Some(clean), &bytes, false),
-            ConsoleSystem::Gba => self.load_gba_rom_bytes(&name, Some(clean), bytes),
+        match load_cartridge_from_path(Path::new(&clean))? {
+            LoadedCartridge::Nes { name, bytes } => {
+                self.load_rom_bytes(&name, Some(clean), &bytes, false)
+            }
+            LoadedCartridge::Gba { name, bytes } => {
+                self.load_gba_rom_bytes(&name, Some(clean), bytes)
+            }
+            LoadedCartridge::Arcade { name } => self.load_arcade_rom(&name, clean),
         }
+    }
+
+    fn clear_blank_screen_and_notify(&self) {
+        self.publish_frame(NES_WIDTH, NES_HEIGHT, vec![0u8; NES_RGBA_LEN]);
+        if let Ok(mut raw) = self.latest_raw_frame.write() {
+            *raw = (NES_WIDTH, NES_HEIGHT, Arc::new(vec![0u8; NES_RGBA_LEN]));
+        }
+        self.netplay_host.notify_console_changed(self);
+    }
+
+    fn load_arcade_rom(&self, name: &str, rom_path: String) -> Result<NesSnapshot> {
+        // Fail fast BEFORE interrupting any currently running FC/GBA game if FBNeo core is missing.
+        let Some(core_path) = find_fbneo_core_path() else {
+            bail!("{}", missing_fbneo_core_guide());
+        };
+        self.load_arcade_rom_with_core(name, rom_path, &core_path)
+    }
+
+    pub(crate) fn load_arcade_rom_with_core(
+        &self,
+        name: &str,
+        rom_path: String,
+        core_path: &Path,
+    ) -> Result<NesSnapshot> {
+        let save_root = self.inner.lock().expect("nes lock").save_root.clone();
+        // Compute streaming 64 KiB FNV-1a save key BEFORE unloading old game (zero full-zip RAM spike).
+        let save_store = match save_root.as_deref() {
+            Some(root) => Some(RomSaveStore::from_path(root, Path::new(&rom_path))?),
+            None => None,
+        };
+
+        self.netplay_guest.leave();
+        self.running_flag.store(false, Ordering::Release);
+        let mut g = self.inner.lock().expect("nes lock");
+        g.flush_sram_if_dirty();
+        // Fully clear previous loaded state before dropping/reloading FBNeo so a load error
+        // NEVER leaves a half-zombie (`loaded = true`, stale `rom_name`, spinning thread) state.
+        g.clear_loaded_state();
+
+        let core = match LibretroCore::load_with_core(
+            core_path,
+            Path::new(&rom_path),
+            save_root.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                g.notice = Some(format!("载入街机 ROM 失败：{name}"));
+                drop(g);
+                self.clear_blank_screen_and_notify();
+                return Err(err);
+            }
+        };
+        let loaded_slots = save_store
+            .as_ref()
+            .map(RomSaveStore::load_all_slots)
+            .unwrap_or([None, None, None, None]);
+        let slot_count = loaded_slots.iter().filter(|s| s.is_some()).count();
+        let core_label = core.core_name().to_owned();
+
+        g.system = ConsoleSystem::Arcade;
+        g.arcade = Some(core);
+        g.loaded = true;
+        g.rom_name = name.to_owned();
+        g.rom_path = Some(rom_path);
+        if g.filter == DisplayFilter::Ntsc {
+            g.filter = DisplayFilter::Pixellate;
+        }
+        g.save_slots = loaded_slots;
+        g.save_store = save_store;
+        g.notice = Some(if slot_count > 0 {
+            format!("已启动街机（{core_label}）：{name}（已有 {slot_count} 个本地存档）")
+        } else {
+            format!("已启动街机（{core_label}）：{name} · 按 C / Shift 投币，Enter 开始")
+        });
+
+        let mut last_frame = None;
+        for _ in 0..3 {
+            if let Some((w, h, fb, _)) = g.step_one_display_frame(false) {
+                last_frame = Some((w, h, fb));
+            }
+        }
+        let filter = g.filter;
+        drop(g);
+        if let Some((w, h, fb)) = last_frame {
+            self.publish_filtered_frame(filter, w, h, fb);
+        }
+        self.running_flag.store(true, Ordering::Release);
+        self.netplay_host.notify_console_changed(self);
+        Ok(self.snapshot())
     }
 
     fn load_gba_rom_bytes(
@@ -992,13 +1117,10 @@ impl NesConsole {
         rom_path: Option<String>,
         bytes: Vec<u8>,
     ) -> Result<NesSnapshot> {
-        let mut g = self.inner.lock().expect("nes lock");
-        g.flush_sram_if_dirty();
-        let _ = g.deck.unload_rom();
-
-        let bios_bytes = resolve_gba_bios(rom_path.as_deref().map(Path::new), g.save_root.as_deref())?;
-        let save_store = g
-            .save_root
+        let save_root = self.inner.lock().expect("nes lock").save_root.clone();
+        // Resolve GBA BIOS & construct core BEFORE touching the currently running game.
+        let bios_bytes = resolve_gba_bios(rom_path.as_deref().map(Path::new), save_root.as_deref())?;
+        let save_store = save_root
             .as_ref()
             .map(|root| RomSaveStore::new(root, false, &bytes));
         let loaded_slots = save_store
@@ -1006,27 +1128,23 @@ impl NesConsole {
             .map(RomSaveStore::load_all_slots)
             .unwrap_or([None, None, None, None]);
         let slot_count = loaded_slots.iter().filter(|s| s.is_some()).count();
-
         let core = GbaCore::load(bytes, bios_bytes, save_store.clone())?;
         let battery_backed = core.has_save_memory();
+
+        self.netplay_guest.leave();
+        self.running_flag.store(false, Ordering::Release);
+        let mut g = self.inner.lock().expect("nes lock");
+        g.flush_sram_if_dirty();
+        g.clear_loaded_state();
 
         g.system = ConsoleSystem::Gba;
         g.gba = Some(core);
         g.loaded = true;
         g.rom_name = name.to_owned();
         g.rom_path = rom_path;
-        g.is_demo = false;
-        g.paused = false;
-        g.frame_count = 0;
-        g.timed_presses.clear();
-        g.p1_macro_queue.clear();
-        g.dd2_smart_combo = None;
-        g.p1_facing_right = true;
         g.save_slots = loaded_slots;
         g.save_store = save_store;
         g.battery_backed = battery_backed;
-        g.last_saved_sram.clear();
-        g.sram_sync_counter = 0;
         g.notice = Some(if slot_count > 0 {
             format!("已插入 GBA 卡带：{name}（已有 {slot_count} 个本地存档）")
         } else {
@@ -1035,15 +1153,18 @@ impl NesConsole {
 
         let mut last_frame = None;
         for _ in 0..3 {
-            if let Some(fb) = g.step_one_display_frame() {
-                last_frame = Some(fb);
+            if let Some((w, h, fb, _)) = g.step_one_display_frame(false) {
+                last_frame = Some((w, h, fb));
             }
         }
+        let filter = g.filter;
+        drop(g);
         if let Some((w, h, fb)) = last_frame {
-            self.publish_filtered_frame(g.filter, w, h, fb);
+            self.publish_filtered_frame(filter, w, h, fb);
         }
-        self.running_flag.store(true, Ordering::Relaxed);
-        Ok(g.snapshot())
+        self.running_flag.store(true, Ordering::Release);
+        self.netplay_host.notify_console_changed(self);
+        Ok(self.snapshot())
     }
 
     fn load_rom_bytes(
@@ -1053,6 +1174,7 @@ impl NesConsole {
         bytes: &[u8],
         is_demo: bool,
     ) -> Result<NesSnapshot> {
+        self.netplay_guest.leave();
         let mut g = self.inner.lock().expect("nes lock");
         // Persist any battery SRAM from the previously inserted cartridge before swapping.
         g.flush_sram_if_dirty();
@@ -1101,6 +1223,7 @@ impl NesConsole {
 
         g.system = ConsoleSystem::Nes;
         g.gba = None;
+        g.arcade = None;
         g.loaded = true;
         g.rom_name = name.to_owned();
         g.rom_path = rom_path;
@@ -1132,49 +1255,60 @@ impl NesConsole {
         // Immediately warm up 3 frames so the first rendered frame is never solid black
         let mut last_frame = None;
         for _ in 0..3 {
-            if let Some(fb) = g.step_one_display_frame() {
-                last_frame = Some(fb);
+            if let Some((w, h, fb, _)) = g.step_one_display_frame(false) {
+                last_frame = Some((w, h, fb));
             }
         }
+        let filter_out = g.filter;
+        drop(g);
         if let Some((w, h, fb)) = last_frame {
-            self.publish_filtered_frame(g.filter, w, h, fb);
+            self.publish_filtered_frame(filter_out, w, h, fb);
         }
         self.running_flag.store(true, Ordering::Relaxed);
-        Ok(g.snapshot())
+        self.netplay_host.notify_console_changed(self);
+        Ok(self.snapshot())
     }
 
     pub fn unload(&self) -> NesSnapshot {
-        self.running_flag.store(false, Ordering::Relaxed);
+        self.netplay_guest.leave();
+        self.running_flag.store(false, Ordering::Release);
         let mut g = self.inner.lock().expect("nes lock");
         let saved_sram = g.flush_sram_if_dirty();
-        let _ = g.deck.unload_rom();
-        g.gba = None;
-        g.system = ConsoleSystem::Nes;
-        g.loaded = false;
-        g.rom_name.clear();
-        g.rom_path = None;
-        g.is_demo = false;
-        g.paused = false;
-        g.timed_presses.clear();
-        g.p1_macro_queue.clear();
-        g.dd2_smart_combo = None;
-        g.p1_facing_right = true;
-        g.save_slots = [None, None, None, None];
-        g.save_store = None;
-        g.battery_backed = false;
-        g.last_saved_sram.clear();
-        g.sram_sync_counter = 0;
+        g.clear_loaded_state();
         g.notice = Some(if saved_sram {
             "已弹出卡带（已保存本地存档）".into()
         } else {
             "已弹出卡带".into()
         });
-        self.publish_frame(NES_WIDTH, NES_HEIGHT, vec![0u8; NES_RGBA_LEN]);
-        g.snapshot()
+        drop(g);
+        self.clear_blank_screen_and_notify();
+        self.snapshot()
     }
 
     pub fn set_pad_source(&self, player: u8, source: &str, mask: u16) {
-        let p = if player == 2 { 2 } else { 1 };
+        if source == "local" {
+            if self.netplay_guest.is_guest() {
+                if player == 1 {
+                    let _ = self.netplay_guest.send_input(mask);
+                }
+                return;
+            }
+            if self.netplay_host.is_hosting() && player == 1 {
+                let seat = self.netplay_host.host_seat();
+                if !(1..=4).contains(&seat) {
+                    self.remove_all_pad_sources_for("local");
+                    return;
+                }
+                self.set_remote_pad_source(seat, source, mask);
+                return;
+            }
+        }
+        self.set_remote_pad_source(player, source, mask);
+    }
+
+    /// Direct seat-indexed (`1..=4`) pad source update used by remote netplay peers and resolved host input.
+    pub fn set_remote_pad_source(&self, player: u8, source: &str, mask: u16) {
+        let p = player.clamp(1, 4);
         let mut g = self.inner.lock().expect("nes lock");
         if p == 1 {
             let left = (mask & NesButton::Left.mask()) != 0;
@@ -1189,91 +1323,54 @@ impl NesConsole {
         g.sync_joypads();
     }
 
-    /// Enqueue a frame-exact P1 special-move macro calibrated at 60 Hz (auto-tracks P1 facing direction).
+    pub fn remove_all_pad_sources_for(&self, source: &str) {
+        let mut g = self.inner.lock().expect("nes lock");
+        g.pad_sources.retain(|(_, s), _| s != source);
+        g.sync_joypads();
+    }
+
+    /// Enqueue a frame-exact P1 special-move macro calibrated at 60 Hz (auto-tracks P1 facing direction,
+    /// including read-only 68000 RAM X-coord auto-mirroring on Arcade KOF).
     pub fn trigger_macro(&self, name: &str) -> Result<NesSnapshot> {
         let mut g = self.inner.lock().expect("nes lock");
         if !g.loaded {
             bail!("请先载入卡带");
         }
-        let ab = NesButton::A.mask() | NesButton::B.mask();
-        let fwd = if g.p1_facing_right {
-            NesButton::Right.mask()
-        } else {
-            NesButton::Left.mask()
-        };
+        if g.system == ConsoleSystem::Arcade {
+            let rom_name = g.rom_name.clone();
+            if let Some(ref mut arcade) = g.arcade
+                && let Some(ram_facing) =
+                    detect_p1_facing_right_from_ram(&rom_name, arcade.system_ram_readonly())
+            {
+                g.p1_facing_right = ram_facing;
+            }
+            let seq = build_arcade_macro_queue(name, g.p1_facing_right)?;
+            g.p1_macro_queue.clear();
+            g.dd2_smart_combo = None;
+            for step in seq {
+                g.p1_macro_queue.push_back(step);
+            }
+            drop(g);
+            return Ok(self.snapshot());
+        }
         g.p1_macro_queue.clear();
         g.dd2_smart_combo = None;
         let use_dd2_ram = g.system == ConsoleSystem::Nes && is_double_dragon_ii_name(&g.rom_name);
-        match name {
-            "jump" => {
-                // Clean synchronized A+B jump (never mis-triggers a punch)
-                for _ in 0..4 {
-                    g.p1_macro_queue.push_back((ab, true));
+        match build_fc_macro_plan(name, use_dd2_ram, g.p1_facing_right)? {
+            FcMacroPlan::Smart(combo) => g.dd2_smart_combo = Some(combo),
+            FcMacroPlan::Queue(steps) => {
+                for step in steps {
+                    g.p1_macro_queue.push_back(step);
                 }
             }
-            "hurricane" => {
-                if use_dd2_ram {
-                    g.dd2_smart_combo = Some(Dd2SmartCombo::Hurricane { phase: 0, timer: 0 });
-                } else {
-                    for _ in 0..4 {
-                        g.p1_macro_queue.push_back((ab, true));
-                    }
-                    for _ in 0..12 {
-                        g.p1_macro_queue.push_back((0, true));
-                    }
-                    for _ in 0..5 {
-                        g.p1_macro_queue.push_back((ab, true));
-                    }
-                }
-            }
-            "hyper_knee" => {
-                if use_dd2_ram {
-                    g.dd2_smart_combo = Some(Dd2SmartCombo::RiseMove {
-                        knee: true,
-                        facing_right: g.p1_facing_right,
-                        phase: 0,
-                        timer: 0,
-                    });
-                } else {
-                    for _ in 0..4 {
-                        g.p1_macro_queue.push_back((ab, false));
-                    }
-                    for _ in 0..49 {
-                        g.p1_macro_queue.push_back((0, false));
-                    }
-                    for _ in 0..6 {
-                        g.p1_macro_queue.push_back((fwd | ab, false));
-                    }
-                }
-            }
-            "hyper_uppercut" => {
-                if use_dd2_ram {
-                    g.dd2_smart_combo = Some(Dd2SmartCombo::RiseMove {
-                        knee: false,
-                        facing_right: g.p1_facing_right,
-                        phase: 0,
-                        timer: 0,
-                    });
-                } else {
-                    for _ in 0..4 {
-                        g.p1_macro_queue.push_back((ab, false));
-                    }
-                    for _ in 0..49 {
-                        g.p1_macro_queue.push_back((0, false));
-                    }
-                    for _ in 0..6 {
-                        g.p1_macro_queue.push_back((ab, false));
-                    }
-                }
-            }
-            other => bail!("未知的出招宏：{other}"),
         }
         g.sync_joypads();
-        Ok(g.snapshot())
+        drop(g);
+        Ok(self.snapshot())
     }
 
     pub fn remove_pad_source(&self, player: u8, source: &str) {
-        let p = if player == 2 { 2 } else { 1 };
+        let p = player.clamp(1, 4);
         let mut g = self.inner.lock().expect("nes lock");
         g.pad_sources.remove(&(p, source.to_owned()));
         g.sync_joypads();
@@ -1287,21 +1384,32 @@ impl NesConsole {
         }
         let was_paused = g.paused;
         g.paused = false;
+        let want_audio = self.audio_tx.receiver_count() > 0;
         let mut last = None;
+        let mut last_audio = Vec::new();
         for _ in 0..frames.clamp(1, 300) {
-            if let Some(fb) = g.step_one_display_frame() {
-                last = Some(fb);
+            if let Some((w, h, fb, aud)) = g.step_one_display_frame(want_audio) {
+                last = Some((w, h, fb));
+                if !aud.is_empty() {
+                    last_audio = aud;
+                }
             }
         }
         g.paused = was_paused;
+        let filter = g.filter;
+        drop(g);
         if let Some((w, h, fb)) = last {
-            self.publish_filtered_frame(g.filter, w, h, fb);
+            self.publish_filtered_frame(filter, w, h, fb);
         }
-        Ok(g.snapshot())
+        if want_audio && !last_audio.is_empty() {
+            let pkt = encode_audio_packet(AUDIO_SAMPLE_RATE as u32, &last_audio);
+            let _ = self.audio_tx.send(Arc::new(pkt));
+        }
+        Ok(self.snapshot())
     }
 
     pub fn press_for_frames(&self, player: u8, mask: u16, frames: u32) -> Result<NesSnapshot> {
-        let p = if player == 2 { 2 } else { 1 };
+        let p = player.clamp(1, 4);
         let mut g = self.inner.lock().expect("nes lock");
         if !g.loaded {
             bail!("请先载入卡带或演示卡带");
@@ -1312,7 +1420,8 @@ impl NesConsole {
             frames_left: frames.clamp(1, 240),
         });
         g.sync_joypads();
-        Ok(g.snapshot())
+        drop(g);
+        Ok(self.snapshot())
     }
 
     pub fn apply_action(&self, args: Value) -> Result<Value> {
@@ -1331,96 +1440,125 @@ impl NesConsole {
             }
             "unload" => Ok(serde_json::to_value(self.unload())?),
             "pause" | "toggle_pause" => {
-                let mut g = self.inner.lock().expect("nes lock");
-                let next = if action == "toggle_pause" {
-                    !g.paused
-                } else {
-                    args["paused"].as_bool().unwrap_or(true)
-                };
-                g.paused = next;
-                self.running_flag.store(g.loaded && !g.paused, Ordering::Relaxed);
-                g.notice = Some(if next { "已暂停" } else { "继续运行" }.into());
-                Ok(serde_json::to_value(g.snapshot())?)
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    let next = if action == "toggle_pause" {
+                        !g.paused
+                    } else {
+                        args["paused"].as_bool().unwrap_or(true)
+                    };
+                    g.paused = next;
+                    self.running_flag.store(
+                        g.loaded && !g.paused && !self.netplay_guest.is_guest(),
+                        Ordering::Relaxed,
+                    );
+                    g.notice = Some(if next { "已暂停" } else { "继续运行" }.into());
+                }
+                self.netplay_host.notify_console_changed(self);
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "reset" => {
                 let hard = args["hard"].as_bool().unwrap_or(false);
-                let mut g = self.inner.lock().expect("nes lock");
-                if !g.loaded {
-                    bail!("尚未插入卡带");
-                }
-                g.flush_sram_if_dirty();
-                match g.system {
-                    ConsoleSystem::Nes => {
-                        g.deck.reset(if hard { ResetKind::Hard } else { ResetKind::Soft });
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    if !g.loaded {
+                        bail!("尚未插入卡带");
                     }
-                    ConsoleSystem::Gba => {
-                        if let Some(ref mut gba) = g.gba {
-                            gba.reset();
+                    g.flush_sram_if_dirty();
+                    match g.system {
+                        ConsoleSystem::Nes => {
+                            g.deck.reset(if hard { ResetKind::Hard } else { ResetKind::Soft });
+                        }
+                        ConsoleSystem::Gba => {
+                            if let Some(ref mut gba) = g.gba {
+                                gba.reset();
+                            }
+                        }
+                        ConsoleSystem::Arcade => {
+                            if let Some(ref mut arcade) = g.arcade {
+                                arcade.reset();
+                            }
                         }
                     }
+                    g.frame_count = 0;
+                    g.paused = false;
+                    self.running_flag
+                        .store(!self.netplay_guest.is_guest(), Ordering::Relaxed);
+                    g.notice = Some(if hard { "已硬重启主机" } else { "已复位游戏" }.into());
                 }
-                g.frame_count = 0;
-                g.paused = false;
-                self.running_flag.store(true, Ordering::Relaxed);
-                g.notice = Some(if hard { "已硬重启主机" } else { "已复位游戏" }.into());
-                Ok(serde_json::to_value(g.snapshot())?)
+                self.netplay_host.notify_console_changed(self);
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "set_options" => {
-                let mut g = self.inner.lock().expect("nes lock");
-                if let Some(m) = args["muted"].as_bool() {
-                    g.muted = m;
-                    if let Some(ref audio) = g.audio {
-                        audio.set_muted(m);
-                    }
-                }
-                if args["toggle_mute"].as_bool().unwrap_or(false) {
-                    g.muted = !g.muted;
-                    if let Some(ref audio) = g.audio {
-                        audio.set_muted(g.muted);
-                    }
-                }
+                let is_guest = self.netplay_guest.is_guest();
                 let mut rerender_frame: Option<(DisplayFilter, u32, u32, Vec<u8>)> = None;
-                if let Some(f) = args["filter"].as_str() {
-                    let df = DisplayFilter::from_str(f);
-                    // GBA is LCD; coerce NTSC CRT request to pixellate on GBA.
-                    let effective = if g.system == ConsoleSystem::Gba && df == DisplayFilter::Ntsc {
-                        DisplayFilter::Pixellate
-                    } else {
-                        df
-                    };
-                    g.filter = effective;
-                    g.deck.set_filter(effective.nes_video_filter());
-                    if g.loaded {
-                        let raw = match g.system {
-                            ConsoleSystem::Nes => {
-                                Some((NES_WIDTH, NES_HEIGHT, g.deck.frame_buffer().to_vec()))
-                            }
-                            ConsoleSystem::Gba => g
-                                .gba
-                                .as_ref()
-                                .map(|gba| (GBA_WIDTH, GBA_HEIGHT, gba.frame_rgba().to_vec())),
-                        };
-                        if let Some((w, h, fb)) = raw {
-                            rerender_frame = Some((effective, w, h, fb));
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    if let Some(m) = args["muted"].as_bool() {
+                        g.muted = m;
+                        if let Some(ref audio) = g.audio {
+                            audio.set_muted(m);
                         }
                     }
-                    g.notice = Some(match effective {
-                        DisplayFilter::Xbrz4x => "已开启 xBRZ 4× 高清像素滤镜".into(),
-                        DisplayFilter::Ntsc => "已切换 CRT NTSC 复古滤镜".into(),
-                        DisplayFilter::Pixellate => "已切换原生锐利像素".into(),
-                    });
+                    if args["toggle_mute"].as_bool().unwrap_or(false) {
+                        g.muted = !g.muted;
+                        if let Some(ref audio) = g.audio {
+                            audio.set_muted(g.muted);
+                        }
+                    }
+                    if let Some(f) = args["filter"].as_str() {
+                        let df = DisplayFilter::from_str(f);
+                        let effective = if (g.system != ConsoleSystem::Nes || is_guest)
+                            && df == DisplayFilter::Ntsc
+                        {
+                            DisplayFilter::Pixellate
+                        } else {
+                            df
+                        };
+                        g.filter = effective;
+                        g.deck.set_filter(effective.nes_video_filter());
+                        if is_guest {
+                            if let Some((w, h, fb)) = self.netplay_guest.last_raw_frame() {
+                                rerender_frame = Some((effective, w, h, fb));
+                            }
+                        } else if g.loaded {
+                            let raw = match g.system {
+                                ConsoleSystem::Nes => {
+                                    Some((NES_WIDTH, NES_HEIGHT, g.deck.frame_buffer().to_vec()))
+                                }
+                                ConsoleSystem::Gba => g
+                                    .gba
+                                    .as_ref()
+                                    .map(|gba| (GBA_WIDTH, GBA_HEIGHT, gba.frame_rgba().to_vec())),
+                                ConsoleSystem::Arcade => g.arcade.as_ref().map(|arc| {
+                                    let (w, h, fb) = arc.frame_rgba();
+                                    (w, h, fb.to_vec())
+                                }),
+                            };
+                            if let Some((w, h, fb)) = raw {
+                                rerender_frame = Some((effective, w, h, fb));
+                            }
+                        }
+                        g.notice = Some(match effective {
+                            DisplayFilter::Xbrz4x => "已开启 xBRZ 4× 高清像素滤镜".into(),
+                            DisplayFilter::Ntsc => "已切换 CRT NTSC 复古滤镜".into(),
+                            DisplayFilter::Pixellate => "已切换原生锐利像素".into(),
+                        });
+                    }
+                    if let Some(sp) = args["speed"].as_f64() {
+                        let clamped = (sp as f32).clamp(0.5, 2.0);
+                        g.speed = clamped;
+                        g.deck.set_frame_speed(clamped);
+                    }
                 }
-                if let Some(sp) = args["speed"].as_f64() {
-                    let clamped = (sp as f32).clamp(0.5, 2.0);
-                    g.speed = clamped;
-                    g.deck.set_frame_speed(clamped);
-                }
-                let snap = g.snapshot();
-                drop(g);
                 if let Some((flt, w, h, fb)) = rerender_frame {
-                    self.publish_filtered_frame(flt, w, h, fb);
+                    if is_guest {
+                        self.publish_guest_remote_frame(w, h, fb);
+                    } else {
+                        self.publish_filtered_frame(flt, w, h, fb);
+                    }
                 }
-                Ok(serde_json::to_value(snap)?)
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "save_state" => {
                 let slot = args["slot"].as_u64().unwrap_or(0) as usize;
@@ -1445,6 +1583,13 @@ impl NesConsole {
                             .as_ref()
                             .ok_or_else(|| anyhow!("GBA 核心未就绪"))?;
                         gba.save_state()?
+                    }
+                    ConsoleSystem::Arcade => {
+                        let arc = g
+                            .arcade
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("街机核心未就绪"))?;
+                        arc.save_state()?
                     }
                 };
                 let mut persisted = false;
@@ -1495,6 +1640,13 @@ impl NesConsole {
                             .ok_or_else(|| anyhow!("GBA 核心未就绪"))?;
                         let fb = gba.load_state(&data)?;
                         (GBA_WIDTH, GBA_HEIGHT, fb)
+                    }
+                    ConsoleSystem::Arcade => {
+                        let arc = g
+                            .arcade
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("街机核心未就绪"))?;
+                        arc.load_state(&data)?
                     }
                 };
                 let expected = (w as usize) * (h as usize) * 4;
@@ -1553,6 +1705,82 @@ impl NesConsole {
             "step_frames" => {
                 let frames = args["frames"].as_u64().unwrap_or(10) as u32;
                 Ok(serde_json::to_value(self.step_frames_sync(frames)?)?)
+            }
+            "netplay_start" => {
+                self.netplay_guest.leave();
+                let port = args["port"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16;
+                let pin = args["pin"].as_str().map(str::to_owned);
+                let max_players = args["max_players"]
+                    .as_u64()
+                    .map(|v| (v as u8).clamp(1, 4));
+                let np = self.netplay_host.start_room(self.clone(), port, pin, max_players)?;
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    g.notice = Some(format!(
+                        "多人联机房间已开启（端口 {}，仅暴露游戏路由）",
+                        np.port
+                    ));
+                }
+                Ok(serde_json::to_value(self.snapshot())?)
+            }
+            "netplay_stop" => {
+                self.netplay_host.stop_room(self);
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    g.notice = Some("已关闭联机房间并释放端口".into());
+                }
+                Ok(serde_json::to_value(self.snapshot())?)
+            }
+            "netplay_assign_seat" => {
+                let target = args["target"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing `target` for netplay_assign_seat"))?;
+                let seat = args["seat"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("missing `seat` for netplay_assign_seat"))?
+                    as u8;
+                let _ = self.netplay_host.host_assign_seat(self, target, seat)?;
+                Ok(serde_json::to_value(self.snapshot())?)
+            }
+            "netplay_join" => {
+                let addr = args["addr"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing `addr` for netplay_join"))?;
+                let pin = args["pin"].as_str();
+                let name = args["name"].as_str();
+                let seat = args["seat"].as_u64().map(|v| (v as u8).min(4));
+                self.netplay_host.stop_room(self);
+                self.running_flag.store(false, Ordering::Relaxed);
+                let _ = self
+                    .netplay_guest
+                    .join(self.clone(), addr, pin, name, seat)?;
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    g.notice = Some(format!("正在加入联机房间：{addr}"));
+                }
+                Ok(serde_json::to_value(self.snapshot())?)
+            }
+            "netplay_leave" => {
+                self.netplay_guest.leave();
+                let (loaded, paused) = {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    g.notice = Some("已退出联机房间，恢复单机模式".into());
+                    (g.loaded, g.paused)
+                };
+                if loaded {
+                    self.running_flag.store(!paused, Ordering::Relaxed);
+                } else {
+                    self.publish_frame(NES_WIDTH, NES_HEIGHT, vec![0u8; NES_RGBA_LEN]);
+                }
+                Ok(serde_json::to_value(self.snapshot())?)
+            }
+            "netplay_request_seat" => {
+                let seat = args["seat"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("missing `seat` for netplay_request_seat"))?
+                    as u8;
+                self.netplay_guest.request_seat(seat)?;
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             other => bail!("unknown nes action `{other}`"),
         }

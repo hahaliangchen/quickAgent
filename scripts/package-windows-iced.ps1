@@ -244,6 +244,23 @@ if ($IncludeSmartSearch) {
   }
 }
 
+# Stage optional FBNeo libretro arcade core if placed in `cores\` (or %USERPROFILE%\.quickagent\cores\)
+$FbneoCandidates = @(
+  (Join-Path $BuildRepo "cores\windows-x64\fbneo_libretro.dll"),
+  (Join-Path $BuildRepo "cores\fbneo_libretro.dll"),
+  (Join-Path $env:USERPROFILE ".quickagent\cores\fbneo_libretro.dll")
+)
+$FbneoSrc = $FbneoCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($FbneoSrc) {
+  Write-Step "Staging FBNeo arcade core ($FbneoSrc)"
+  $CoresDst = Join-Path $StageDir "cores"
+  New-Item -ItemType Directory -Force -Path $CoresDst | Out-Null
+  Copy-Item -LiteralPath $FbneoSrc -Destination (Join-Path $CoresDst "fbneo_libretro.dll") -Force
+  foreach ($Notice in @("FBNeo-LICENSE.txt", "MAME-LICENSE.txt", "README.md")) {
+    Copy-Item -LiteralPath (Join-Path $BuildRepo "cores\$Notice") -Destination $CoresDst -Force
+  }
+}
+
 Write-Step "Creating portable ZIP package"
 $ZipPath = Join-Path $OutDir "QuickAgent-$Version-Windows-x64-portable.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
