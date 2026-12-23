@@ -56,6 +56,7 @@ pub enum ProceduralTex {
     FrostedWindow = 6,
     BrushedMetal = 7,
     Checkerboard = 8,
+    MeshFabric = 9,
 }
 
 impl Default for ProceduralTex {
@@ -65,7 +66,7 @@ impl Default for ProceduralTex {
 }
 
 impl ProceduralTex {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::None,
         Self::WoodOak,
         Self::OfficeCarpet,
@@ -75,6 +76,7 @@ impl ProceduralTex {
         Self::FrostedWindow,
         Self::BrushedMetal,
         Self::Checkerboard,
+        Self::MeshFabric,
     ];
 
     pub fn label(self) -> &'static str {
@@ -88,12 +90,22 @@ impl ProceduralTex {
             Self::FrostedWindow => "磨砂日光窗",
             Self::BrushedMetal => "拉丝金属",
             Self::Checkerboard => "棋盘格",
+            Self::MeshFabric => "透气网布",
         }
     }
 
     pub fn id(self) -> u32 {
         self as u32
     }
+}
+
+/// Decoded RGBA8 texture image stored in a `Scene3D` (e.g. embedded in imported `.glb` assets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureImage {
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip)]
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -105,6 +117,9 @@ pub struct PbrMaterial {
     pub emissive: [f32; 3],
     pub tex: ProceduralTex,
     pub uv_scale: f32,
+    /// Optional index into `Scene3D::textures` for real imported image textures (`.glb`).
+    #[serde(default)]
+    pub base_color_tex: Option<u32>,
 }
 
 impl Default for PbrMaterial {
@@ -116,6 +131,7 @@ impl Default for PbrMaterial {
             emissive: [0.0, 0.0, 0.0],
             tex: ProceduralTex::None,
             uv_scale: 1.0,
+            base_color_tex: None,
         }
     }
 }
@@ -279,6 +295,8 @@ pub struct Scene3D {
     pub title: String,
     pub nodes: Vec<SceneNode>,
     pub lights: Vec<Light3D>,
+    #[serde(default)]
+    pub textures: Vec<TextureImage>,
     pub camera: Camera3D,
     pub shading: ShadingMode,
     pub show_grid: bool,
@@ -296,6 +314,7 @@ impl Scene3D {
         Self {
             title: title.into(),
             nodes: Vec::new(),
+            textures: Vec::new(),
             lights: vec![
                 Light3D {
                     name: "主日光 (Sun)".into(),

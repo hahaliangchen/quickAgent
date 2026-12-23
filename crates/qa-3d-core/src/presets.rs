@@ -10,8 +10,8 @@ use std::f32::consts::TAU;
 
 use crate::math::Transform3D;
 use crate::mesh::{
-    MeshData, box_mesh, cylinder_mesh, lathe_mesh, leaf_blade_mesh, plane_mesh, sphere_mesh,
-    torus_mesh, tube_mesh,
+    MeshData, beveled_box_mesh, box_mesh, curved_ergonomic_backrest_mesh, curved_seat_cushion_mesh,
+    cylinder_mesh, lathe_mesh, leaf_blade_mesh, plane_mesh, sphere_mesh, torus_mesh, tube_mesh,
 };
 use crate::scene::{Camera3D, Light3D, LightKind, PbrMaterial, ProceduralTex, Scene3D};
 
@@ -31,8 +31,8 @@ pub fn default_cube_scene() -> Scene3D {
         "默认立方体",
         "基础几何",
         Transform3D::from_pos(0.0, 0.5, 0.0),
-        PbrMaterial::solid(0.76, 0.78, 0.82, 0.05, 0.42),
-        box_mesh(1.0, 1.0, 1.0),
+        PbrMaterial::solid(0.76, 0.78, 0.82, 0.05, 0.36),
+        beveled_box_mesh(1.0, 1.0, 1.0, 0.045, 4),
     );
     s.selected_id = Some(id);
     s
@@ -89,17 +89,18 @@ pub fn workstation_lab_scene() -> Scene3D {
     let mat_window_glass = PbrMaterial::solid(0.98, 0.97, 0.94, 0.0, 0.15)
         .with_tex(ProceduralTex::FrostedWindow, 1.0)
         .with_emissive(0.45, 0.44, 0.41);
-    let mat_oak = PbrMaterial::solid(0.76, 0.58, 0.38, 0.0, 0.42)
+    let mat_oak = PbrMaterial::solid(0.74, 0.55, 0.35, 0.0, 0.36)
         .with_tex(ProceduralTex::WoodOak, 2.2);
-    let mat_leg_white = PbrMaterial::solid(0.89, 0.90, 0.91, 0.18, 0.34);
-    let mat_slate_blue = PbrMaterial::solid(0.20, 0.32, 0.44, 0.28, 0.35);
-    let mat_cab_dark = PbrMaterial::solid(0.11, 0.13, 0.16, 0.12, 0.45);
-    let mat_chair_dark = PbrMaterial::solid(0.15, 0.21, 0.24, 0.05, 0.58);
-    let mat_chair_mesh = PbrMaterial::solid(0.12, 0.16, 0.18, 0.04, 0.72);
-    let mat_chrome = PbrMaterial::solid(0.82, 0.85, 0.88, 0.88, 0.18)
+    let mat_leg_white = PbrMaterial::solid(0.90, 0.91, 0.92, 0.24, 0.30);
+    let mat_slate_blue = PbrMaterial::solid(0.18, 0.30, 0.43, 0.35, 0.30);
+    let mat_cab_dark = PbrMaterial::solid(0.10, 0.12, 0.15, 0.18, 0.38);
+    let mat_chair_dark = PbrMaterial::solid(0.13, 0.19, 0.23, 0.06, 0.46);
+    let mat_chair_mesh = PbrMaterial::solid(0.11, 0.15, 0.18, 0.02, 0.74)
+        .with_tex(ProceduralTex::MeshFabric, 18.0);
+    let mat_chrome = PbrMaterial::solid(0.88, 0.90, 0.93, 0.94, 0.14)
         .with_tex(ProceduralTex::BrushedMetal, 4.0);
-    let mat_rubber = PbrMaterial::solid(0.08, 0.09, 0.10, 0.02, 0.78);
-    let mat_monitor_bezel = PbrMaterial::solid(0.10, 0.12, 0.15, 0.20, 0.38);
+    let mat_rubber = PbrMaterial::solid(0.08, 0.09, 0.10, 0.02, 0.68);
+    let mat_monitor_bezel = PbrMaterial::solid(0.09, 0.10, 0.13, 0.25, 0.32);
     let mat_monitor_screen = PbrMaterial::solid(0.95, 0.95, 0.95, 0.0, 0.16)
         .with_tex(ProceduralTex::ForestWallpaper, 1.0);
     let mat_desk_mat = PbrMaterial::solid(0.58, 0.54, 0.50, 0.0, 0.86);
@@ -139,6 +140,19 @@ pub fn workstation_lab_scene() -> Scene3D {
         n.cast_shadow = false;
     }
 
+    // Baseboard skirting along back wall for realistic architectural grounding
+    let skirt_id = s.add_node(
+        "墙角踢脚线",
+        "建筑空间",
+        Transform3D::from_pos(1.2, 0.055, -0.97),
+        mat_window_frame,
+        beveled_box_mesh(8.5, 0.11, 0.024, 0.004, 2),
+    );
+    if let Some(n) = s.nodes.iter_mut().find(|n| n.id == skirt_id) {
+        n.selectable = false;
+        n.cast_shadow = false;
+    }
+
     // Left sunlit 3-panel window wall (X = -1.68)
     let win_glass_id = s.add_node(
         "落地窗磨砂玻璃",
@@ -152,12 +166,18 @@ pub fn workstation_lab_scene() -> Scene3D {
         n.cast_shadow = false;
     }
     let mut win_frame = MeshData::from_parts(Vec::new(), Vec::new());
-    // Sill + top header + 4 vertical mullions creating 3 tall window bays
-    win_frame.merge_other(&box_mesh(0.14, 0.16, 3.4), Mat4::from_translation(Vec3::new(0.0, 0.08, 0.0)));
-    win_frame.merge_other(&box_mesh(0.14, 0.12, 3.4), Mat4::from_translation(Vec3::new(0.0, 2.88, 0.0)));
+    // Beveled sill + top header + 4 vertical mullions creating 3 tall window bays
+    win_frame.merge_other(
+        &beveled_box_mesh(0.15, 0.16, 3.4, 0.010, 3),
+        Mat4::from_translation(Vec3::new(0.0, 0.08, 0.0)),
+    );
+    win_frame.merge_other(
+        &beveled_box_mesh(0.14, 0.12, 3.4, 0.008, 2),
+        Mat4::from_translation(Vec3::new(0.0, 2.88, 0.0)),
+    );
     for mz in [-1.52f32, -0.52, 0.52, 1.52] {
         win_frame.merge_other(
-            &box_mesh(0.12, 2.84, 0.11),
+            &beveled_box_mesh(0.12, 2.84, 0.11, 0.008, 3),
             Mat4::from_translation(Vec3::new(0.0, 1.48, mz)),
         );
     }
@@ -183,36 +203,31 @@ pub fn workstation_lab_scene() -> Scene3D {
         "升降办公桌",
         Transform3D::from_pos(0.0, desk_y, desk_z),
         mat_oak,
-        box_mesh(desk_w, 0.042, desk_d),
+        beveled_box_mesh(desk_w, 0.042, desk_d, 0.007, 3),
     );
 
     let mut legs_mesh = MeshData::from_parts(Vec::new(), Vec::new());
     let mut collars_mesh = MeshData::from_parts(Vec::new(), Vec::new());
     for side in [-1.0f32, 1.0f32] {
         let lx = side * 0.62;
-        // Floor T-foot bar
         legs_mesh.merge_other(
-            &box_mesh(0.075, 0.036, 0.62),
+            &beveled_box_mesh(0.075, 0.036, 0.62, 0.006, 3),
             Mat4::from_translation(Vec3::new(lx, 0.018, 0.0)),
         );
-        // Lower telescoping column
         legs_mesh.merge_other(
-            &box_mesh(0.072, 0.36, 0.072),
+            &beveled_box_mesh(0.072, 0.36, 0.072, 0.006, 3),
             Mat4::from_translation(Vec3::new(lx, 0.21, 0.0)),
         );
-        // Upper telescoping column
         legs_mesh.merge_other(
-            &box_mesh(0.062, 0.35, 0.062),
+            &beveled_box_mesh(0.062, 0.35, 0.062, 0.005, 3),
             Mat4::from_translation(Vec3::new(lx, 0.56, 0.0)),
         );
-        // Top mounting crossbar
         legs_mesh.merge_other(
-            &box_mesh(0.06, 0.032, 0.52),
+            &beveled_box_mesh(0.06, 0.032, 0.52, 0.004, 2),
             Mat4::from_translation(Vec3::new(lx, 0.715, 0.0)),
         );
-        // Signature slate-blue telescopic collar ring
         collars_mesh.merge_other(
-            &box_mesh(0.080, 0.038, 0.080),
+            &beveled_box_mesh(0.080, 0.038, 0.080, 0.005, 3),
             Mat4::from_translation(Vec3::new(lx, 0.39, 0.0)),
         );
     }
@@ -240,7 +255,10 @@ pub fn workstation_lab_scene() -> Scene3D {
     let cab_x = 0.33f32;
     let cab_z = desk_z + 0.04;
     let mut cab_shell = MeshData::from_parts(Vec::new(), Vec::new());
-    cab_shell.merge_other(&box_mesh(0.39, 0.56, 0.48), Mat4::from_translation(Vec3::new(0.0, 0.31, 0.0)));
+    cab_shell.merge_other(
+        &beveled_box_mesh(0.39, 0.56, 0.48, 0.007, 3),
+        Mat4::from_translation(Vec3::new(0.0, 0.31, 0.0)),
+    );
     // 4 casters underneath
     for (cx, cz) in [(-0.14, -0.18), (0.14, -0.18), (-0.14, 0.18), (0.14, 0.18)] {
         cab_shell.merge_other(
@@ -258,13 +276,13 @@ pub fn workstation_lab_scene() -> Scene3D {
 
     let mut drawers_mesh = MeshData::from_parts(Vec::new(), Vec::new());
     let mut handles_mesh = MeshData::from_parts(Vec::new(), Vec::new());
-    for (dy, dh) in [(0.495f32, 0.145f32), (0.335, 0.155), (0.145, 0.195)] {
+    for (dy, dh) in [(0.495f32, 0.140f32), (0.335, 0.150), (0.145, 0.190)] {
         drawers_mesh.merge_other(
-            &box_mesh(0.365, dh, 0.024),
+            &beveled_box_mesh(0.362, dh, 0.024, 0.005, 3),
             Mat4::from_translation(Vec3::new(0.0, dy, 0.246)),
         );
         handles_mesh.merge_other(
-            &box_mesh(0.115, 0.018, 0.014),
+            &beveled_box_mesh(0.115, 0.018, 0.014, 0.004, 2),
             Mat4::from_translation(Vec3::new(0.0, dy + dh * 0.24, 0.262)),
         );
     }
@@ -305,12 +323,12 @@ pub fn workstation_lab_scene() -> Scene3D {
         &cylinder_mesh(0.028, 0.026, 0.27, 20),
         Mat4::from_translation(Vec3::new(0.0, 0.27, 0.0)),
     );
-    // 5 star arms + twin casters
+    // 5 star arms + twin casters (beveled brushed aluminum)
     for i in 0..5 {
         let ang = (i as f32 / 5.0) * TAU + 0.35;
         let rot = Mat4::from_rotation_y(ang);
         base_chrome.merge_other(
-            &box_mesh(0.036, 0.026, 0.31),
+            &beveled_box_mesh(0.036, 0.026, 0.31, 0.007, 3),
             rot * Mat4::from_translation(Vec3::new(0.0, 0.095, 0.155))
                 * Mat4::from_rotation_x(0.14),
         );
@@ -350,29 +368,28 @@ pub fn workstation_lab_scene() -> Scene3D {
         base_wheels,
     );
 
-    // Seat cushion + ergonomic high backrest + contoured headrest
+    // Sculpted waterfall seat cushion + S-curve ergonomic high backrest + contoured headrest
     let mut chair_body = MeshData::from_parts(Vec::new(), Vec::new());
-    // Seat pan + rounded front lip
     chair_body.merge_other(
-        &box_mesh(0.49, 0.075, 0.47),
-        Mat4::from_translation(Vec3::new(0.0, 0.455, 0.01)),
+        &curved_seat_cushion_mesh(0.50, 0.49, 0.082),
+        Mat4::from_translation(Vec3::new(0.0, 0.456, 0.015)),
     );
     chair_body.merge_other(
-        &cylinder_mesh(0.037, 0.037, 0.49, 16),
-        Mat4::from_translation(Vec3::new(0.0, 0.455, 0.245))
-            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        &curved_ergonomic_backrest_mesh(0.46, 0.56, 0.056),
+        Mat4::from_translation(Vec3::new(0.0, 0.76, -0.225)) * Mat4::from_rotation_x(-0.08),
     );
-    // Backrest outer shell (tilted slightly back)
-    chair_body.merge_other(
-        &box_mesh(0.45, 0.54, 0.065),
-        Mat4::from_translation(Vec3::new(0.0, 0.75, -0.215)) * Mat4::from_rotation_x(-0.09),
-    );
-    // Curved headrest pillow
+    // Curved headrest pillow + beveled soft PU armrest pads on dark chair shell
     chair_body.merge_other(
         &sphere_mesh(0.095, 24, 16),
         Mat4::from_translation(Vec3::new(0.0, 1.155, -0.195))
-            * Mat4::from_scale(Vec3::new(1.15, 0.56, 0.48)),
+            * Mat4::from_scale(Vec3::new(1.18, 0.54, 0.46)),
     );
+    for sx in [-0.27f32, 0.27] {
+        chair_body.merge_other(
+            &beveled_box_mesh(0.078, 0.030, 0.26, 0.010, 3),
+            Mat4::from_translation(Vec3::new(sx, 0.675, 0.03)),
+        );
+    }
     s.add_node(
         "座椅座垫靠背与头枕",
         "人体工学椅",
@@ -381,17 +398,11 @@ pub fn workstation_lab_scene() -> Scene3D {
         chair_body,
     );
 
-    // Armrest pads + inner backrest mesh panel
+    // Breathable curved inner lumbar mesh panel
     let mut chair_pads = MeshData::from_parts(Vec::new(), Vec::new());
-    for sx in [-0.27f32, 0.27] {
-        chair_pads.merge_other(
-            &box_mesh(0.075, 0.028, 0.25),
-            Mat4::from_translation(Vec3::new(sx, 0.675, 0.03)),
-        );
-    }
     chair_pads.merge_other(
-        &box_mesh(0.39, 0.46, 0.025),
-        Mat4::from_translation(Vec3::new(0.0, 0.75, -0.18)) * Mat4::from_rotation_x(-0.09),
+        &curved_ergonomic_backrest_mesh(0.39, 0.48, 0.022),
+        Mat4::from_translation(Vec3::new(0.0, 0.76, -0.192)) * Mat4::from_rotation_x(-0.08),
     );
     s.add_node(
         "座椅扶手与网布靠垫",
@@ -420,7 +431,7 @@ pub fn workstation_lab_scene() -> Scene3D {
         "桌面设备",
         Transform3D::from_pos(0.02, top_y + 0.315, desk_z - 0.15),
         mat_monitor_bezel,
-        box_mesh(0.64, 0.37, 0.026),
+        beveled_box_mesh(0.64, 0.37, 0.026, 0.005, 3),
     );
     s.add_node(
         "显示器森林壁纸屏",
@@ -436,20 +447,20 @@ pub fn workstation_lab_scene() -> Scene3D {
         "桌面设备",
         Transform3D::from_pos(-0.02, top_y + 0.0025, desk_z + 0.14),
         mat_desk_mat,
-        box_mesh(0.76, 0.005, 0.30),
+        beveled_box_mesh(0.76, 0.005, 0.30, 0.002, 2),
     );
     s.add_node(
         "键盘白色底座",
         "桌面设备",
         Transform3D::from_pos(-0.11, top_y + 0.013, desk_z + 0.13),
         mat_white_ceramic,
-        box_mesh(0.36, 0.016, 0.135),
+        beveled_box_mesh(0.36, 0.016, 0.135, 0.004, 2),
     );
     let mut keys_mesh = MeshData::from_parts(Vec::new(), Vec::new());
     for row in 0..4 {
         let kz = -0.042 + row as f32 * 0.027;
         keys_mesh.merge_other(
-            &box_mesh(0.335, 0.011, 0.021),
+            &beveled_box_mesh(0.335, 0.011, 0.021, 0.003, 2),
             Mat4::from_translation(Vec3::new(0.0, 0.0, kz)),
         );
     }
@@ -534,13 +545,13 @@ pub fn workstation_lab_scene() -> Scene3D {
         mug_mesh,
     );
 
-    // Brown Notebook on right side
+    // Brown Notebook on right side (beveled cover)
     s.add_node(
         "棕色笔记本",
         "桌面道具",
         Transform3D::from_pos(0.45, top_y + 0.009, desk_z + 0.21).with_rot_deg(0.0, -8.0, 0.0),
         mat_notebook,
-        box_mesh(0.18, 0.018, 0.23),
+        beveled_box_mesh(0.18, 0.018, 0.23, 0.004, 2),
     );
 
     // ── 6. Large Ribbed Terracotta Potted Plant (right side of desk) ──────────
@@ -669,19 +680,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
+        let expected_tris = scene.nodes[0].mesh.triangle_count();
+        let expected_rough = scene.nodes[0].material.roughness;
         let obj_path = tmp.join("cube.obj");
         let (_, mtl_path) = export_scene_obj_mtl(&scene, &obj_path).unwrap();
         assert!(std::path::Path::new(&mtl_path).is_file());
         let imported_obj = import_obj_meshes(&obj_path).unwrap();
         assert_eq!(imported_obj.len(), 1);
-        assert_eq!(imported_obj[0].1.triangle_count(), 12);
+        assert_eq!(imported_obj[0].1.triangle_count(), expected_tris);
 
         let glb_path = tmp.join("cube.glb");
         export_scene_glb(&scene, &glb_path).unwrap();
         let imported_glb = import_glb_meshes(&glb_path).unwrap();
         assert_eq!(imported_glb.len(), 1);
-        assert_eq!(imported_glb[0].1.triangle_count(), 12);
-        assert!((imported_glb[0].2.roughness - 0.42).abs() < 0.01);
+        assert_eq!(imported_glb[0].1.triangle_count(), expected_tris);
+        assert!((imported_glb[0].2.roughness - expected_rough).abs() < 0.01);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

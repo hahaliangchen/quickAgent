@@ -216,6 +216,7 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
         let tex_row_2 = row![
             mini_btn("叶脉", cur_tex == ProceduralTex::LeafVein, p, Message::Studio3D(Studio3DMessage::SetMaterialTex(ProceduralTex::LeafVein))),
             mini_btn("拉丝金属", cur_tex == ProceduralTex::BrushedMetal, p, Message::Studio3D(Studio3DMessage::SetMaterialTex(ProceduralTex::BrushedMetal))),
+            mini_btn("网布", cur_tex == ProceduralTex::MeshFabric, p, Message::Studio3D(Studio3DMessage::SetMaterialTex(ProceduralTex::MeshFabric))),
             mini_btn("棋盘", cur_tex == ProceduralTex::Checkerboard, p, Message::Studio3D(Studio3DMessage::SetMaterialTex(ProceduralTex::Checkerboard))),
         ]
         .spacing(5);

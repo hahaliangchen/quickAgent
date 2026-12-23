@@ -1,4 +1,4 @@
-// FXAA 3.11 Edge-Directed Post-Process Composite Pass (4× MSAA Resolved sRGB -> Final Target)
+// FXAA 3.11 + Soft Sunlit Daylight Bloom + Subtle Filmic Vignette Composite Pass
 
 struct FxaaParams {
     target_is_srgb: f32,
@@ -23,6 +23,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, clamped <= vec3<f32>(0.04045));
 }
 
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
 fn fxaa_luma(rgb: vec3<f32>) -> f32 {
     return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
 }
@@ -39,6 +46,25 @@ fn vs_fxaa(@builtin(vertex_index) vid: u32) -> FxaaOut {
     out.clip_pos = vec4<f32>(p, 0.0, 1.0);
     out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return out;
+}
+
+// Soft 12-tap dual-ring bloom glow on bright sunlit window & metallic specular highlights
+fn sample_soft_bloom(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
+    var bloom = vec3<f32>(0.0);
+    var offsets = array<vec2<f32>, 12>(
+        vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0), vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
+        vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707), vec2<f32>( 0.707, -0.707), vec2<f32>(-0.707, -0.707),
+        vec2<f32>( 2.2,  0.9), vec2<f32>(-2.2,  0.9), vec2<f32>( 0.9, -2.2), vec2<f32>(-0.9,  2.2)
+    );
+    for (var i = 0; i < 12; i++) {
+        let r = select(8.0, 20.0, i >= 8);
+        let suv = clamp(uv + offsets[i] * texel * r, vec2<f32>(0.001), vec2<f32>(0.999));
+        let c = textureSample(resolved_tex, resolved_sampler, suv).rgb;
+        let l = fxaa_luma(c);
+        let bright = max(l - 0.86, 0.0) / 0.14;
+        bloom += c * bright * bright;
+    }
+    return bloom / 12.0;
 }
 
 @fragment
@@ -88,8 +114,15 @@ fn fs_fxaa(in: FxaaOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // Add gentle sunlit window bloom & very subtle photographic lens vignette
+    let bloom = sample_soft_bloom(uv, texel);
+    let lin = srgb_to_linear(final_srgb) + srgb_to_linear(bloom) * 0.18;
+    let d_center = length(uv - vec2<f32>(0.5, 0.5));
+    let vignette = 1.0 - smoothstep(0.48, 0.92, d_center) * 0.10;
+    let graded_lin = clamp(lin * vignette, vec3<f32>(0.0), vec3<f32>(1.0));
+
     if params.target_is_srgb > 0.5 {
-        return vec4<f32>(srgb_to_linear(final_srgb), 1.0);
+        return vec4<f32>(graded_lin, 1.0);
     }
-    return vec4<f32>(final_srgb, 1.0);
+    return vec4<f32>(linear_to_srgb(graded_lin), 1.0);
 }

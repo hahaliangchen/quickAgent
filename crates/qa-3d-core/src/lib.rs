@@ -7,7 +7,7 @@ pub mod mesh;
 pub mod presets;
 pub mod scene;
 
-pub use io_glb::{export_scene_glb, import_glb_meshes};
+pub use io_glb::{export_scene_glb, import_glb_meshes, import_glb_scene_assets};
 pub use io_obj::{export_scene_obj_mtl, import_obj_meshes};
 pub use math::{Aabb3, Ray3, Transform3D};
 pub use mesh::{MeshData, Vertex3D};

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use iced::Task;
 use qa_3d_core::{
-    Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl, import_glb_meshes,
-    import_obj_meshes, workstation_lab_scene,
+    Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl,
+    import_glb_scene_assets, import_obj_meshes, workstation_lab_scene,
 };
 use qa_3d_renderer::render_scene_offscreen_rgba;
 
@@ -308,18 +308,24 @@ impl QuickAgentApp {
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     let imported = if ext == "glb" {
-                        import_glb_meshes(path)
+                        import_glb_scene_assets(path)
                     } else if ext == "obj" {
-                        import_obj_meshes(path)
+                        import_obj_meshes(path).map(|m| (m, Vec::new()))
                     } else {
                         Err(anyhow::anyhow!("暂仅支持 .glb 与 .obj 格式（收到 .{ext}）"))
                     };
                     match imported {
-                        Ok(items) => {
+                        Ok((items, textures)) => {
                             self.state.studio3d.push_undo();
+                            let tex_base = self.state.studio3d.scene.textures.len() as u32;
+                            let tex_count = textures.len();
+                            self.state.studio3d.scene.textures.extend(textures);
                             let count = items.len();
                             let mut last_id = None;
-                            for (name, mesh, mat) in items {
+                            for (name, mesh, mut mat) in items {
+                                if let Some(slot) = mat.base_color_tex {
+                                    mat.base_color_tex = Some(tex_base + slot);
+                                }
                                 let id = self.state.studio3d.scene.add_node(
                                     name,
                                     "导入资产",
@@ -331,7 +337,11 @@ impl QuickAgentApp {
                             }
                             self.state.studio3d.scene.selected_id = last_id;
                             self.state.studio3d.current_file_path = Some(clean.replace('\\', "/"));
-                            let msg = format!("成功导入 {count} 个 3D 网格资产");
+                            let msg = if tex_count > 0 {
+                                format!("成功导入 {count} 个 3D 网格（含 {tex_count} 张 PBR 纹理）")
+                            } else {
+                                format!("成功导入 {count} 个 3D 网格资产")
+                            };
                             self.state.studio3d.notice = Some(msg.clone());
                             self.state.studio3d.error = None;
                             task = self.notify_toast(msg, false);

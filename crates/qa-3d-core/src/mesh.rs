@@ -452,3 +452,126 @@ pub fn tube_mesh(points: &[Vec3], r_start: f32, r_end: f32, radial_segs: u32) ->
     }
     MeshData::from_parts(vertices, indices)
 }
+
+/// Analytically smooth beveled box centered at origin with continuous rounded edges & corners.
+/// Eliminates harsh 90-degree CG edges so real physical rim specular highlights appear on every edge.
+pub fn beveled_box_mesh(sx: f32, sy: f32, sz: f32, bevel: f32, segs: u32) -> MeshData {
+    let hx = (sx * 0.5).max(1e-4);
+    let hy = (sy * 0.5).max(1e-4);
+    let hz = (sz * 0.5).max(1e-4);
+    let r = bevel.clamp(1e-4, hx.min(hy).min(hz) * 0.48);
+    let inner = Vec3::new((hx - r).max(0.0), (hy - r).max(0.0), (hz - r).max(0.0));
+    let n = segs.clamp(2, 12);
+    let mut ts = Vec::with_capacity((n * 2 + 2) as usize);
+    for i in 0..=n {
+        let a = (i as f32 / n as f32) * (PI * 0.5);
+        ts.push(-1.0 + (1.0 - a.cos()) * 0.28);
+    }
+    for i in (0..=n).rev() {
+        let a = (i as f32 / n as f32) * (PI * 0.5);
+        ts.push(1.0 - (1.0 - a.cos()) * 0.28);
+    }
+    let grid = ts.len();
+    let mut vertices = Vec::with_capacity(6 * grid * grid);
+    let mut indices = Vec::with_capacity(6 * (grid - 1) * (grid - 1) * 6);
+
+    let face_axes: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+    ];
+
+    for (axis_n, axis_u, axis_v) in face_axes {
+        let base = vertices.len() as u32;
+        for &tv in &ts {
+            for &tu in &ts {
+                let raw = axis_n + axis_u * tu + axis_v * tv;
+                let p_box = Vec3::new(raw.x * hx, raw.y * hy, raw.z * hz);
+                let clamped = p_box.clamp(-inner, inner);
+                let delta = p_box - clamped;
+                let dir = if delta.length_squared() > 1e-10 {
+                    delta.normalize()
+                } else {
+                    axis_n
+                };
+                let pos = clamped + dir * r;
+                let uv = [tu * 0.5 + 0.5, 0.5 - tv * 0.5];
+                vertices.push(Vertex3D::new(pos.to_array(), dir.to_array(), uv));
+            }
+        }
+        let stride = grid as u32;
+        for iy in 0..(grid as u32 - 1) {
+            for ix in 0..(grid as u32 - 1) {
+                let a = base + iy * stride + ix;
+                let b = a + 1;
+                let c = base + (iy + 1) * stride + ix;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+    }
+
+    MeshData::from_parts(vertices, indices)
+}
+
+/// Sculpted S-curve ergonomic office chair backrest with lumbar arch and side wrap-around bolsters.
+pub fn curved_ergonomic_backrest_mesh(w: f32, h: f32, thickness: f32) -> MeshData {
+    let mut m = beveled_box_mesh(w, h, thickness, (thickness * 0.42).min(0.028), 4);
+    for v in &mut m.vertices {
+        let nx = (v.pos[0] / (w * 0.5)).clamp(-1.0, 1.0);
+        let ny = (v.pos[1] / (h * 0.5)).clamp(-1.0, 1.0);
+        let lumbar = (-((ny + 0.22) * 2.1).powi(2)).exp() * 0.038;
+        let shoulder = (ny - 0.1).max(0.0).powi(2) * -0.028;
+        let wrap = (nx * nx) * 0.036;
+        let taper = 1.0 - 0.09 * (ny * 0.5 + 0.5);
+        v.pos[0] *= taper;
+        v.pos[2] += lumbar + shoulder + wrap;
+    }
+    recompute_smooth_normals(&mut m);
+    m.recompute_aabb();
+    m
+}
+
+/// Sculpted ergonomic seat cushion with waterfall front lip and soft contoured depression.
+pub fn curved_seat_cushion_mesh(w: f32, d: f32, thickness: f32) -> MeshData {
+    let mut m = beveled_box_mesh(w, thickness, d, (thickness * 0.45).min(0.032), 4);
+    for v in &mut m.vertices {
+        let nx = (v.pos[0] / (w * 0.5)).clamp(-1.0, 1.0);
+        let nz = (v.pos[2] / (d * 0.5)).clamp(-1.0, 1.0);
+        let waterfall = (nz - 0.40).max(0.0).powi(2) * -0.058;
+        let dip = if v.pos[1] > 0.0 {
+            -(1.0 - nx * nx) * (1.0 - nz * nz) * 0.013
+        } else {
+            0.0
+        };
+        v.pos[1] += waterfall + dip;
+    }
+    recompute_smooth_normals(&mut m);
+    m.recompute_aabb();
+    m
+}
+
+fn recompute_smooth_normals(mesh: &mut MeshData) {
+    let mut accum = vec![Vec3::ZERO; mesh.vertices.len()];
+    for tri in mesh.indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        let p0 = Vec3::from_array(mesh.vertices[i0].pos);
+        let p1 = Vec3::from_array(mesh.vertices[i1].pos);
+        let p2 = Vec3::from_array(mesh.vertices[i2].pos);
+        let n = (p1 - p0).cross(p2 - p0);
+        accum[i0] += n;
+        accum[i1] += n;
+        accum[i2] += n;
+    }
+    for (v, n) in mesh.vertices.iter_mut().zip(accum) {
+        let unit = n.normalize_or_zero();
+        if unit.length_squared() > 1e-6 {
+            v.normal = unit.to_array();
+        }
+    }
+}

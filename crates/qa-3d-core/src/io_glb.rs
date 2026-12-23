@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::math::normalize_portable_path;
 use crate::mesh::{MeshData, Vertex3D};
-use crate::scene::{PbrMaterial, Scene3D};
+use crate::scene::{PbrMaterial, Scene3D, TextureImage};
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION: u32 = 2;
@@ -192,9 +192,15 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
     Ok(normalize_portable_path(glb_path))
 }
 
-/// Import all mesh primitives from a standard glTF 2.0 binary (`.glb`) file, applying node
-/// hierarchy transforms and PBR metallic-roughness factors.
+/// Import all mesh primitives from a standard glTF 2.0 binary (`.glb`) file (discarding textures).
 pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMaterial)>> {
+    Ok(import_glb_scene_assets(glb_path)?.0)
+}
+
+/// Import all mesh primitives AND embedded baseColor image textures from a standard glTF 2.0 `.glb`.
+pub fn import_glb_scene_assets(
+    glb_path: &Path,
+) -> Result<(Vec<(String, MeshData, PbrMaterial)>, Vec<TextureImage>)> {
     let data = std::fs::read(glb_path)
         .with_context(|| format!("无法读取 GLB 文件：{}", normalize_portable_path(glb_path)))?;
     if data.len() < 20 {
@@ -233,6 +239,42 @@ pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMa
     let meshes = doc["meshes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let materials = doc["materials"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let nodes = doc["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let textures_json = doc["textures"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let images_json = doc["images"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+    // Decode embedded PNG/JPEG/WebP images referenced by glTF textures
+    let mut decoded_images: Vec<Option<u32>> = vec![None; images_json.len()];
+    let mut out_textures: Vec<TextureImage> = Vec::new();
+    for (img_idx, img_val) in images_json.iter().enumerate() {
+        if let Some(bv_idx) = img_val["bufferView"].as_u64().map(|v| v as usize)
+            && let Some(bv) = buffer_views.get(bv_idx)
+        {
+            let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+            if off + len <= bin.len()
+                && let Ok(dyn_img) = image::load_from_memory(&bin[off..off + len])
+            {
+                let rgba_img = if dyn_img.width() > 2048 || dyn_img.height() > 2048 {
+                    dyn_img
+                        .resize(2048, 2048, image::imageops::FilterType::Triangle)
+                        .to_rgba8()
+                } else {
+                    dyn_img.to_rgba8()
+                };
+                let slot = out_textures.len() as u32;
+                out_textures.push(TextureImage {
+                    width: rgba_img.width(),
+                    height: rgba_img.height(),
+                    rgba: rgba_img.into_raw(),
+                });
+                decoded_images[img_idx] = Some(slot);
+            }
+        }
+    }
+    let resolve_tex_slot = |tex_idx: usize| -> Option<u32> {
+        let src_img = textures_json.get(tex_idx)?["source"].as_u64()? as usize;
+        decoded_images.get(src_img).copied().flatten()
+    };
 
     // Compute world transforms for every node
     let mut world_mats = vec![Mat4::IDENTITY; nodes.len()];
@@ -340,7 +382,11 @@ pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMa
                     flat_idx.extend_from_slice(&[base, base + 1, base + 2]);
                 }
                 verts = flat_verts;
-                let mat = parse_glb_material(materials, prim["material"].as_u64().map(|v| v as usize));
+                let mat = parse_glb_material(
+                materials,
+                prim["material"].as_u64().map(|v| v as usize),
+                &resolve_tex_slot,
+            );
                 let label = if prims.len() > 1 {
                     format!("{node_name}_{pi}")
                 } else {
@@ -350,7 +396,11 @@ pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMa
                 continue;
             }
 
-            let mat = parse_glb_material(materials, prim["material"].as_u64().map(|v| v as usize));
+            let mat = parse_glb_material(
+                materials,
+                prim["material"].as_u64().map(|v| v as usize),
+                &resolve_tex_slot,
+            );
             let label = if prims.len() > 1 {
                 format!("{node_name}_{pi}")
             } else {
@@ -379,7 +429,7 @@ pub fn import_glb_meshes(glb_path: &Path) -> Result<Vec<(String, MeshData, PbrMa
     if out.is_empty() {
         bail!("GLB 文件中未找到可导入的三角网格");
     }
-    Ok(out)
+    Ok((out, out_textures))
 }
 
 fn node_local_matrix(node: &Value) -> Mat4 {
@@ -429,7 +479,11 @@ fn node_local_matrix(node: &Value) -> Mat4 {
     Mat4::from_scale_rotation_translation(s, r, t)
 }
 
-fn parse_glb_material(materials: &[Value], idx: Option<usize>) -> PbrMaterial {
+fn parse_glb_material(
+    materials: &[Value],
+    idx: Option<usize>,
+    resolve_tex: &dyn Fn(usize) -> Option<u32>,
+) -> PbrMaterial {
     let Some(m) = idx.and_then(|i| materials.get(i)) else {
         return PbrMaterial::default();
     };
@@ -447,6 +501,9 @@ fn parse_glb_material(materials: &[Value], idx: Option<usize>) -> PbrMaterial {
     }
     let metallic = pbr["metallicFactor"].as_f64().unwrap_or(0.0) as f32;
     let roughness = pbr["roughnessFactor"].as_f64().unwrap_or(0.55) as f32;
+    let base_color_tex = pbr["baseColorTexture"]["index"]
+        .as_u64()
+        .and_then(|ti| resolve_tex(ti as usize));
     let mut emissive = [0.0f32; 3];
     if let Some(arr) = m["emissiveFactor"].as_array()
         && arr.len() == 3
@@ -460,6 +517,7 @@ fn parse_glb_material(materials: &[Value], idx: Option<usize>) -> PbrMaterial {
         metallic: metallic.clamp(0.0, 1.0),
         roughness: roughness.clamp(0.04, 1.0),
         emissive,
+        base_color_tex,
         ..PbrMaterial::default()
     }
 }

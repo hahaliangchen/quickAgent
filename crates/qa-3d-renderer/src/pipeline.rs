@@ -1,6 +1,9 @@
-//! Reusable WGPU 27 PBR rendering pipeline with **Hardware 4× MSAA + FXAA Composite +
-//! 2048×2048 16-tap Poisson PCF Soft Shadows**, shared by live `iced::widget::shader` viewports
-//! and headless offscreen RGBA rendering.
+//! Reusable WGPU 27 Modern PBR Rendering Pipeline:
+//! 1. 2048×2048 Shadow Map (16-tap rotated Poisson PCF soft shadows)
+//! 2. G-Buffer Prepass (world-pos/depth + world-normal)
+//! 3. Dual-Radius World-Space SSAO + 5×5 Edge-Preserving Bilateral Blur
+//! 4. 4× MSAA PBR (Procedural Bump Normals, Indoor Window IBL, Subsurface Foliage, Imported GLB Image Textures)
+//! 5. FXAA 3.11 + Soft Daylight Bloom + Filmic Vignette Composite
 
 use std::collections::HashMap;
 
@@ -12,6 +15,7 @@ use wgpu::util::DeviceExt;
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MSAA_SAMPLES: u32 = 4;
 const SCENE_MSAA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -62,31 +66,54 @@ struct PreparedDraw {
     node_id: u64,
     obj_index: u32,
     cast_shadow: bool,
+    tex_slot: Option<usize>,
 }
 
 pub struct Studio3DPipeline {
     sky_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    gbuf_pipeline: wgpu::RenderPipeline,
+    ssao_pipeline: wgpu::RenderPipeline,
+    ssao_blur_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
+
     bind_group_layout: wgpu::BindGroupLayout,
     shadow_bind_group_layout: wgpu::BindGroupLayout,
+    ssao_gbuf_bgl: wgpu::BindGroupLayout,
+    ssao_blur_bgl: wgpu::BindGroupLayout,
+    tex_bind_group_layout: wgpu::BindGroupLayout,
     fxaa_bind_group_layout: wgpu::BindGroupLayout,
+
     frame_buf: wgpu::Buffer,
     fxaa_buf: wgpu::Buffer,
     object_buf: wgpu::Buffer,
     object_capacity: usize,
+
     bind_group: wgpu::BindGroup,
     shadow_bind_group: wgpu::BindGroup,
-    fxaa_sampler: wgpu::Sampler,
+    ssao_gbuf_bg: wgpu::BindGroup,
+    ssao_blur_bg: wgpu::BindGroup,
     fxaa_bind_group: wgpu::BindGroup,
+
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
-    msaa_size: (u32, u32),
+    linear_clamp_sampler: wgpu::Sampler,
+    albedo_sampler: wgpu::Sampler,
+    default_white_tex_bg: wgpu::BindGroup,
+    scene_tex_bgs: Vec<wgpu::BindGroup>,
+
+    vp_size: (u32, u32),
+    gbuf_pos_view: wgpu::TextureView,
+    gbuf_norm_view: wgpu::TextureView,
+    gbuf_depth_view: wgpu::TextureView,
+    ssao_raw_view: wgpu::TextureView,
+    ssao_blur_view: wgpu::TextureView,
     msaa_color_view: wgpu::TextureView,
     msaa_depth_view: wgpu::TextureView,
     resolve_color_view: wgpu::TextureView,
+
     meshes: HashMap<u64, GpuMesh>,
     cached_revision: u64,
     draws: Vec<PreparedDraw>,
@@ -100,6 +127,10 @@ impl Studio3DPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("qa_3d_studio_shaders"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("qa_3d_ssao_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ssao.wgsl").into()),
         });
         let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("qa_3d_fxaa_shader"),
@@ -145,12 +176,57 @@ impl Studio3DPipeline {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("qa_3d_pipeline_layout"),
+        let tex_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("qa_3d_tex_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let sky_line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qa_3d_sky_line_layout"),
             bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qa_3d_main_layout"),
+            bind_group_layouts: &[&bind_group_layout, &tex_bind_group_layout],
             push_constant_ranges: &[],
         });
 
@@ -160,7 +236,7 @@ impl Studio3DPipeline {
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -183,6 +259,90 @@ impl Studio3DPipeline {
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("qa_3d_shadow_pipeline_layout"),
             bind_group_layouts: &[&shadow_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let ssao_gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("qa_3d_ssao_gbuf_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ssao_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qa_3d_ssao_layout"),
+            bind_group_layouts: &[&shadow_bind_group_layout, &ssao_gbuf_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let ssao_blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("qa_3d_ssao_blur_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssao_blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("qa_3d_ssao_blur_layout"),
+            bind_group_layouts: &[&shadow_bind_group_layout, &ssao_blur_bgl],
             push_constant_ranges: &[],
         });
 
@@ -254,7 +414,7 @@ impl Studio3DPipeline {
 
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qa_3d_sky_pipeline_msaa"),
-            layout: Some(&layout),
+            layout: Some(&sky_line_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_sky"),
@@ -315,9 +475,104 @@ impl Studio3DPipeline {
             cache: None,
         });
 
+        let gbuf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qa_3d_gbuf_pipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_shader,
+                entry_point: Some("vs_gbuf"),
+                compilation_options: Default::default(),
+                buffers: &[mesh_vb_layout.clone()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_shader,
+                entry_point: Some("fs_gbuf"),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: GBUF_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: GBUF_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let ssao_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qa_3d_ssao_pipeline"),
+            layout: Some(&ssao_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_shader,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_shader,
+                entry_point: Some("fs_ssao"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let ssao_blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qa_3d_ssao_blur_pipeline"),
+            layout: Some(&ssao_blur_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_shader,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_shader,
+                entry_point: Some("fs_ssao_blur"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qa_3d_main_pipeline_msaa"),
-            layout: Some(&layout),
+            layout: Some(&main_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -370,7 +625,7 @@ impl Studio3DPipeline {
 
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("qa_3d_line_pipeline_msaa"),
-            layout: Some(&layout),
+            layout: Some(&sky_line_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_line"),
@@ -451,14 +706,52 @@ impl Studio3DPipeline {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-
-        let fxaa_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("qa_3d_fxaa_sampler"),
+        let linear_clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("qa_3d_linear_clamp"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
+        });
+        let albedo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("qa_3d_albedo_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+
+        // 1×1 white fallback texture for materials without imported GLB images
+        let white_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("qa_3d_white_fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white_view = white_tex.create_view(&Default::default());
+        let default_white_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qa_3d_white_tex_bg"),
+            layout: &tex_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&albedo_sampler),
+                },
+            ],
         });
 
         let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -482,6 +775,8 @@ impl Studio3DPipeline {
             mapped_at_creation: false,
         });
 
+        let targets = Self::create_viewport_targets(device, 64, 64);
+
         let bind_group = Self::create_bind_group(
             device,
             &bind_group_layout,
@@ -489,6 +784,8 @@ impl Studio3DPipeline {
             &object_buf,
             &shadow_view,
             &shadow_sampler,
+            &targets.ssao_blur_view,
+            &linear_clamp_sampler,
         );
         let shadow_bind_group = Self::create_shadow_bind_group(
             device,
@@ -496,25 +793,44 @@ impl Studio3DPipeline {
             &frame_buf,
             &object_buf,
         );
-
-        let (msaa_color_view, msaa_depth_view, resolve_color_view) =
-            Self::create_msaa_targets(device, 64, 64);
+        let ssao_gbuf_bg = Self::create_ssao_gbuf_bg(
+            device,
+            &ssao_gbuf_bgl,
+            &targets.gbuf_pos_view,
+            &targets.gbuf_norm_view,
+            &linear_clamp_sampler,
+        );
+        let ssao_blur_bg = Self::create_ssao_blur_bg(
+            device,
+            &ssao_blur_bgl,
+            &targets.gbuf_pos_view,
+            &targets.gbuf_norm_view,
+            &linear_clamp_sampler,
+            &targets.ssao_raw_view,
+        );
         let fxaa_bind_group = Self::create_fxaa_bind_group(
             device,
             &fxaa_bind_group_layout,
             &fxaa_buf,
-            &resolve_color_view,
-            &fxaa_sampler,
+            &targets.resolve_color_view,
+            &linear_clamp_sampler,
         );
 
+        // We'll upload the 1x1 white texel on the first `prepare()` call using `queue`
         Self {
             sky_pipeline,
             shadow_pipeline,
+            gbuf_pipeline,
+            ssao_pipeline,
+            ssao_blur_pipeline,
             main_pipeline,
             line_pipeline,
             fxaa_pipeline,
             bind_group_layout,
             shadow_bind_group_layout,
+            ssao_gbuf_bgl,
+            ssao_blur_bgl,
+            tex_bind_group_layout,
             fxaa_bind_group_layout,
             frame_buf,
             fxaa_buf,
@@ -522,14 +838,24 @@ impl Studio3DPipeline {
             object_capacity,
             bind_group,
             shadow_bind_group,
-            fxaa_sampler,
+            ssao_gbuf_bg,
+            ssao_blur_bg,
             fxaa_bind_group,
             shadow_view,
             shadow_sampler,
-            msaa_size: (64, 64),
-            msaa_color_view,
-            msaa_depth_view,
-            resolve_color_view,
+            linear_clamp_sampler,
+            albedo_sampler,
+            default_white_tex_bg,
+            scene_tex_bgs: Vec::new(),
+            vp_size: (64, 64),
+            gbuf_pos_view: targets.gbuf_pos_view,
+            gbuf_norm_view: targets.gbuf_norm_view,
+            gbuf_depth_view: targets.gbuf_depth_view,
+            ssao_raw_view: targets.ssao_raw_view,
+            ssao_blur_view: targets.ssao_blur_view,
+            msaa_color_view: targets.msaa_color_view,
+            msaa_depth_view: targets.msaa_depth_view,
+            resolve_color_view: targets.resolve_color_view,
             meshes: HashMap::new(),
             cached_revision: 0,
             draws: Vec::new(),
@@ -539,6 +865,52 @@ impl Studio3DPipeline {
         }
     }
 
+    fn upload_rgba_tex_bg(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> wgpu::BindGroup {
+        let tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("qa_3d_imported_albedo"),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            rgba,
+        );
+        let view = tex.create_view(&Default::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qa_3d_imported_tex_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -546,6 +918,8 @@ impl Studio3DPipeline {
         object_buf: &wgpu::Buffer,
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        ssao_view: &wgpu::TextureView,
+        ssao_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("qa_3d_bg"),
@@ -566,6 +940,14 @@ impl Studio3DPipeline {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(ssao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(ssao_sampler),
                 },
             ],
         })
@@ -593,10 +975,69 @@ impl Studio3DPipeline {
         })
     }
 
+    fn create_ssao_gbuf_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        pos_view: &wgpu::TextureView,
+        norm_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qa_3d_ssao_gbuf_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(pos_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(norm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    fn create_ssao_blur_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        pos_view: &wgpu::TextureView,
+        norm_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        raw_ssao_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qa_3d_ssao_blur_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(pos_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(norm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(raw_ssao_view),
+                },
+            ],
+        })
+    }
+
     fn create_fxaa_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        frame_buf: &wgpu::Buffer,
+        fxaa_buf: &wgpu::Buffer,
         resolve_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
@@ -606,7 +1047,7 @@ impl Studio3DPipeline {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: frame_buf.as_entire_binding(),
+                    resource: fxaa_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -620,51 +1061,52 @@ impl Studio3DPipeline {
         })
     }
 
-    fn create_msaa_targets(
-        device: &wgpu::Device,
-        w: u32,
-        h: u32,
-    ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView) {
+    fn create_viewport_targets(device: &wgpu::Device, w: u32, h: u32) -> ViewportTargets {
         let size = wgpu::Extent3d {
             width: w.max(1),
             height: h.max(1),
             depth_or_array_layers: 1,
         };
-        let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("qa_3d_msaa_color"),
-            size,
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_MSAA_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("qa_3d_msaa_depth"),
-            size,
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let resolve_color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("qa_3d_resolve_color"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_MSAA_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        (
-            msaa_color.create_view(&Default::default()),
-            msaa_depth.create_view(&Default::default()),
-            resolve_color.create_view(&Default::default()),
-        )
+        let mk_2d = |label, format, samples, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let rt_tex = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        ViewportTargets {
+            gbuf_pos_view: mk_2d("qa_3d_gbuf_pos", GBUF_FORMAT, 1, rt_tex),
+            gbuf_norm_view: mk_2d("qa_3d_gbuf_norm", GBUF_FORMAT, 1, rt_tex),
+            gbuf_depth_view: mk_2d(
+                "qa_3d_gbuf_depth",
+                wgpu::TextureFormat::Depth32Float,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            ssao_raw_view: mk_2d("qa_3d_ssao_raw", wgpu::TextureFormat::Rgba8Unorm, 1, rt_tex),
+            ssao_blur_view: mk_2d("qa_3d_ssao_blur", wgpu::TextureFormat::Rgba8Unorm, 1, rt_tex),
+            msaa_color_view: mk_2d(
+                "qa_3d_msaa_color",
+                SCENE_MSAA_FORMAT,
+                MSAA_SAMPLES,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            msaa_depth_view: mk_2d(
+                "qa_3d_msaa_depth",
+                wgpu::TextureFormat::Depth32Float,
+                MSAA_SAMPLES,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            resolve_color_view: mk_2d("qa_3d_resolve_color", SCENE_MSAA_FORMAT, 1, rt_tex),
+        }
     }
 
     pub fn prepare(
@@ -678,22 +1120,93 @@ impl Studio3DPipeline {
     ) {
         let vw = viewport_w.clamp(1, 4096);
         let vh = viewport_h.clamp(1, 4096);
-        if self.msaa_size != (vw, vh) {
-            let (mc, md, rc) = Self::create_msaa_targets(device, vw, vh);
-            self.msaa_color_view = mc;
-            self.msaa_depth_view = md;
-            self.resolve_color_view = rc;
+        if self.vp_size != (vw, vh) {
+            let t = Self::create_viewport_targets(device, vw, vh);
+            self.gbuf_pos_view = t.gbuf_pos_view;
+            self.gbuf_norm_view = t.gbuf_norm_view;
+            self.gbuf_depth_view = t.gbuf_depth_view;
+            self.ssao_raw_view = t.ssao_raw_view;
+            self.ssao_blur_view = t.ssao_blur_view;
+            self.msaa_color_view = t.msaa_color_view;
+            self.msaa_depth_view = t.msaa_depth_view;
+            self.resolve_color_view = t.resolve_color_view;
+
+            self.bind_group = Self::create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.frame_buf,
+                &self.object_buf,
+                &self.shadow_view,
+                &self.shadow_sampler,
+                &self.ssao_blur_view,
+                &self.linear_clamp_sampler,
+            );
+            self.ssao_gbuf_bg = Self::create_ssao_gbuf_bg(
+                device,
+                &self.ssao_gbuf_bgl,
+                &self.gbuf_pos_view,
+                &self.gbuf_norm_view,
+                &self.linear_clamp_sampler,
+            );
+            self.ssao_blur_bg = Self::create_ssao_blur_bg(
+                device,
+                &self.ssao_blur_bgl,
+                &self.gbuf_pos_view,
+                &self.gbuf_norm_view,
+                &self.linear_clamp_sampler,
+                &self.ssao_raw_view,
+            );
             self.fxaa_bind_group = Self::create_fxaa_bind_group(
                 device,
                 &self.fxaa_bind_group_layout,
                 &self.fxaa_buf,
                 &self.resolve_color_view,
-                &self.fxaa_sampler,
+                &self.linear_clamp_sampler,
             );
-            self.msaa_size = (vw, vh);
+            self.vp_size = (vw, vh);
         }
 
         if self.cached_revision != scene.revision {
+            // Ensure 1×1 pure-white fallback texture has exact [255,255,255,255] texel
+            self.default_white_tex_bg = Self::upload_rgba_tex_bg(
+                device,
+                queue,
+                &self.tex_bind_group_layout,
+                &self.albedo_sampler,
+                1,
+                1,
+                &[255, 255, 255, 255],
+            );
+
+            // Upload imported GLB textures
+            self.scene_tex_bgs.clear();
+            for tex in &scene.textures {
+                if tex.width > 0
+                    && tex.height > 0
+                    && tex.rgba.len() == (tex.width as usize) * (tex.height as usize) * 4
+                {
+                    self.scene_tex_bgs.push(Self::upload_rgba_tex_bg(
+                        device,
+                        queue,
+                        &self.tex_bind_group_layout,
+                        &self.albedo_sampler,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba,
+                    ));
+                } else {
+                    self.scene_tex_bgs.push(Self::upload_rgba_tex_bg(
+                        device,
+                        queue,
+                        &self.tex_bind_group_layout,
+                        &self.albedo_sampler,
+                        1,
+                        1,
+                        &[255, 255, 255, 255],
+                    ));
+                }
+            }
+
             self.meshes
                 .retain(|id, _| scene.nodes.iter().any(|n| n.id == *id));
             for node in &scene.nodes {
@@ -753,6 +1266,7 @@ impl Studio3DPipeline {
                 node_id: node.id,
                 obj_index,
                 cast_shadow: node.cast_shadow,
+                tex_slot: node.material.base_color_tex.map(|s| s as usize),
             });
         }
         if obj_uniforms.is_empty() {
@@ -773,6 +1287,8 @@ impl Studio3DPipeline {
                 &self.object_buf,
                 &self.shadow_view,
                 &self.shadow_sampler,
+                &self.ssao_blur_view,
+                &self.linear_clamp_sampler,
             );
             self.shadow_bind_group = Self::create_shadow_bind_group(
                 device,
@@ -902,7 +1418,99 @@ impl Studio3DPipeline {
             }
         }
 
-        // 2. Main 4× MSAA PBR + Sky + Gizmo Pass -> Hardware Resolve to `resolve_color_view`
+        // 2. G-Buffer Prepass (world-pos/depth + world-normal for SSAO)
+        {
+            let mut gpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("qa_3d_gbuffer_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.gbuf_pos_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.gbuf_norm_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gbuf_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gpass.set_pipeline(&self.gbuf_pipeline);
+            gpass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            for draw in &self.draws {
+                if let Some(m) = self.meshes.get(&draw.node_id) {
+                    gpass.set_vertex_buffer(0, m.vb.slice(..));
+                    gpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    gpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
+                }
+            }
+        }
+
+        // 3a. Dual-Radius World-Space SSAO Pass
+        {
+            let mut ao_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("qa_3d_ssao_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ssao_raw_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            ao_pass.set_pipeline(&self.ssao_pipeline);
+            ao_pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            ao_pass.set_bind_group(1, &self.ssao_gbuf_bg, &[]);
+            ao_pass.draw(0..3, 0..1);
+        }
+
+        // 3b. Edge-Preserving 5×5 Bilateral SSAO Blur Pass
+        {
+            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("qa_3d_ssao_blur_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.ssao_blur_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            blur_pass.set_pipeline(&self.ssao_blur_pipeline);
+            blur_pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            blur_pass.set_bind_group(1, &self.ssao_blur_bg, &[]);
+            blur_pass.draw(0..3, 0..1);
+        }
+
+        // 4. Main 4× MSAA PBR + Sky + Gizmo Pass -> Hardware Resolve to `resolve_color_view`
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("qa_3d_main_msaa_pass"),
@@ -935,6 +1543,11 @@ impl Studio3DPipeline {
             rpass.set_bind_group(0, &self.bind_group, &[]);
             for draw in &self.draws {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
+                    let tex_bg = draw
+                        .tex_slot
+                        .and_then(|s| self.scene_tex_bgs.get(s))
+                        .unwrap_or(&self.default_white_tex_bg);
+                    rpass.set_bind_group(1, tex_bg, &[]);
                     rpass.set_vertex_buffer(0, m.vb.slice(..));
                     rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
@@ -951,7 +1564,7 @@ impl Studio3DPipeline {
             }
         }
 
-        // 3. FXAA 3.11 Composite Pass directly onto target within clip_bounds (LoadOp::Load)
+        // 5. FXAA 3.11 + Soft Daylight Bloom + Vignette Composite onto target within clip_bounds
         {
             let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("qa_3d_fxaa_composite_pass"),
@@ -982,6 +1595,17 @@ impl Studio3DPipeline {
             cpass.draw(0..3, 0..1);
         }
     }
+}
+
+struct ViewportTargets {
+    gbuf_pos_view: wgpu::TextureView,
+    gbuf_norm_view: wgpu::TextureView,
+    gbuf_depth_view: wgpu::TextureView,
+    ssao_raw_view: wgpu::TextureView,
+    ssao_blur_view: wgpu::TextureView,
+    msaa_color_view: wgpu::TextureView,
+    msaa_depth_view: wgpu::TextureView,
+    resolve_color_view: wgpu::TextureView,
 }
 
 fn build_overlay_lines(scene: &Scene3D) -> Vec<LineVertex> {
