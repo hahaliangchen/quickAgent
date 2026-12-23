@@ -1,0 +1,9 @@
+export class WindowsArcadePackaging {
+  static tags = ["windows","packaging","libretro","arcade","fbneo","neogeo","portable-zip", "build-portable", "rom-naming", "smoke-test", "win11-share"];
+  static kind = "packaging-rule";
+  static domain = "code";
+  static anchors = ["crates/qa-plugin-nes/src/libretro.rs","desktop-iced/build.rs"];
+  static rules = ["Windows 便携包要玩街机必须随包带 cores/fbneo_libretro.dll（本机已验为 70 MB 的 PE32+ x86-64 正牌 Windows x64 DLL）；package-windows-iced.ps1 会自动把它打进便携 ZIP 的 cores/ 目录。","仓库跟踪 x64 Windows 和 Linux 的 FBNeo 核心及许可文件。其他本地核心、ROM 和 BIOS 不纳入版本库。","走 GitHub Actions 云端打包时缺少该 DLL 不会报错，FC/GBA 仍正常玩，但发给别人后需要自行把 fbneo_libretro.dll 放进解压后的 cores/ 目录。","《合金弹头 1/2/X/3》《拳皇 942000》《侍魂 24》等 NeoGeo 街机还需已验通的 1.9 MB 新版 neogeo.zip，放在 roms/neogeo/ 或用户目录下的 .quickagent/cores/system/neogeo.zip。","到 Windows 虚拟机或 GitHub Actions 拉代码打包前，先提交并推送本地改动；未提交的改动不会被远程构建带上。","用带撤销快照的复制工具同步这个 70 MB DLL 会失败（单文件超过 2 MiB 撤销快照上限），io.stat 也不跟随指向 Win11 共享文件夹的符号链接；同步大文件需换用不受该限制的复制方式。", "neogeo.zip 只对 NeoGeo 街机（合金弹头、拳皇、侍魂等）是必要依赖，不是所有街机的通用前提；普通街机核心只需要 cores/fbneo_libretro.dll。", "build-portable.ps1 提供一键打包便携包并做完整性校验的流程；打包后据此核对包内内容。", "本机实测 16 个 ROM 通过、20 项插件测试通过；这些是本机结果，换机器或换 ROM 需重测。", "街机 ROM 需使用正确的包名，已确认的正确命名包括 wofa.zip、captcommr1.zip。", "同步到 Windows 的共享目录实际路径为 /home/goodtime/Desktop/Win11共享文件夹。"];
+  static summary = "Windows 便携包要玩街机需自带 cores/fbneo_libretro.dll；neogeo.zip 仅 NeoGeo 街机需要，不是所有街机的必要依赖。Windows x64 打包默认随包附带已提交的 DLL 及许可声明。build-portable.ps1 提供一键打包与完整性校验流程。";
+  static provenance = [{"task_id":"task_9fa7a292cca0248695110733ac4c5792","turn":4,"seq":2137,"note":"复盘上一轮蓝图遗漏：补 build-portable.ps1 打包校验、ROM 命名、实测结果与 Win11 共享目录路径，并纠正 neogeo.zip 的适用范围。","updated_at":""}];
+}
