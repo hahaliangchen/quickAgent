@@ -221,9 +221,12 @@ pub fn path_for_c_libretro(path: &Path) -> String {
     let clean = strip_verbatim(path);
     #[cfg(windows)]
     {
-        let raw = clean.to_string_lossy().into_owned();
+        // FBNeo's Windows libretro core splits ROM directory/filename using native `\`
+        // (`PATH_DEFAULT_SLASH_C()`); passing POSIX `/` leaves its archive search path empty!
+        let native = PathBuf::from(clean.to_string_lossy().replace('/', "\\"));
+        let raw = native.to_string_lossy().into_owned();
         if !raw.is_ascii() {
-            if let Some(short) = windows_short_path_utf8(&clean) {
+            if let Some(short) = windows_short_path_utf8(&native) {
                 return short;
             }
         }
@@ -233,6 +236,83 @@ pub fn path_for_c_libretro(path: &Path) -> String {
     {
         clean.to_string_lossy().into_owned()
     }
+}
+
+/// Convert a filesystem path into a NUL-terminated `CString` suitable for C `fopen`-based
+/// `libretro` cores. On Windows, if 8.3 short paths are disabled on a non-system volume (e.g.
+/// `D:\街机\kof97.zip`), falls back to the active ANSI codepage (`CP_ACP`) via
+/// `WideCharToMultiByte` so MinGW/MSVCRT `fopen` opens Chinese paths cleanly.
+pub fn path_for_c_libretro_cstring(path: &Path) -> Result<CString> {
+    let s = path_for_c_libretro(path);
+    #[cfg(windows)]
+    if !s.is_ascii() {
+        if let Some(ansi) = windows_utf16_to_acp_bytes(Path::new(&s))
+            && let Ok(cs) = CString::new(ansi)
+        {
+            return Ok(cs);
+        }
+    }
+    CString::new(s).context("libretro 路径包含非法空字符")
+}
+
+#[cfg(windows)]
+fn windows_utf16_to_acp_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WideCharToMultiByte(
+            code_page: u32,
+            dw_flags: u32,
+            lp_wide_char_str: *const u16,
+            cch_wide_char: i32,
+            lp_multi_byte_str: *mut u8,
+            cb_multi_byte: i32,
+            lp_default_char: *const u8,
+            lp_used_default_char: *mut i32,
+        ) -> i32;
+    }
+
+    const CP_ACP: u32 = 0;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.len() > i32::MAX as usize {
+        return None;
+    }
+    let mut used_default: i32 = 0;
+    let needed = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &mut used_default,
+        )
+    };
+    if needed <= 0 || used_default != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    used_default = 0;
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            buf.as_mut_ptr(),
+            needed,
+            std::ptr::null(),
+            &mut used_default,
+        )
+    };
+    if written <= 0 || used_default != 0 {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(buf)
 }
 
 #[cfg(windows)]
@@ -807,7 +887,13 @@ unsafe extern "C" fn video_refresh_cb(
     height: c_uint,
     pitch: usize,
 ) {
-    if data.is_null() || width == 0 || height == 0 {
+    // `RETRO_HW_FRAME_BUFFER_VALID` is `(void*)-1`; ignore hardware-rendered sentinel & null dupe frames.
+    const RETRO_HW_FRAME_BUFFER_VALID: usize = usize::MAX;
+    if data.is_null()
+        || (data as usize) == RETRO_HW_FRAME_BUFFER_VALID
+        || width == 0
+        || height == 0
+    {
         return;
     }
     unsafe {
@@ -970,9 +1056,9 @@ impl LibretroCore {
         let _ = std::fs::create_dir_all(system_dir_path.join("fbneo"));
         let _ = std::fs::create_dir_all(&save_dir_path);
 
-        let system_dir = CString::new(path_for_c_libretro(&system_dir_path))
+        let system_dir = path_for_c_libretro_cstring(&system_dir_path)
             .context("invalid arcade system directory path")?;
-        let save_dir = CString::new(path_for_c_libretro(&save_dir_path))
+        let save_dir = path_for_c_libretro_cstring(&save_dir_path)
             .context("invalid arcade save directory path")?;
 
         let mut var_values = HashMap::new();
@@ -1065,8 +1151,7 @@ impl LibretroCore {
                 "FBNeo".to_owned()
             };
 
-            let rom_path_str = path_for_c_libretro(&clean_rom);
-            let c_rom_path = CString::new(rom_path_str.as_str())
+            let c_rom_path = path_for_c_libretro_cstring(&clean_rom)
                 .context("街机 ROM 路径包含非法空字符")?;
             let rom_bytes = if sys_info.need_fullpath {
                 Vec::new()

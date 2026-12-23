@@ -24,6 +24,8 @@ use crate::netplay::{
 #[derive(Debug, Clone)]
 enum GuestCmd {
     SendInput(u16),
+    TriggerMacro(String),
+    TapPress { mask: u16, frames: u32 },
     RequestSeat(u8),
 }
 
@@ -43,7 +45,27 @@ pub struct GuestRoomSnapshot {
     pub remote_paused: bool,
     pub rtt_ms: Option<u32>,
     pub last_error: Option<String>,
-    pub last_raw_frame: Option<(u32, u32, Vec<u8>)>,
+    pub last_raw_frame: Option<(u32, u32, Arc<Vec<u8>>)>,
+}
+
+impl GuestRoomSnapshot {
+    pub fn to_netplay_status(&self) -> NetplayStatus {
+        NetplayStatus {
+            mode: "guest".into(),
+            port: 0,
+            pin: self.pin.clone(),
+            max_players: self.max_players.clamp(1, 4),
+            host_seat: self.host_seat,
+            addresses: Vec::new(),
+            peers: self.peers.clone(),
+            target_addr: Some(self.target_addr.clone()),
+            connection_state: self.connection_state.clone(),
+            my_seat: self.my_seat,
+            my_peer_id: self.my_peer_id.clone(),
+            rtt_ms: self.rtt_ms,
+            last_error: self.last_error.clone(),
+        }
+    }
 }
 
 struct ActiveGuestSession {
@@ -83,24 +105,10 @@ impl NetplayGuestManager {
 
     pub fn netplay_status(&self) -> Option<NetplayStatus> {
         let snap = self.snapshot()?;
-        Some(NetplayStatus {
-            mode: "guest".into(),
-            port: 0,
-            pin: snap.pin,
-            max_players: snap.max_players.clamp(1, 4),
-            host_seat: snap.host_seat,
-            addresses: Vec::new(),
-            peers: snap.peers,
-            target_addr: Some(snap.target_addr),
-            connection_state: snap.connection_state,
-            my_seat: snap.my_seat,
-            my_peer_id: snap.my_peer_id,
-            rtt_ms: snap.rtt_ms,
-            last_error: snap.last_error,
-        })
+        Some(snap.to_netplay_status())
     }
 
-    pub fn last_raw_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn last_raw_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let guard = self.session.lock().ok()?;
         let active = guard.as_ref()?;
         active.state.lock().ok()?.last_raw_frame.clone()
@@ -112,6 +120,30 @@ impl NetplayGuestManager {
         };
         if let Some(active) = guard.as_ref() {
             let _ = active.cmd_tx.send(GuestCmd::SendInput(mask));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_macro(&self, name: &str) -> bool {
+        let Ok(guard) = self.session.lock() else {
+            return false;
+        };
+        if let Some(active) = guard.as_ref() {
+            let _ = active.cmd_tx.send(GuestCmd::TriggerMacro(name.to_owned()));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_press(&self, mask: u16, frames: u32) -> bool {
+        let Ok(guard) = self.session.lock() else {
+            return false;
+        };
+        if let Some(active) = guard.as_ref() {
+            let _ = active.cmd_tx.send(GuestCmd::TapPress { mask, frames });
             true
         } else {
             false
@@ -271,6 +303,18 @@ async fn run_guest_loop(
                                 break;
                             }
                         }
+                        Some(GuestCmd::TriggerMacro(name)) => {
+                            let txt = json!({ "type": "macro", "name": name }).to_string();
+                            if write.send(ClientWsMsg::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(GuestCmd::TapPress { mask, frames }) => {
+                            let txt = json!({ "type": "press", "mask": mask, "frames": frames }).to_string();
+                            if write.send(ClientWsMsg::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
                         Some(GuestCmd::RequestSeat(seat)) => {
                             let txt = json!({ "type": "set_seat", "seat": seat }).to_string();
                             if write.send(ClientWsMsg::Text(txt.into())).await.is_err() {
@@ -325,10 +369,11 @@ fn handle_guest_binary(
     match kind {
         PKT_VIDEO_RGB24_DEFLATE => {
             if let Ok((_seq, w, h, rgba)) = decode_video_packet(bytes) {
+                let shared = Arc::new(rgba);
                 if let Ok(mut g) = state.lock() {
-                    g.last_raw_frame = Some((w, h, rgba.clone()));
+                    g.last_raw_frame = Some((w, h, shared.clone()));
                 }
-                console.publish_guest_remote_frame(w, h, rgba);
+                console.publish_guest_remote_frame(w, h, shared);
             }
         }
         PKT_AUDIO_PCM16 => {

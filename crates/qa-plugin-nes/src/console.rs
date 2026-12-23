@@ -135,12 +135,12 @@ struct ConsoleInner {
     /// Multi-source input map: `(player 1..=4, source_id) -> button_mask`.
     pad_sources: HashMap<(u8, String), u16>,
     timed_presses: Vec<TimedPress>,
-    /// Frame-exact macro playback queue for P1: `(button_mask, allow_live_dpad)`.
-    p1_macro_queue: VecDeque<(u16, bool)>,
+    /// Frame-exact macro playback queues for 1P~4P: `(button_mask, allow_live_dpad)`.
+    macro_queues: [VecDeque<(u16, bool)>; 4],
     /// Active read-only RAM state-machine combo for Double Dragon II (adapts to walk/stairs/knockdown).
     dd2_smart_combo: Option<Dd2SmartCombo>,
-    /// Tracks P1's last horizontal facing direction (`true` = right, `false` = left) for auto-facing combos.
-    p1_facing_right: bool,
+    /// Tracks each player's (`1P..=4P`) last horizontal facing direction (`true` = right, `false` = left).
+    seat_facing_right: [bool; 4],
     save_slots: [Option<Vec<u8>>; SAVE_SLOT_COUNT],
     save_root: Option<PathBuf>,
     library_dir: Option<String>,
@@ -193,9 +193,9 @@ impl ConsoleInner {
             frame_count: 0,
             pad_sources: HashMap::new(),
             timed_presses: Vec::new(),
-            p1_macro_queue: VecDeque::new(),
+            macro_queues: std::array::from_fn(|_| VecDeque::new()),
             dd2_smart_combo: None,
-            p1_facing_right: true,
+            seat_facing_right: [true; 4],
             save_slots: [None, None, None, None],
             library_dir: lib_cfg.dir,
             gba_library_dir: lib_cfg.gba_dir,
@@ -245,9 +245,11 @@ impl ConsoleInner {
         self.paused = false;
         self.frame_count = 0;
         self.timed_presses.clear();
-        self.p1_macro_queue.clear();
+        for q in &mut self.macro_queues {
+            q.clear();
+        }
         self.dd2_smart_combo = None;
-        self.p1_facing_right = true;
+        self.seat_facing_right = [true; 4];
         self.save_slots = [None, None, None, None];
         self.save_store = None;
         self.battery_backed = false;
@@ -272,8 +274,9 @@ impl ConsoleInner {
                 mask |= tp.mask;
             }
         }
-        if player == 1
-            && let Some(&(macro_mask, allow_dpad)) = self.p1_macro_queue.front()
+        let idx = player.saturating_sub(1) as usize;
+        if idx < 4
+            && let Some(&(macro_mask, allow_dpad)) = self.macro_queues[idx].front()
         {
             if allow_dpad {
                 let dpad_bits = NesButton::Up.mask()
@@ -336,7 +339,9 @@ impl ConsoleInner {
                     tp.frames_left = tp.frames_left.saturating_sub(1);
                 }
                 self.timed_presses.retain(|tp| tp.frames_left > 0);
-                let _ = self.p1_macro_queue.pop_front();
+                for q in &mut self.macro_queues {
+                    let _ = q.pop_front();
+                }
                 let _ = self.poll_dd2_smart_combo(true);
 
                 let captured_audio = if capture_audio {
@@ -411,13 +416,15 @@ impl ConsoleInner {
                         let ram_facing =
                             detect_p1_facing_right_from_ram(&rom_name, arcade.system_ram_readonly());
                         if let Some(facing) = ram_facing {
-                            self.p1_facing_right = facing;
+                            self.seat_facing_right[0] = facing;
                         }
                         for tp in &mut self.timed_presses {
                             tp.frames_left = tp.frames_left.saturating_sub(1);
                         }
                         self.timed_presses.retain(|tp| tp.frames_left > 0);
-                        let _ = self.p1_macro_queue.pop_front();
+                        for q in &mut self.macro_queues {
+                            let _ = q.pop_front();
+                        }
                         self.frame_count = self.frame_count.wrapping_add(1);
                         Some((w, h, out, captured_audio))
                     }
@@ -486,7 +493,7 @@ impl ConsoleInner {
             } else {
                 Some(missing_fbneo_core_guide())
             },
-            p1_facing_right: self.p1_facing_right,
+            p1_facing_right: self.seat_facing_right[0],
         }
     }
 }
@@ -753,13 +760,12 @@ impl NesConsole {
     }
 
     /// Apply the guest's local video filter (including xBRZ 4x) to a decoded native frame from the host.
-    pub fn publish_guest_remote_frame(&self, width: u32, height: u32, rgba: Vec<u8>) {
+    pub fn publish_guest_remote_frame(&self, width: u32, height: u32, raw_shared: Arc<Vec<u8>>) {
         let filter = self
             .inner
             .lock()
             .map(|g| g.filter)
             .unwrap_or(DisplayFilter::Pixellate);
-        let raw_shared = Arc::new(rgba);
         if let Ok(mut raw_slot) = self.latest_raw_frame.write() {
             *raw_slot = (width, height, raw_shared.clone());
         }
@@ -789,7 +795,10 @@ impl NesConsole {
     }
 
     pub fn snapshot(&self) -> NesSnapshot {
-        let mut snap = self.inner.lock().expect("nes lock").snapshot();
+        let (mut snap, seat_facing) = {
+            let g = self.inner.lock().expect("nes lock");
+            (g.snapshot(), g.seat_facing_right)
+        };
         if let Some(guest) = self.netplay_guest.snapshot() {
             snap.loaded = guest.remote_loaded || guest.last_raw_frame.is_some();
             if !guest.remote_system.is_empty() {
@@ -819,9 +828,12 @@ impl NesConsole {
             };
             snap.frame_width = fw;
             snap.frame_height = fh;
-            snap.netplay = self.netplay_guest.netplay_status().unwrap_or_default();
+            snap.netplay = guest.to_netplay_status();
         } else {
             let np = self.netplay_host.status(&snap.system);
+            if np.mode == "host" && (1..=4).contains(&np.host_seat) {
+                snap.p1_facing_right = seat_facing[(np.host_seat - 1) as usize];
+            }
             let mut r1 = snap.remote_p1_count;
             let mut r2 = snap.remote_p2_count;
             for peer in &np.peers {
@@ -1231,9 +1243,11 @@ impl NesConsole {
         g.paused = false;
         g.frame_count = 0;
         g.timed_presses.clear();
-        g.p1_macro_queue.clear();
+        for q in &mut g.macro_queues {
+            q.clear();
+        }
         g.dd2_smart_combo = None;
-        g.p1_facing_right = true;
+        g.seat_facing_right = [true; 4];
         g.save_slots = loaded_slots;
         g.save_store = save_store;
         g.battery_backed = battery_backed;
@@ -1310,14 +1324,12 @@ impl NesConsole {
     pub fn set_remote_pad_source(&self, player: u8, source: &str, mask: u16) {
         let p = player.clamp(1, 4);
         let mut g = self.inner.lock().expect("nes lock");
-        if p == 1 {
-            let left = (mask & NesButton::Left.mask()) != 0;
-            let right = (mask & NesButton::Right.mask()) != 0;
-            if right && !left {
-                g.p1_facing_right = true;
-            } else if left && !right {
-                g.p1_facing_right = false;
-            }
+        let left = (mask & NesButton::Left.mask()) != 0;
+        let right = (mask & NesButton::Right.mask()) != 0;
+        if right && !left {
+            g.seat_facing_right[(p - 1) as usize] = true;
+        } else if left && !right {
+            g.seat_facing_right[(p - 1) as usize] = false;
         }
         g.pad_sources.insert((p, source.to_owned()), mask);
         g.sync_joypads();
@@ -1329,38 +1341,65 @@ impl NesConsole {
         g.sync_joypads();
     }
 
-    /// Enqueue a frame-exact P1 special-move macro calibrated at 60 Hz (auto-tracks P1 facing direction,
-    /// including read-only 68000 RAM X-coord auto-mirroring on Arcade KOF).
+    /// Enqueue a frame-exact special-move macro for the local caller's active seat
+    /// (forwards over WebSocket when acting as a netplay guest, routes to `host_seat` when hosting,
+    /// and targets 1P in solo mode).
     pub fn trigger_macro(&self, name: &str) -> Result<NesSnapshot> {
+        if self.netplay_guest.is_guest() {
+            let _ = self.netplay_guest.send_macro(name);
+            return Ok(self.snapshot());
+        }
+        let seat = if self.netplay_host.is_hosting() {
+            self.netplay_host.host_seat()
+        } else {
+            1
+        };
+        if !(1..=4).contains(&seat) {
+            return Ok(self.snapshot());
+        }
+        self.trigger_macro_for_seat(seat, name)
+    }
+
+    /// Enqueue a frame-exact special-move macro directly onto `seat` (`1..=4`) on the local console.
+    pub fn trigger_macro_for_seat(&self, seat: u8, name: &str) -> Result<NesSnapshot> {
+        let seat = seat.clamp(1, 4);
+        let idx = (seat - 1) as usize;
         let mut g = self.inner.lock().expect("nes lock");
         if !g.loaded {
             bail!("请先载入卡带");
         }
         if g.system == ConsoleSystem::Arcade {
-            let rom_name = g.rom_name.clone();
-            if let Some(ref mut arcade) = g.arcade
-                && let Some(ram_facing) =
-                    detect_p1_facing_right_from_ram(&rom_name, arcade.system_ram_readonly())
-            {
-                g.p1_facing_right = ram_facing;
+            if seat == 1 {
+                let rom_name = g.rom_name.clone();
+                if let Some(ref mut arcade) = g.arcade
+                    && let Some(ram_facing) =
+                        detect_p1_facing_right_from_ram(&rom_name, arcade.system_ram_readonly())
+                {
+                    g.seat_facing_right[0] = ram_facing;
+                }
             }
-            let seq = build_arcade_macro_queue(name, g.p1_facing_right)?;
-            g.p1_macro_queue.clear();
-            g.dd2_smart_combo = None;
+            let seq = build_arcade_macro_queue(name, g.seat_facing_right[idx])?;
+            g.macro_queues[idx].clear();
+            if seat == 1 {
+                g.dd2_smart_combo = None;
+            }
             for step in seq {
-                g.p1_macro_queue.push_back(step);
+                g.macro_queues[idx].push_back(step);
             }
             drop(g);
             return Ok(self.snapshot());
         }
-        g.p1_macro_queue.clear();
-        g.dd2_smart_combo = None;
-        let use_dd2_ram = g.system == ConsoleSystem::Nes && is_double_dragon_ii_name(&g.rom_name);
-        match build_fc_macro_plan(name, use_dd2_ram, g.p1_facing_right)? {
+        g.macro_queues[idx].clear();
+        if seat == 1 {
+            g.dd2_smart_combo = None;
+        }
+        let use_dd2_ram =
+            seat == 1 && g.system == ConsoleSystem::Nes && is_double_dragon_ii_name(&g.rom_name);
+        match build_fc_macro_plan(name, use_dd2_ram, g.seat_facing_right[idx])? {
             FcMacroPlan::Smart(combo) => g.dd2_smart_combo = Some(combo),
             FcMacroPlan::Queue(steps) => {
                 for step in steps {
-                    g.p1_macro_queue.push_back(step);
+                    g.macro_queues[idx].push_back(step);
                 }
             }
         }
@@ -1409,6 +1448,24 @@ impl NesConsole {
     }
 
     pub fn press_for_frames(&self, player: u8, mask: u16, frames: u32) -> Result<NesSnapshot> {
+        if player == 1 {
+            if self.netplay_guest.is_guest() {
+                let _ = self.netplay_guest.send_press(mask, frames.clamp(1, 240));
+                return Ok(self.snapshot());
+            }
+            if self.netplay_host.is_hosting() {
+                let seat = self.netplay_host.host_seat();
+                if !(1..=4).contains(&seat) {
+                    return Ok(self.snapshot());
+                }
+                return self.press_for_seat_frames(seat, mask, frames);
+            }
+        }
+        self.press_for_seat_frames(player, mask, frames)
+    }
+
+    /// Direct seat-indexed (`1..=4`) timed button press (used by local resolved seats and WS peers).
+    pub fn press_for_seat_frames(&self, player: u8, mask: u16, frames: u32) -> Result<NesSnapshot> {
         let p = player.clamp(1, 4);
         let mut g = self.inner.lock().expect("nes lock");
         if !g.loaded {
@@ -1491,7 +1548,7 @@ impl NesConsole {
             }
             "set_options" => {
                 let is_guest = self.netplay_guest.is_guest();
-                let mut rerender_frame: Option<(DisplayFilter, u32, u32, Vec<u8>)> = None;
+                let mut rerender_frame: Option<(DisplayFilter, u32, u32, Arc<Vec<u8>>)> = None;
                 {
                     let mut g = self.inner.lock().expect("nes lock");
                     if let Some(m) = args["muted"].as_bool() {
@@ -1536,7 +1593,7 @@ impl NesConsole {
                                 }),
                             };
                             if let Some((w, h, fb)) = raw {
-                                rerender_frame = Some((effective, w, h, fb));
+                                rerender_frame = Some((effective, w, h, Arc::new(fb)));
                             }
                         }
                         g.notice = Some(match effective {
@@ -1555,7 +1612,7 @@ impl NesConsole {
                     if is_guest {
                         self.publish_guest_remote_frame(w, h, fb);
                     } else {
-                        self.publish_filtered_frame(flt, w, h, fb);
+                        self.publish_filtered_frame(flt, w, h, fb.as_ref().clone());
                     }
                 }
                 Ok(serde_json::to_value(self.snapshot())?)
@@ -1604,68 +1661,74 @@ impl NesConsole {
                 } else {
                     format!("已保存到即时存档槽位 {}", slot + 1)
                 });
-                Ok(serde_json::to_value(g.snapshot())?)
+                drop(g);
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "load_state" => {
                 let slot = args["slot"].as_u64().unwrap_or(0) as usize;
                 if slot >= SAVE_SLOT_COUNT {
                     bail!("存档槽位必须在 0..{}", SAVE_SLOT_COUNT);
                 }
-                let mut g = self.inner.lock().expect("nes lock");
-                if !g.loaded {
-                    bail!("尚未插入卡带，无法读档");
-                }
-                if g.save_slots[slot].is_none()
-                    && let Some(ref store) = g.save_store
-                {
-                    g.save_slots[slot] = store.load_slot(slot);
-                }
-                let Some(data) = g.save_slots[slot].clone() else {
-                    bail!("存档槽位 {} 为空", slot + 1);
-                };
-                let (w, h, fb) = match g.system {
-                    ConsoleSystem::Nes => {
-                        if let Err(primary_err) = g.deck.load_state(&mut Cursor::new(&data)) {
-                            g.deck
-                                .deserialize_state(&data)
-                                .map_err(|_| anyhow!("即时读档失败：{primary_err}"))?;
+                let (filter, w, h, fb) = {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    if !g.loaded {
+                        bail!("尚未插入卡带，无法读档");
+                    }
+                    if g.save_slots[slot].is_none()
+                        && let Some(ref store) = g.save_store
+                    {
+                        g.save_slots[slot] = store.load_slot(slot);
+                    }
+                    let Some(data) = g.save_slots[slot].clone() else {
+                        bail!("存档槽位 {} 为空", slot + 1);
+                    };
+                    let (w, h, fb) = match g.system {
+                        ConsoleSystem::Nes => {
+                            if let Err(primary_err) = g.deck.load_state(&mut Cursor::new(&data)) {
+                                g.deck
+                                    .deserialize_state(&data)
+                                    .map_err(|_| anyhow!("即时读档失败：{primary_err}"))?;
+                            }
+                            g.flush_sram_if_dirty();
+                            (NES_WIDTH, NES_HEIGHT, g.deck.frame_buffer().to_vec())
                         }
-                        g.flush_sram_if_dirty();
-                        (NES_WIDTH, NES_HEIGHT, g.deck.frame_buffer().to_vec())
-                    }
-                    ConsoleSystem::Gba => {
-                        let gba = g
-                            .gba
-                            .as_mut()
-                            .ok_or_else(|| anyhow!("GBA 核心未就绪"))?;
-                        let fb = gba.load_state(&data)?;
-                        (GBA_WIDTH, GBA_HEIGHT, fb)
-                    }
-                    ConsoleSystem::Arcade => {
-                        let arc = g
-                            .arcade
-                            .as_mut()
-                            .ok_or_else(|| anyhow!("街机核心未就绪"))?;
-                        arc.load_state(&data)?
-                    }
+                        ConsoleSystem::Gba => {
+                            let gba = g
+                                .gba
+                                .as_mut()
+                                .ok_or_else(|| anyhow!("GBA 核心未就绪"))?;
+                            let fb = gba.load_state(&data)?;
+                            (GBA_WIDTH, GBA_HEIGHT, fb)
+                        }
+                        ConsoleSystem::Arcade => {
+                            let arc = g
+                                .arcade
+                                .as_mut()
+                                .ok_or_else(|| anyhow!("街机核心未就绪"))?;
+                            arc.load_state(&data)?
+                        }
+                    };
+                    g.notice = Some(format!("已读取即时存档槽位 {}", slot + 1));
+                    (g.filter, w, h, fb)
                 };
                 let expected = (w as usize) * (h as usize) * 4;
                 if fb.len() >= expected {
-                    self.publish_filtered_frame(g.filter, w, h, fb);
+                    self.publish_filtered_frame(filter, w, h, fb);
                 }
-                g.notice = Some(format!("已读取即时存档槽位 {}", slot + 1));
-                Ok(serde_json::to_value(g.snapshot())?)
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "flush_sram" => {
-                let mut g = self.inner.lock().expect("nes lock");
-                if !g.loaded {
-                    bail!("尚未插入卡带");
+                {
+                    let mut g = self.inner.lock().expect("nes lock");
+                    if !g.loaded {
+                        bail!("尚未插入卡带");
+                    }
+                    let saved = g.flush_sram_if_dirty();
+                    if saved {
+                        g.notice = Some("已保存卡带电池存档".into());
+                    }
                 }
-                let saved = g.flush_sram_if_dirty();
-                if saved {
-                    g.notice = Some("已保存卡带电池存档".into());
-                }
-                Ok(serde_json::to_value(g.snapshot())?)
+                Ok(serde_json::to_value(self.snapshot())?)
             }
             "macro" => {
                 let name = args["name"]

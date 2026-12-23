@@ -947,6 +947,10 @@ fn live_fbneo_core_smoke_test_when_rom_provided() {
         non_black > 500,
         "expected visible arcade pixels from FBNeo ({w}x{h}), got only {non_black}"
     );
+    if let Ok(out_png) = std::env::var("QUICKAGENT_LIVE_ARCADE_OUT_PNG") {
+        let png = console.render_frame_png().expect("encode arcade PNG");
+        std::fs::write(&out_png, &png).expect("write arcade PNG");
+    }
 
     // Test Coin macro (`arcade_coin`) runs cleanly through RetroPad Select
     let _ = console
@@ -970,11 +974,6 @@ fn live_fbneo_core_smoke_test_when_rom_provided() {
         .expect("enable xbrz4x on arcade");
     let (_, xw, xh, _) = console.latest_frame_rgba();
     assert_eq!((xw, xh), (w * 4, h * 4));
-
-    if let Ok(out_png) = std::env::var("QUICKAGENT_LIVE_ARCADE_OUT_PNG") {
-        let png = console.render_frame_png().expect("encode arcade PNG");
-        std::fs::write(&out_png, &png).expect("write arcade PNG");
-    }
     let _ = console.unload();
 }
 
@@ -996,9 +995,14 @@ fn streaming_rom_hash_matches_in_memory_key_and_failed_arcade_load_cleans_state(
     let store_b = RomSaveStore::from_path(&tmp.join("saves"), &big_file).unwrap();
     assert_eq!(store_a.dir(), store_b.dir());
 
-    // 2. Verbatim prefix stripping for C libretro paths
+    // 2. Verbatim prefix stripping & native separator normalization for C libretro paths
     let cleaned = path_for_c_libretro(Path::new(r"\\?\D:\arcade\kof97.zip"));
     assert!(!cleaned.starts_with(r"\\?\"));
+    #[cfg(windows)]
+    {
+        let win_slash = path_for_c_libretro(Path::new("D:/arcade/dino.zip"));
+        assert_eq!(win_slash, r"D:\arcade\dino.zip");
+    }
 
     // 3. Failed arcade load after a running FC game must NEVER leave a half-zombie state
     let fake_rom = tmp.join("kof97.zip");
@@ -1020,5 +1024,109 @@ fn streaming_rom_hash_matches_in_memory_key_and_failed_arcade_load_cleans_state(
     assert!(after.rom_path.is_none());
     assert!(!after.is_demo);
 
+    // 4. `path_for_c_libretro_cstring` produces valid CStrings for ASCII, verbatim, and CJK paths
+    use crate::libretro::path_for_c_libretro_cstring;
+    let c_ascii = path_for_c_libretro_cstring(Path::new(r"\\?\D:\arcade\kof97.zip")).unwrap();
+    assert!(!c_ascii.to_bytes().is_empty());
+    let c_cjk = path_for_c_libretro_cstring(Path::new("D:/街机游戏/kof97.zip")).unwrap();
+    assert!(!c_cjk.to_bytes().is_empty());
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn netplay_save_load_preserves_host_room_and_routes_macros_and_taps_by_seat() {
+    use std::time::Duration;
+
+    let host = NesConsole::new_headless_for_test();
+    let _ = host.load_demo().unwrap();
+    let _ = host.step_frames_sync(4).unwrap();
+
+    let started = host
+        .apply_action(json!({ "action": "netplay_start", "port": 0, "pin": "2468" }))
+        .expect("start host room");
+    let port = started["netplay"]["port"].as_u64().unwrap() as u16;
+    let addr = format!("127.0.0.1:{port}");
+
+    // Connect guest -> auto-assigned 2P
+    let guest = NesConsole::new_headless_for_test();
+    let _ = guest
+        .apply_action(json!({ "action": "netplay_join", "addr": addr, "pin": "2468", "name": "访客2P" }))
+        .expect("guest join");
+    let mut connected = false;
+    for _ in 0..80 {
+        if guest.snapshot().netplay.connection_state == "connected" {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(connected, "guest failed to connect");
+    assert_eq!(guest.snapshot().netplay.my_seat, 2);
+
+    // 1. Host save_state / load_state / flush_sram MUST preserve netplay.mode == "host" and peers!
+    let saved = host
+        .apply_action(json!({ "action": "save_state", "slot": 0 }))
+        .expect("host save_state");
+    assert_eq!(saved["netplay"]["mode"], "host");
+    assert_eq!(saved["netplay"]["port"], port);
+    assert_eq!(saved["netplay"]["peers"].as_array().map(Vec::len), Some(1));
+
+    let loaded = host
+        .apply_action(json!({ "action": "load_state", "slot": 0 }))
+        .expect("host load_state");
+    assert_eq!(loaded["netplay"]["mode"], "host");
+    assert_eq!(loaded["netplay"]["port"], port);
+    assert_eq!(loaded["netplay"]["peers"].as_array().map(Vec::len), Some(1));
+
+    let flushed = host
+        .apply_action(json!({ "action": "flush_sram" }))
+        .expect("host flush_sram");
+    assert_eq!(flushed["netplay"]["mode"], "host");
+
+    // 2. Guest triggers macro ("hurricane" -> starts with A|B) -> must route to Host 2P, NOT fail!
+    let ab = NesButton::A.mask() | NesButton::B.mask();
+    let _ = guest
+        .apply_action(json!({ "action": "macro", "name": "hurricane" }))
+        .expect("guest trigger_macro");
+    let mut guest_macro_hit = false;
+    for _ in 0..60 {
+        let s = host.snapshot();
+        if (s.p2_mask & ab) == ab && (s.p1_mask & ab) == 0 {
+            guest_macro_hit = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(guest_macro_hit, "guest macro must route to host 2P mask: {:?}", host.snapshot());
+
+    // Step through macro so 2P clears, then verify Guest timed tap (`press`) routes to Host 2P
+    let _ = host.step_frames_sync(40).unwrap();
+    let _ = guest
+        .apply_action(json!({ "action": "press", "player": 1, "mask": NesButton::Start.mask(), "frames": 8 }))
+        .expect("guest press");
+    let mut guest_tap_hit = false;
+    for _ in 0..60 {
+        let s = host.snapshot();
+        if (s.p2_mask & NesButton::Start.mask()) != 0 {
+            guest_tap_hit = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(guest_tap_hit, "guest tap press must route to host 2P: {:?}", host.snapshot());
+    let _ = host.step_frames_sync(12).unwrap();
+
+    // 3. Host swaps to 2P (guest becomes 1P) -> Host macro must now target 2P, NOT hijack 1P!
+    let _ = host
+        .apply_action(json!({ "action": "netplay_assign_seat", "target": "host", "seat": 2 }))
+        .expect("host swap to 2P");
+    let host_snap = host
+        .trigger_macro("hurricane")
+        .expect("host trigger_macro after swap");
+    assert_eq!(host_snap.p2_mask & ab, ab, "host on 2P should emit macro on p2_mask");
+    assert_eq!(host_snap.p1_mask & ab, 0, "host on 2P must not hijack p1_mask");
+
+    let _ = guest.apply_action(json!({ "action": "netplay_leave" })).unwrap();
+    let _ = host.apply_action(json!({ "action": "netplay_stop" })).unwrap();
 }

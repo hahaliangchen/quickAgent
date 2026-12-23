@@ -158,16 +158,37 @@ impl QuickAgentApp {
             NesMessage::ToggleEasyCombo => {
                 self.state.nes_studio.easy_combo_mode = !self.state.nes_studio.easy_combo_mode;
                 let kb = &self.state.nes_studio.keybinds;
+                let k1 = crate::state::NesKeyBindings::short_label(&kb.combo_hurricane);
+                let k2 = crate::state::NesKeyBindings::short_label(&kb.combo_knee);
+                let k3 = crate::state::NesKeyBindings::short_label(&kb.combo_uppercut);
+                let k4 = crate::state::NesKeyBindings::short_label(&kb.combo_jump);
+                let snap = &self.state.nes_studio.snapshot;
                 let msg = if self.state.nes_studio.easy_combo_mode {
-                    format!(
-                        "已开启简易绝招：{}=旋风脚 · {}=大点炮(飞膝) · {}=升龙拳 · {}=跳",
-                        crate::state::NesKeyBindings::short_label(&kb.combo_hurricane),
-                        crate::state::NesKeyBindings::short_label(&kb.combo_knee),
-                        crate::state::NesKeyBindings::short_label(&kb.combo_uppercut),
-                        crate::state::NesKeyBindings::short_label(&kb.combo_jump),
-                    )
+                    if snap.loaded && snap.system == "arcade" {
+                        let lower = snap.rom_name.to_ascii_lowercase();
+                        let rn = &snap.rom_name;
+                        if lower.contains("kof") || lower.contains("kf2k") || rn.contains("拳皇") {
+                            format!("已开启一键必杀：{k1}=八稚女 · {k2}=大蛇薙 · {k3}=葵花三段 · {k4}=ABC爆气")
+                        } else if lower.contains("kov")
+                            || lower.contains("orleg")
+                            || lower.contains("dino")
+                            || lower.contains("wof")
+                            || lower.contains("captcomm")
+                            || lower.contains("knights")
+                            || rn.contains("三国战纪")
+                            || rn.contains("恐龙快打")
+                            || rn.contains("名将")
+                            || rn.contains("吞食天地")
+                        {
+                            format!("已开启一键必杀：{k1}=A+B保险 · {k2}=跑攻 · {k3}=切道具 · {k4}=用道具")
+                        } else {
+                            format!("已开启一键必杀：{k1}=波动拳 · {k2}=升龙拳 · {k3}=A+B保险 · {k4}=投币")
+                        }
+                    } else {
+                        format!("已开启简易绝招：{k1}=旋风脚 · {k2}=大点炮(飞膝) · {k3}=升龙拳 · {k4}=跳")
+                    }
                 } else {
-                    "已关闭简易绝招（P 恢复暂停键）".into()
+                    "已关闭一键必杀（P 恢复暂停键）".into()
                 };
                 self.notify_toast(msg, false)
             }
@@ -613,10 +634,16 @@ impl QuickAgentApp {
                 self.run_nes_action(json!({ "action": "unload" }))
             }
             NesMessage::TogglePause => {
+                if self.state.nes_studio.snapshot.netplay.mode == "guest" {
+                    return self.notify_toast("联机访客模式下由房主控制暂停", false);
+                }
                 self.state.nes_auto_paused_on_leave = false;
                 self.run_nes_action(json!({ "action": "toggle_pause" }))
             }
             NesMessage::Reset { hard } => {
+                if self.state.nes_studio.snapshot.netplay.mode == "guest" {
+                    return self.notify_toast("联机访客模式下由房主控制复位", false);
+                }
                 self.run_nes_action(json!({ "action": "reset", "hard": hard }))
             }
             NesMessage::ToggleMute => {
@@ -643,6 +670,9 @@ impl QuickAgentApp {
                 self.run_nes_action(json!({ "action": "set_options", "filter": next }))
             }
             NesMessage::CycleSpeed => {
+                if self.state.nes_studio.snapshot.netplay.mode == "guest" {
+                    return self.notify_toast("联机访客模式下由房主控制运行倍速", false);
+                }
                 let cur = self.state.nes_studio.snapshot.speed;
                 let next = if cur < 1.25 {
                     1.5
@@ -654,6 +684,9 @@ impl QuickAgentApp {
                 self.run_nes_action(json!({ "action": "set_options", "speed": next }))
             }
             NesMessage::SaveSlot(slot) => {
+                if self.state.nes_studio.snapshot.netplay.mode == "guest" {
+                    return self.notify_toast("联机访客模式下由房主保存/读取即时存档", false);
+                }
                 let save_task = self.run_nes_action(json!({ "action": "save_state", "slot": slot }));
                 if !self.state.nes_studio.library_roms.is_empty() {
                     let lib_task = self.update_nes(NesMessage::RefreshLibrary);
@@ -662,6 +695,9 @@ impl QuickAgentApp {
                 save_task
             }
             NesMessage::LoadSlot(slot) => {
+                if self.state.nes_studio.snapshot.netplay.mode == "guest" {
+                    return self.notify_toast("联机访客模式下由房主保存/读取即时存档", false);
+                }
                 self.run_nes_action(json!({ "action": "load_state", "slot": slot }))
             }
             NesMessage::KeyInput {

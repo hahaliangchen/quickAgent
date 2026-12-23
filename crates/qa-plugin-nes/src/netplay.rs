@@ -41,6 +41,8 @@ use crate::pad_html::MOBILE_PAD_HTML;
 
 pub const PKT_VIDEO_RGB24_DEFLATE: u8 = 0x01;
 pub const PKT_AUDIO_PCM16: u8 = 0x02;
+/// Hard cap on simultaneous connected peers (players + spectators) per isolated host room.
+pub const MAX_NETPLAY_PEERS: usize = 16;
 
 static NEXT_PEER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -686,6 +688,9 @@ impl NetplayRoomManager {
         let system = console.current_system_name();
         let mut guard = self.state.lock().expect("netplay room lock");
         let room = guard.as_mut()?;
+        if room.peers.len() >= MAX_NETPLAY_PEERS {
+            return None;
+        }
         let max_p = room
             .max_players_override
             .unwrap_or_else(|| default_max_players_for_system(&system))
@@ -847,6 +852,9 @@ async fn ws_isolated_netplay(
     let pin = q.get("pin").map(String::as_str);
     if !state.manager.verify_pin(pin) {
         return (StatusCode::FORBIDDEN, "房间 PIN 码错误或房间已关闭").into_response();
+    }
+    if state.manager.peer_count() >= MAX_NETPLAY_PEERS {
+        return (StatusCode::SERVICE_UNAVAILABLE, "联机房间人数已满（最多 16 人）").into_response();
     }
     let ws = match ws {
         Ok(ws) => ws,
@@ -1013,6 +1021,22 @@ async fn handle_isolated_ws_peer(
                                     );
                                 }
                             }
+                        }
+                    }
+                    Some("macro") => {
+                        let seat = state.manager.current_peer_seat(&peer_id);
+                        if (1..=4).contains(&seat)
+                            && let Some(name) = val["name"].as_str()
+                        {
+                            let _ = state.console.trigger_macro_for_seat(seat, name);
+                        }
+                    }
+                    Some("press") => {
+                        let seat = state.manager.current_peer_seat(&peer_id);
+                        if (1..=4).contains(&seat) {
+                            let mask = val["mask"].as_u64().unwrap_or(0) as u16;
+                            let frames = val["frames"].as_u64().unwrap_or(10).clamp(1, 30) as u32;
+                            let _ = state.console.press_for_seat_frames(seat, mask, frames);
                         }
                     }
                     Some("input") | None => {

@@ -348,8 +348,7 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
         )
     };
 
-    let topbar = container(
-        row![
+    let mut topbar_row = row![
             studio_back_button(p, Message::Nes(NesMessage::Exit)),
             material_studio_icon("nes", 22.0),
             text("复古游戏机")
@@ -396,7 +395,14 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                 p,
                 Message::Nes(NesMessage::ToggleLibraryDrawer),
             ),
-            pill(
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    if !is_guest {
+        topbar_row = topbar_row
+            .push(pill(
                 if snap.paused {
                     if st.easy_combo_mode && !is_gba {
                         "继续"
@@ -411,33 +417,42 @@ pub fn view_nes_studio<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messa
                 snap.paused,
                 p,
                 Message::Nes(NesMessage::TogglePause),
-            ),
-            pill("复位", false, p, Message::Nes(NesMessage::Reset { hard: false })),
-            pill(
-                filter_label,
-                filter_active,
+            ))
+            .push(pill(
+                "复位",
+                false,
                 p,
-                Message::Nes(NesMessage::ToggleFilter),
-            ),
-            pill(
-                speed_label,
-                (snap.speed - 1.0).abs() > 0.05,
-                p,
-                Message::Nes(NesMessage::CycleSpeed),
-            ),
-            pill(
-                if snap.muted { "已静音 (M)" } else { "声音开 (M)" },
-                !snap.muted,
-                p,
-                Message::Nes(NesMessage::ToggleMute),
-            ),
-            netplay_top_btn,
-            cinema_btn,
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
+                Message::Nes(NesMessage::Reset { hard: false }),
+            ));
+    }
+
+    topbar_row = topbar_row.push(pill(
+        filter_label,
+        filter_active,
+        p,
+        Message::Nes(NesMessage::ToggleFilter),
+    ));
+
+    if !is_guest {
+        topbar_row = topbar_row.push(pill(
+            speed_label,
+            (snap.speed - 1.0).abs() > 0.05,
+            p,
+            Message::Nes(NesMessage::CycleSpeed),
+        ));
+    }
+
+    topbar_row = topbar_row
+        .push(pill(
+            if snap.muted { "已静音 (M)" } else { "声音开 (M)" },
+            !snap.muted,
+            p,
+            Message::Nes(NesMessage::ToggleMute),
+        ))
+        .push(netplay_top_btn)
+        .push(cinema_btn);
+
+    let topbar = container(topbar_row)
     .height(Length::Fixed(56.0))
     .width(Length::Fill)
     .padding(Padding::from([0, 18]))
