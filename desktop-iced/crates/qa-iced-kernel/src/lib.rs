@@ -5,6 +5,7 @@ use anyhow::Result;
 use std::sync::OnceLock;
 
 pub(crate) use qa_iced_core::theme;
+pub use quickagent_bridge::studio3d::Request as Studio3DRequest;
 
 static RESTART_CMD_HOOK: OnceLock<fn(&mut std::process::Command)> = OnceLock::new();
 

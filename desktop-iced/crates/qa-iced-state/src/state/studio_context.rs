@@ -949,14 +949,14 @@ fn studio3d_context(st: &crate::state::Studio3DState) -> StudioContextTag {
     let sel = st
         .scene
         .selected_node()
-        .map(|n| format!("选中「{}」", n.name))
+        .map(|n| format!("选中 {} 个，活动物体「{}」", st.scene.selected_ids().count(), n.name))
         .unwrap_or_else(|| "未选中物体".into());
     StudioContextTag {
-        id: format!("studio3d:rev{}:sel{:?}", st.scene.revision, st.scene.selected_id),
+        id: format!("studio3d:rev{}:sel{:?}", st.edit_revision, st.scene.selected_id),
         badge: "建模工厂".into(),
         detail: format!("{} · {} 对象", st.scene.title, vis),
         prompt_text: format!(
-            "当前处于纯 Rust WGPU 建模工厂，场景「{}」（着色模式：{}，可见对象 {} 个，{} 顶点 / {} 三角面，{}）。支持 .glb / .obj 资产导入导出与实时 PBR 光影编辑。",
+            "当前处于纯 Rust WGPU 建模工厂，场景「{}」（着色模式：{}，可见对象 {} 个，{} 顶点 / {} 三角面，{}）。编辑前用 studio3d.get_scene 读取当前选择和版本，再用 studio3d.edit 批量修改，勿重建场景。用 studio3d.measure 量尺寸与净距，用 studio3d.capture_viewport 查看实际渲染图。用 studio3d.save_project / open_project 保存或打开工作区根目录的 .q3d 工程，不要擅自覆盖文件或丢弃修改。",
             st.scene.title,
             st.scene.shading.label(),
             vis,

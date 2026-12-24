@@ -1,17 +1,20 @@
 //! Elm update controller for the standalone Pure-Rust WGPU 3D Studio (`ActiveDock::Studio3D`).
 
+mod capture;
+mod project;
+use quickagent_bridge::studio3d::{CAPTURE, Reply};
 use std::path::Path;
 
 use iced::Task;
 use qa_3d_core::{
-    Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl,
-    import_glb_scene_assets, import_obj_meshes, workstation_lab_scene,
+    Edit, Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl,
+    import_glb_scene_assets, import_obj_meshes,
 };
 use qa_3d_renderer::{EXPORT_SAMPLES, Offscreen3DRenderer, render_scene_offscreen_rgba};
 
 use crate::QuickAgentApp;
 use crate::kernel::{pick_local_file_dialog_with_filter, strip_verbatim_prefix};
-use crate::state::{ActiveDock, Message, Studio3DMessage};
+use crate::state::{ActiveDock, Message, Studio3DMessage, ViewportTool};
 
 const OFFSCREEN_W: u32 = 960;
 const OFFSCREEN_H: u32 = 540;
@@ -26,7 +29,7 @@ impl QuickAgentApp {
         {
             return;
         }
-        match render_scene_offscreen_rgba(&self.state.studio3d.scene, OFFSCREEN_W, OFFSCREEN_H) {
+        match render_scene_offscreen_rgba(&self.state.studio3d.viewport_scene(), OFFSCREEN_W, OFFSCREEN_H) {
             Ok(rgba) => {
                 self.state.studio3d.offscreen_frame = Some(iced::widget::image::Handle::from_rgba(
                     OFFSCREEN_W,
@@ -45,6 +48,7 @@ impl QuickAgentApp {
     pub(super) fn update_studio3d(&mut self, msg: Studio3DMessage) -> Task<Message> {
         let mut task = Task::none();
         match msg {
+            Studio3DMessage::Project(action) => return self.handle_project(action),
             Studio3DMessage::Enter => {
                 self.state.active_dock = ActiveDock::Studio3D;
                 self.state.last_office_dock = Some(ActiveDock::Studio3D);
@@ -58,33 +62,133 @@ impl QuickAgentApp {
             }
             Studio3DMessage::LoadPreset(key) => {
                 self.state.studio3d.env_request = self.state.studio3d.env_request.wrapping_add(1);
+                let previous_revision = self.state.studio3d.scene.revision;
                 self.state.studio3d.push_undo();
                 if key == "default_cube" {
                     self.state.studio3d.scene = default_cube_scene();
                     self.state.studio3d.active_preset = "default_cube".into();
                     self.state.studio3d.notice = Some("已载入默认立方体场景".into());
                 } else {
-                    self.state.studio3d.scene = workstation_lab_scene();
+                    self.state.studio3d.scene = crate::state::Studio3DState::workstation();
                     self.state.studio3d.active_preset = "workstation".into();
                     self.state.studio3d.notice = Some("已载入「工位实验室 · 原木日光」基准场景".into());
                 }
+                self.state.studio3d.scene.revision = previous_revision.wrapping_add(1);
+                self.state.studio3d.collapsed.clear();
+                self.state.studio3d.initial_camera = None;
                 self.state.studio3d.error = None;
             }
+            Studio3DMessage::ExtendSelection(extend) => {
+                self.state.studio3d.extend_selection = extend;
+                return Task::none();
+            }
+            Studio3DMessage::SetGizmo(channel) => {
+                let st = &mut self.state.studio3d;
+                st.gizmo = channel;
+                st.scene.show_gizmo = true;
+                if st.tool == ViewportTool::BoxSelect { st.tool = ViewportTool::Orbit; }
+            }
+            Studio3DMessage::CurvePoint(i)=>{
+                self.state.studio3d.curve_point=i;
+                self.state.studio3d.modifier_input=None;
+                return Task::none();
+            }
+            Studio3DMessage::ProfilePoint(i)=>{
+                self.state.studio3d.profile_point=i;
+                self.state.studio3d.modifier_input=None;
+                return Task::none();
+            }
+            Studio3DMessage::CutPercent(value) => {
+                self.state.studio3d.cut_percent = value;
+                return Task::none();
+            }
+            Studio3DMessage::MeshStep(value) => {
+                self.state.studio3d.mesh_step = value;
+                return Task::none();
+            }
+            Studio3DMessage::PreviewDrag(revision, command) => {
+                let st = &mut self.state.studio3d;
+                if let Err(error) = st.preview_transform(revision, command) {
+                    st.preview.clear();
+                    st.mesh_drag = None;
+                    st.error = Some(error.to_string());
+                }
+            }
+            Studio3DMessage::FinishDrag(revision, command) => {
+                let st = &mut self.state.studio3d;
+                st.preview.clear();
+                st.mesh_drag = None;
+                st.extend_selection = false;
+                if let Some(command) = command.filter(|_| st.edit_revision == revision) {
+                    if let Err(error) = st.edit(&[command]) {
+                        st.error = Some(format!("{error:#}"));
+                    } else {
+                        st.error = None;
+                        st.notice = None;
+                    }
+                }
+            }
+            Studio3DMessage::ModifierInput(input) => {
+                self.state.studio3d.modifier_input = input;
+                self.state.studio3d.error = None;
+                return Task::none();
+            }
+            Studio3DMessage::InvalidModifierInput => {
+                self.state.studio3d.error = Some("请检查修改器数值，数量、分段和级别必须是正整数".into());
+                return Task::none();
+            }
+            Studio3DMessage::NumberChanged(channel, axis, value) => {
+                let st = &mut self.state.studio3d;
+                st.numeric = Some((channel, axis, value));
+                st.error = None;
+                return Task::none();
+            }
+            Studio3DMessage::NumberSubmit(channel, axis) => {
+                let st = &mut self.state.studio3d;
+                if let Err(error) = st.commit_number(channel, axis) {
+                    st.error = Some(format!("{error:#}"));
+                    return Task::none();
+                }
+                st.error = None;
+            }
+            Studio3DMessage::SetTool(tool) => {
+                self.state.studio3d.tool = tool;
+            }
+            Studio3DMessage::SetPreviewQuality(quality) => {
+                self.state.studio3d.preview_quality = quality;
+            }
             Studio3DMessage::OrbitDelta { dx, dy } => {
-                self.state.studio3d.scene.camera.orbit(dx, dy);
+                self.state.studio3d.navigation_camera().orbit(dx, dy);
             }
-            Studio3DMessage::PanDelta { dx, dy } => {
-                self.state.studio3d.scene.camera.pan(dx, dy);
+            Studio3DMessage::PanDelta { dx, dy, height } => {
+                self.state.studio3d.navigation_camera().pan_viewport(dx, dy, height);
             }
-            Studio3DMessage::ZoomDelta(lines) => {
-                self.state.studio3d.scene.camera.zoom(lines);
+            Studio3DMessage::ZoomAt { lines, norm_x, norm_y, aspect } => {
+                self.state.studio3d.navigation_camera().zoom_at(lines, norm_x, norm_y, aspect);
+            }
+            Studio3DMessage::FocusSelected(aspect) => {
+                let st = &mut self.state.studio3d;
+                if let Some(bounds) = st.scene.selection_bounds() {
+                    st.navigation_camera().frame_bounds(bounds, aspect);
+                } else {
+                    st.notice = Some("请先选中一个可见物体".into());
+                }
+            }
+            Studio3DMessage::InitialView => {
+                let st = &mut self.state.studio3d;
+                if let Some(camera) = st.initial_camera {
+                    st.scene.camera = camera;
+                }
             }
             Studio3DMessage::PickAt { norm_x, norm_y, aspect } => {
                 let hit = self.state.studio3d.scene.pick_node(norm_x, norm_y, aspect);
-                self.state.studio3d.scene.selected_id = hit;
-                if let Some(node) = self.state.studio3d.scene.selected_node() {
-                    self.state.studio3d.notice = Some(format!("已选中「{}」", node.name));
-                }
+                let select = match (hit, self.state.studio3d.extend_selection) {
+                    (Some(id), true) => Edit::ToggleSelect { id },
+                    (Some(id), false) => Edit::Select { id },
+                    (None, true) => return Task::none(),
+                    (None, false) => Edit::Deselect {},
+                };
+                return self.update_studio3d(Studio3DMessage::Edit(select));
             }
             Studio3DMessage::SetShading(mode) => {
                 self.state.studio3d.scene.shading = mode;
@@ -97,11 +201,12 @@ impl QuickAgentApp {
                 self.state.studio3d.scene.show_gizmo = !self.state.studio3d.scene.show_gizmo;
             }
             Studio3DMessage::ToggleProjection => {
-                let cam = &mut self.state.studio3d.scene.camera;
+                let cam = self.state.studio3d.navigation_camera();
                 cam.orthographic = !cam.orthographic;
             }
             Studio3DMessage::CameraPreset(preset) => {
-                let cam = &mut self.state.studio3d.scene.camera;
+                let is_cube = self.state.studio3d.active_preset == "default_cube";
+                let cam = self.state.studio3d.navigation_camera();
                 match preset.as_str() {
                     "top" => {
                         cam.yaw_deg = 0.0;
@@ -119,7 +224,9 @@ impl QuickAgentApp {
                         cam.distance = 3.2;
                     }
                     _ => {
-                        if self.state.studio3d.active_preset == "default_cube" {
+                        cam.orthographic = false;
+                        cam.fov_y_deg = if is_cube { 38.0 } else { 36.0 };
+                        if is_cube {
                             cam.target = [0.0, 0.35, 0.0];
                             cam.yaw_deg = -38.0;
                             cam.pitch_deg = 24.0;
@@ -133,125 +240,103 @@ impl QuickAgentApp {
                     }
                 }
             }
+            Studio3DMessage::ToggleBranch(id) => {
+                let branches = &mut self.state.studio3d.collapsed;
+                if !branches.remove(&id) { branches.insert(id); }
+                return Task::none();
+            }
+            Studio3DMessage::RenameDraft(name) => {
+                self.state.studio3d.rename_draft = Some(name);
+                return Task::none();
+            }
             Studio3DMessage::ToggleOutliner => {
                 self.state.studio3d.show_outliner = !self.state.studio3d.show_outliner;
             }
             Studio3DMessage::ToggleInspector => {
                 self.state.studio3d.show_inspector = !self.state.studio3d.show_inspector;
             }
-            Studio3DMessage::AddPrimitive(kind) => {
-                self.state.studio3d.push_undo();
-                let id = self.state.studio3d.scene.add_primitive(kind);
-                if self.state.studio3d.active_preset == "workstation"
-                    && let Some(n) = self.state.studio3d.scene.nodes.iter_mut().find(|n| n.id == id)
-                {
-                    // Place neatly on top of the oak desk so it's immediately visible
-                    n.transform.position = [0.0, 0.92, -0.34];
-                    n.transform.scale = [0.42, 0.42, 0.42];
+            Studio3DMessage::CancelGeometry=>{
+                let st=&mut self.state.studio3d;
+                st.geometry_token=st.geometry_token.wrapping_add(1);
+                st.geometry_pending=false;
+                st.notice=Some("已取消几何更新".into());
+                return Task::none();
+            }
+            Studio3DMessage::GeometryReady{token,revision,result}=>{
+                let st=&mut self.state.studio3d;
+                if st.geometry_token!=token || !st.geometry_pending{return Task::none();}
+                st.geometry_pending=false;
+                st.notice=None;
+                match std::sync::Arc::unwrap_or_clone(result).and_then(|s|st.publish_geometry(revision,s).map_err(|e|e.to_string())){
+                    Ok(())=>st.error=None,
+                    Err(e)=>{st.error=Some(e);return Task::none();}
                 }
-                let name = self
-                    .state
-                    .studio3d
-                    .scene
-                    .selected_node()
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| "几何体".into());
-                self.state.studio3d.notice = Some(format!("已添加「{name}」"));
             }
-            Studio3DMessage::SelectNode(id) => {
-                self.state.studio3d.scene.selected_id = id;
-            }
-            Studio3DMessage::ToggleNodeVisible(id) => {
-                self.state.studio3d.push_undo();
-                if let Some(n) = self.state.studio3d.scene.nodes.iter_mut().find(|n| n.id == id) {
-                    n.visible = !n.visible;
-                }
-                self.state.studio3d.scene.bump_revision();
-            }
-            Studio3DMessage::DuplicateSelected => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if self.state.studio3d.scene.duplicate_selected().is_some()
-                        && let Some(n) = self.state.studio3d.scene.selected_node()
-                    {
-                        self.state.studio3d.notice = Some(format!("已复制「{}」", n.name));
+            Studio3DMessage::Edit(command) => {
+                let st = &mut self.state.studio3d;
+                if st.background_edit(&command){
+                    if st.geometry_pending{
+                        st.error=Some("请等待几何更新完成，或先取消".into());return Task::none();
                     }
+                    st.geometry_token=st.geometry_token.wrapping_add(1);
+                    let token=st.geometry_token;
+                    st.geometry_pending=true;
+                    let revision=st.edit_revision;
+                    let mut draft=st.scene.clone();
+                    let workstation=st.active_preset=="workstation";
+                    st.notice=Some("正在后台计算几何…".into());
+                    st.error=None;
+                    return Task::perform(async move {
+                        tokio::task::spawn_blocking(move ||{
+                            command.apply_to_draft(&mut draft,workstation).map(|_|draft).map_err(|e|format!("{e:#}"))
+                        }).await.map_err(|e|e.to_string()).and_then(|r|r)
+                    },move |result|Message::Studio3D(Studio3DMessage::GeometryReady{token,revision,result:std::sync::Arc::new(result)}));
                 }
-            }
-            Studio3DMessage::DeleteSelected => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    self.state.studio3d.scene.delete_selected();
-                    self.state.studio3d.notice = Some("已删除选中对象（可撤销）".into());
+                if let Err(error) = st.edit(std::slice::from_ref(&command)) {
+                    st.error = Some(format!("{error:#}"));
+                    return Task::none();
                 }
-            }
-            Studio3DMessage::NudgePos { axis, delta } => {
-                if (axis as usize) < 3 && self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.transform.position[axis as usize] += delta;
+                st.error = None;
+                st.notice = match command {
+                    Edit::ApplyModifiers {} => Some("已应用修改器，可通过撤销恢复参数".into()),
+                    Edit::Group {} => Some("已成组，选中组合可整体变换".into()),
+                    Edit::Ungroup {} => Some("已解组，子对象保留世界位置".into()),
+                    Edit::SetParent { .. } => Some("已设父级，选中父级可整体变换".into()),
+                    Edit::ClearParent {} => Some("已移至场景根层级".into()),
+                    Edit::Undo {} => Some("已撤销上一步操作".into()),
+                    Edit::Redo {} => Some("已重做操作".into()),
+                    Edit::Delete {} => Some("已删除选中对象（可撤销）".into()),
+                    Edit::Select { .. } | Edit::Add { .. } | Edit::Duplicate {} => {
+                        st.scene.selected_node().map(|n| format!("已选中「{}」", n.name))
                     }
-                }
+                    _ => None,
+                };
             }
-            Studio3DMessage::NudgeRot { axis, delta } => {
-                if (axis as usize) < 3 && self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.transform.rotation_deg[axis as usize] =
-                            (n.transform.rotation_deg[axis as usize] + delta) % 360.0;
-                    }
+            Studio3DMessage::Agent(request) => {
+                if let Some((task, name, args, reply)) = request.claim_project() {
+                    return self.project_request(task, name, args, reply);
                 }
-            }
-            Studio3DMessage::ScaleUniform(factor) => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        for s in &mut n.transform.scale {
-                            *s = (*s * factor).clamp(0.05, 20.0);
-                        }
+                let mut changed = false;
+                request.respond(|task, name, args| {
+                    let active = self.state.active_task_id.as_deref() == Some(task);
+                    let side = self.state.code_chat.open && self.state.code_chat.task_id.as_deref() == Some(task);
+                    anyhow::ensure!(active || side, "3D request is not from the current desktop conversation");
+                    let st = &mut self.state.studio3d;
+                    if name == CAPTURE {
+                        let snapshot = capture::Snapshot::new(st, args)?;
+                        return Ok(Reply::Capture(Box::new(move || snapshot.render())));
                     }
+                    let revision = st.edit_revision;
+                    let result = st.agent_tool(name, args)?;
+                    changed = revision != st.edit_revision;
+                    Ok(Reply::Data(result))
+                });
+                if !changed {
+                    return Task::none();
                 }
-            }
-            Studio3DMessage::ResetTransform => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.transform.rotation_deg = [0.0, 0.0, 0.0];
-                        n.transform.scale = [1.0, 1.0, 1.0];
-                    }
-                }
-            }
-            Studio3DMessage::SetMaterialColor(col) => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.material.base_color = col;
-                    }
-                }
-            }
-            Studio3DMessage::SetMaterialMetallic(v) => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.material.metallic = v.clamp(0.0, 1.0);
-                    }
-                }
-            }
-            Studio3DMessage::SetMaterialRoughness(v) => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.material.roughness = v.clamp(0.06, 1.0);
-                    }
-                }
-            }
-            Studio3DMessage::SetMaterialTex(tex) => {
-                if self.state.studio3d.scene.selected_id.is_some() {
-                    self.state.studio3d.push_undo();
-                    if let Some(n) = self.state.studio3d.scene.selected_node_mut() {
-                        n.material.tex = tex;
-                    }
-                }
+                self.state.active_dock = ActiveDock::Studio3D;
+                self.state.last_office_dock = Some(ActiveDock::Studio3D);
+                self.state.studio_home_slot = None;
             }
             Studio3DMessage::PickEnvironment => {
                 let state = &mut self.state.studio3d;
@@ -299,54 +384,6 @@ impl QuickAgentApp {
                 state.scene.environment = None;
                 state.scene.environment_yaw = 0.0;
                 state.notice = Some("已恢复默认环境光".into());
-            }
-            Studio3DMessage::RotateEnvironment(degrees) => {
-                let state = &mut self.state.studio3d;
-                state.push_undo();
-                state.scene.environment_yaw = (state.scene.environment_yaw + degrees).rem_euclid(360.0);
-            }
-            Studio3DMessage::SetRectLight(light) => {
-                self.state.studio3d.push_undo();
-                self.state.studio3d.scene.rect_light = light;
-            }
-            Studio3DMessage::SetReflection(v) => {
-                self.state.studio3d.push_undo();
-                self.state.studio3d.scene.reflection_strength = v.clamp(0.0, 1.0);
-            }
-            Studio3DMessage::SetBounce(v) => {
-                self.state.studio3d.push_undo();
-                self.state.studio3d.scene.bounce_strength = v.clamp(0.0, 2.0);
-            }
-            Studio3DMessage::SetSunIntensity(v) => {
-                if let Some(sun) = self.state.studio3d.scene.lights.first_mut() {
-                    sun.intensity = v.clamp(0.0, 5.0);
-                }
-            }
-            Studio3DMessage::SetSunDiameter(v) => {
-                self.state.studio3d.scene.sun_diameter_deg = v.clamp(0.0, 12.0);
-            }
-            Studio3DMessage::RotateSun(delta_deg) => {
-                if let Some(sun) = self.state.studio3d.scene.lights.first_mut() {
-                    let rad = delta_deg.to_radians();
-                    let (s, c) = rad.sin_cos();
-                    let x = sun.position_or_dir[0];
-                    let z = sun.position_or_dir[2];
-                    sun.position_or_dir[0] = x * c - z * s;
-                    sun.position_or_dir[2] = x * s + z * c;
-                }
-            }
-            Studio3DMessage::SetAmbientIntensity(v) => {
-                self.state.studio3d.scene.ambient_intensity = v.clamp(0.0, 1.5);
-            }
-            Studio3DMessage::Undo => {
-                if self.state.studio3d.undo() {
-                    self.state.studio3d.notice = Some("已撤销上一步操作".into());
-                }
-            }
-            Studio3DMessage::Redo => {
-                if self.state.studio3d.redo() {
-                    self.state.studio3d.notice = Some("已重做操作".into());
-                }
             }
             Studio3DMessage::ImportAssetPick => {
                 return Task::perform(
@@ -401,7 +438,7 @@ impl QuickAgentApp {
                                 );
                                 last_id = Some(id);
                             }
-                            self.state.studio3d.scene.selected_id = last_id;
+                            self.state.studio3d.scene.select_one(last_id);
                             self.state.studio3d.current_file_path = Some(clean.replace('\\', "/"));
                             let msg = if tex_count > 0 {
                                 format!("成功导入 {count} 个 3D 网格（含 {tex_count} 张 PBR 纹理）")
@@ -429,7 +466,7 @@ impl QuickAgentApp {
                     "quickagent-workstation-3d"
                 };
                 let out = dir.join(format!("{slug}.glb"));
-                match export_scene_glb(&self.state.studio3d.scene, &out) {
+                match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_glb(&s, &out)) {
                     Ok(saved) => {
                         let msg = format!("已导出 GLB 模型：{saved}");
                         self.state.studio3d.notice = Some(msg.clone());
@@ -447,7 +484,7 @@ impl QuickAgentApp {
                 let dir = self.state.effective_download_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let out = dir.join("quickagent-scene-3d.obj");
-                match export_scene_obj_mtl(&self.state.studio3d.scene, &out) {
+                match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_obj_mtl(&s, &out)) {
                     Ok((obj_p, _)) => {
                         let msg = format!("已导出 OBJ/MTL：{obj_p}");
                         self.state.studio3d.notice = Some(msg.clone());
@@ -460,6 +497,36 @@ impl QuickAgentApp {
                         task = self.notify_toast(msg, true);
                     }
                 }
+            }
+            Studio3DMessage::ViewportAspect(aspect) => {
+                self.state.studio3d.viewport_aspect = aspect;
+                return Task::none();
+            }
+            Studio3DMessage::Capture { multi, selection_only } => {
+                let dir = self.state.effective_download_dir();
+                let st = &mut self.state.studio3d;
+                if st.exporting_png { return Task::none(); }
+                let mode = if multi { "multiview" } else { "current" };
+                let args = serde_json::json!({"mode":mode,"selection_only":selection_only});
+                let snapshot = match capture::Snapshot::new(st,args) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        st.error = Some(error.to_string());
+                        return Task::none();
+                    }
+                };
+                st.exporting_png = true;
+                st.error = None;
+                let label = if multi { "四视图（当前、正面、右侧、顶部）" } else { "视口快照" };
+                return Task::perform(async move {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                        let (_, bytes) = snapshot.render()?;
+                        std::fs::create_dir_all(&dir)?;
+                        let path = dir.join(format!("studio3d-{mode}-{}.png",uuid::Uuid::new_v4()));
+                        std::fs::write(&path, bytes)?;
+                        Ok(path)
+                    }).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|format!("{e:#}")))
+                }, move |r| Message::Studio3D(Studio3DMessage::PngFinished(label.into(),r)));
             }
             Studio3DMessage::ExportPng => {
                 if self.state.studio3d.exporting_png {
@@ -474,6 +541,7 @@ impl QuickAgentApp {
                     async move {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
+                            let scene = scene.export_geometry()?;
                             let out = dir.join("quickagent-3d-render.png");
                             let (w, h) = (1600, 900);
                             // A private renderer keeps the software preview mutex free.
@@ -487,15 +555,16 @@ impl QuickAgentApp {
                         .map_err(|e| e.to_string())
                         .and_then(|r| r.map_err(|e| format!("{e:#}")))
                     },
-                    |r| Message::Studio3D(Studio3DMessage::PngFinished(r)),
+                    |r| Message::Studio3D(Studio3DMessage::PngFinished(
+                        format!("1600×900 渲染图（{EXPORT_SAMPLES} 次采样）"), r)),
                 );
             }
-            Studio3DMessage::PngFinished(result) => {
+            Studio3DMessage::PngFinished(label, result) => {
                 self.state.studio3d.exporting_png = false;
                 return match result {
                     Ok(out) => {
                         let saved = strip_verbatim_prefix(&out.to_string_lossy()).replace('\\', "/");
-                        let msg = format!("已导出 1600×900 渲染图（{EXPORT_SAMPLES} 次采样）：{saved}");
+                        let msg = format!("已导出{label}：{saved}");
                         self.state.studio3d.notice = Some(msg.clone());
                         self.state.studio3d.error = None;
                         self.notify_toast_with_dir(msg, out.parent().unwrap_or(Path::new(".")).to_owned())
@@ -596,19 +665,18 @@ mod tests {
         );
 
         let before = app.state.studio3d.scene.nodes.len();
-        let _ = app.update(Message::Studio3D(Studio3DMessage::AddPrimitive(
-            PrimitiveKind::Torus,
-        )));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
+            kind: PrimitiveKind::Torus,
+        })));
         assert_eq!(app.state.studio3d.scene.nodes.len(), before + 1);
         let sel_id = app.state.studio3d.scene.selected_id.expect("new torus selected");
 
-        let _ = app.update(Message::Studio3D(Studio3DMessage::NudgePos {
-            axis: 0,
-            delta: 0.25,
-        }));
-        let _ = app.update(Message::Studio3D(Studio3DMessage::SetMaterialTex(
-            ProceduralTex::WoodOak,
-        )));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Translate {
+            delta: [0.25, 0.0, 0.0],
+        })));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::SetTexture {
+            texture: ProceduralTex::WoodOak,
+        })));
         let node = app
             .state
             .studio3d
@@ -621,13 +689,13 @@ mod tests {
         assert_eq!(node.material.tex, ProceduralTex::WoodOak);
 
         // Undo material + undo position + undo add primitive
-        let _ = app.update(Message::Studio3D(Studio3DMessage::Undo));
-        let _ = app.update(Message::Studio3D(Studio3DMessage::Undo));
-        let _ = app.update(Message::Studio3D(Studio3DMessage::Undo));
+        for _ in 0..3 {
+            let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Undo {})));
+        }
         assert_eq!(app.state.studio3d.scene.nodes.len(), before);
 
         // Redo brings torus back
-        let _ = app.update(Message::Studio3D(Studio3DMessage::Redo));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Redo {})));
         assert_eq!(app.state.studio3d.scene.nodes.len(), before + 1);
 
         // Switch shading mode & verify running_office_apps lists Studio3D

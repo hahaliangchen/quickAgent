@@ -741,6 +741,10 @@ impl QuickAgentApp {
             ) => self.update_settings(msg),
         };
         let new_dock = self.state.active_dock;
+        if prev_dock == ActiveDock::Studio3D && new_dock != ActiveDock::Studio3D {
+            self.state.studio3d.clear_transients();
+            self.state.studio3d.extend_selection = false;
+        }
         if new_dock.is_office_studio_app() {
             self.state.last_office_dock = Some(new_dock);
         }

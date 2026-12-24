@@ -701,12 +701,14 @@ impl AppRuntime {
                 }
             }
             "studio3d" => {
-                if self.studio3d.current_file_path.is_some()
+                if self.studio3d.project.path.is_some()
+                    || self.studio3d.current_file_path.is_some()
                     || !self.studio3d.undo_stack.is_empty()
                     || is_last
                 {
                     Some(basename_or(
-                        self.studio3d.current_file_path.as_deref(),
+                        self.studio3d.project.path.as_ref().and_then(|p| p.to_str())
+                            .or(self.studio3d.current_file_path.as_deref()),
                         &self.studio3d.scene.title,
                     ))
                 } else {

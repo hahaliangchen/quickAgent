@@ -243,7 +243,13 @@ impl QuickAgentApp {
             design_studio: DesignStudioState::default(),
             medical_studio: MedicalStudioState::default(),
             nes_studio: NesStudioState::default(),
-            studio3d: Studio3DState::default(),
+            studio3d: {
+                let mut st = Studio3DState::default();
+                if load_prefs {
+                    st.project.previous = project::recovery_files(&desktop_data_dir().join("studio3d-recovery"));
+                }
+                st
+            },
             last_office_dock: None,
             nes_auto_paused_on_leave: false,
             external_studio_context: None,
@@ -793,6 +799,19 @@ impl QuickAgentApp {
         let mem_ticker = time::every(Duration::from_secs(10)).map(|_| Message::MemoryTick);
 
         let mut subscriptions = vec![win_and_keys, ticker, mem_ticker];
+        if self.state.client.as_ref().is_some_and(|c| c.is_embedded()) {
+            // No polling or mirrored document: hand each RPC to the ordinary Elm update loop.
+            subscriptions.push(Subscription::run(|| {
+                iced::futures::stream::unfold(quickagent_bridge::studio3d::listen(), |mut rx| async move {
+                    let request = rx.recv().await?;
+                    Some((Message::Studio3D(Studio3DMessage::Agent(request)), rx))
+                })
+            }));
+        }
+        if self.persist_ui_prefs && self.state.studio3d.needs_backup() {
+            subscriptions.push(time::every(Duration::from_secs(30))
+                .map(|_| Message::Studio3D(Studio3DMessage::Project(ProjectAction::Autosave))));
+        }
         subscriptions.extend(self.local_file_subscriptions());
         if self.state.active_dock == ActiveDock::Home
             && (self.state.editor_overview || self.state.right_open)

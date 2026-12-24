@@ -1,0 +1,1040 @@
+//! The desktop owns the live scene. Never mirror it in the agent or replay UI events.
+use super::{Studio3DSnapshot, Studio3DState};
+use anyhow::{Context, Result, ensure};
+use qa_3d_core::Edit;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const MAX_COMMANDS: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditRequest {
+    expected_revision: u64,
+    commands: Vec<Edit>,
+}
+
+impl Studio3DState {
+    /// Preview is separate from the committed scene used by API reads, history and export.
+    pub fn preview_transform(&mut self, revision: u64, command: Edit) -> Result<()> {
+        ensure!(
+            revision == self.edit_revision,
+            "selection changed during drag"
+        );
+        if let Edit::MoveElements { delta } = command {
+            ensure!(self.scene.mesh_edit.is_some(), "mesh edit ended");
+            self.mesh_drag = Some(delta);
+            return Ok(());
+        }
+        self.preview = self.scene.transform_selection(&command)?;
+        Ok(())
+    }
+
+    pub fn viewport_scene(&self) -> qa_3d_core::Scene3D {
+        let mut scene = self.scene.clone();
+        // Handles are drawn by the interactive canvas, not the old depth-tested world lines.
+        scene.show_gizmo = false;
+        if !self.preview.is_empty() {
+            for node in &mut scene.nodes {
+                if let Some(t) = self.preview.get(&node.id) {
+                    node.transform = *t;
+                }
+            }
+        }
+        scene
+    }
+
+    fn selection_changed(&mut self, object_changed: bool) {
+        let old = self.stamp();
+        self.clear_transients();
+        self.edit_revision += 1;
+        // The element selection is session-only. Protect it from stale requests,
+        // but don't prompt to save an otherwise unchanged Q3D document.
+        if !object_changed {
+            if self.project.clean == Some(old) {
+                self.project.clean = Some(self.stamp());
+            }
+            if self.project.backed_up == Some(old) {
+                self.project.backed_up = Some(self.stamp());
+            }
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        !self.preview.is_empty() || self.mesh_drag.is_some()
+    }
+    pub fn clear_transients(&mut self) {
+        self.preview.clear();
+        self.mesh_drag = None;
+        self.numeric = None;
+        self.rename_draft = None;
+        self.modifier_input = None;
+    }
+
+    pub fn commit_number(
+        &mut self,
+        channel: qa_3d_core::Channel,
+        axis: qa_3d_core::Axis,
+    ) -> Result<()> {
+        let Some((c, a, text)) = &self.numeric else {
+            return Ok(());
+        };
+        if (*c, *a) != (channel, axis) {
+            return Ok(());
+        }
+        let value: f32 = text.trim().parse().context("请输入有效数字")?;
+        ensure!(value.is_finite(), "请输入有限数值");
+        self.edit(&[Edit::SetAxis {
+            channel,
+            axis,
+            value,
+        }])
+    }
+    /// Keep the UI responsive when dense sources or multiple CSG links are active.
+    pub fn background_edit(&self, cmd: &Edit) -> bool {
+        use Edit::*;
+        if cmd.selection_only() || matches!(cmd, Undo {} | Redo {}) {
+            return false;
+        }
+        let dense = self.scene.selected_node().is_some_and(|n| {
+            n.mesh.triangle_count() > 5000 || n.base_mesh().triangle_count() > 5000
+        });
+        let csg = self
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| n.model.boolean.is_some())
+            .count();
+        match cmd {
+            SetBoolean { .. } => true,
+            AddCurve { curve } | UpdateCurve { curve } => {
+                curve.points.len() > 32 || curve.sides > 64 || curve.tolerance < 0.0001 || dense
+            }
+            AddModifier { modifier } | UpdateModifier { modifier, .. } => {
+                dense
+                    || matches!(
+                        modifier,
+                        qa_3d_core::Modifier::CatmullClark { levels: 3, .. }
+                    )
+            }
+            Polygonize {}
+            | BevelEdges { .. }
+            | SetCrease { .. }
+            | SetModifierEnabled { .. }
+            | MoveModifier { .. }
+            | RemoveModifier { .. }
+            | LoopCut { .. } => dense,
+            _ => csg > 1 || (dense && csg > 0),
+        }
+    }
+    pub fn publish_geometry(
+        &mut self,
+        revision: u64,
+        mut draft: qa_3d_core::Scene3D,
+    ) -> Result<()> {
+        ensure!(
+            revision == self.edit_revision && !self.dragging(),
+            "场景已改变，已丢弃旧的建模结果"
+        );
+        draft.camera = self.scene.camera;
+        draft.shading = self.scene.shading;
+        draft.show_grid = self.scene.show_grid;
+        draft.show_gizmo = self.scene.show_gizmo;
+        self.publish_edit(draft);
+        Ok(())
+    }
+    /// A batch has a single undo boundary. A failed command cannot consume IDs,
+    /// change selection, discard redo history or advance either revision.
+    pub fn edit(&mut self, commands: &[Edit]) -> Result<()> {
+        ensure!(
+            (1..=MAX_COMMANDS).contains(&commands.len()),
+            "expected 1..=256 commands"
+        );
+        match commands {
+            [Edit::Undo {}] => {
+                ensure!(self.undo(), "nothing to undo");
+                return Ok(());
+            }
+            [Edit::Redo {}] => {
+                ensure!(self.redo(), "nothing to redo");
+                return Ok(());
+            }
+            [cmd] if cmd.selection_only() => {
+                let old: Vec<_> = self.scene.selected_ids().collect();
+                let editing = self.scene.mesh_edit.is_some();
+                cmd.clone().apply_to_draft(&mut self.scene, false)?;
+                let objects = !old.into_iter().eq(self.scene.selected_ids());
+                if objects || editing || self.scene.mesh_edit.is_some() {
+                    self.selection_changed(objects);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut draft = self.scene.clone();
+        let workstation = self.active_preset == "workstation";
+        for (index, command) in commands.iter().enumerate() {
+            command
+                .clone()
+                .apply_to_draft(&mut draft, workstation)
+                .with_context(|| format!("command {} failed", index + 1))?;
+        }
+        if commands.iter().all(Edit::selection_only) {
+            let objects = !self.scene.selected_ids().eq(draft.selected_ids());
+            if objects || draft.mesh_edit.is_some() || self.scene.mesh_edit.is_some() {
+                self.scene.selected_id = draft.selected_id;
+                self.scene.secondary_ids = draft.secondary_ids;
+                self.scene.mesh_edit = draft.mesh_edit;
+                self.selection_changed(objects);
+            }
+            return Ok(());
+        }
+        self.publish_edit(draft);
+        Ok(())
+    }
+    fn publish_edit(&mut self, draft: qa_3d_core::Scene3D) {
+        let previous = std::mem::replace(&mut self.scene, draft);
+        self.record_undo(Studio3DSnapshot {
+            scene: previous,
+            preset: self.active_preset.clone(),
+            initial_camera: self.initial_camera,
+        });
+    }
+
+    fn status(&self) -> Value {
+        json!({
+            "revision": self.edit_revision,
+            "project": {
+                "unsaved": self.dirty(), "busy": self.project.busy,
+                "file": self.project.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
+                "backed_up": self.project.backed_up == Some(self.stamp()),
+            },
+            "mesh_edit": self.scene.mesh_edit.as_ref().map(|m| json!({
+                "object":m.object,"mode":m.mode,"space":"base_local","count":m.topology.count(m.mode),
+                "vertices":m.topology.positions.len(),"edges":m.topology.edges.len(),"faces":m.topology.count(qa_3d_core::Element::Face),"polygonal":m.topology.polygonal(),
+                "selected_count":m.ids.len(),"selected":m.ids.iter().take(256).collect::<Vec<_>>(),
+                "center":m.center().map(|p|p.to_array()),
+            })),
+            "pivot": self.scene.pivot,
+            "snap_step": self.scene.snap_step,
+            "viewport_aspect": self.viewport_aspect,
+            "common_center": self.scene.common_center(),
+            "transform_target_id": self.scene.transform_target().map(|n| n.id),
+            "selected_id": self.scene.selected_id,
+            "selected_ids": self.scene.selected_ids().collect::<Vec<_>>(),
+            "can_undo": !self.undo_stack.is_empty(),
+            "can_redo": !self.redo_stack.is_empty(),
+        })
+    }
+
+    /// Called synchronously on the UI thread, including the revision check.
+    pub fn agent_tool(&mut self, name: &str, args: Value) -> Result<Value> {
+        match name {
+            "studio3d__measure" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    ids: Option<Vec<u64>>,
+                }
+                let query: Query = serde_json::from_value(args)?;
+                let measurement = self.scene.measure(query.ids.as_deref())?;
+                let mut result = serde_json::to_value(measurement)?;
+                result["revision"] = json!(self.edit_revision);
+                result["unit"] = json!("m");
+                result["space"] = json!("world");
+                Ok(result)
+            }
+            "studio3d__get_scene" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    mesh_offset: Option<usize>,
+                    mesh_limit: Option<usize>,
+                }
+                let query: Query = serde_json::from_value(args)?;
+                let mut result = self.status();
+                if let Some(m) = &self.scene.mesh_edit {
+                    use qa_3d_core::Element;
+                    let t = &m.topology;
+                    let offset = query.mesh_offset.unwrap_or(0);
+                    let limit = query.mesh_limit.unwrap_or(64);
+                    ensure!((1..=256).contains(&limit), "mesh_limit must be 1..=256");
+                    let count = t.count(m.mode);
+                    ensure!(offset <= count, "mesh_offset exceeds element count");
+                    let end = (offset + limit).min(count);
+                    let mut boundary = vec![false; if m.mode == Element::Edge { count } else { 0 }];
+                    if m.mode == Element::Edge {
+                        for h in &t.halves {
+                            if h.twin.is_none() {
+                                boundary[h.edge] = true;
+                            }
+                        }
+                    }
+                    let rows=(offset..end).map(|id| {
+                        let ids:&[usize]=match m.mode {
+                            Element::Vertex=>std::slice::from_ref(&id),
+                            Element::Edge=>&t.edges[id],
+                            Element::Face=>t.face(id),
+                        };
+                        let mut row=json!({"id":id,"selected":m.ids.contains(&id),"vertices":ids,
+                            "positions":ids.iter().map(|&i|t.positions[i].to_array()).collect::<Vec<_>>()});
+                        if m.mode == Element::Edge {row["boundary"]=json!(boundary[id]);}
+                        if m.mode==Element::Face {
+                            row["normal"]=json!(t.normal(id).to_array());
+                            row["neighbors"]=json!(t.face_halves(id).iter().map(|h|h.twin.map(|j|t.halves[j].face)).collect::<Vec<_>>());
+                        }
+                        row
+                    }).collect();
+                    result["mesh_edit"]["elements"] = Value::Array(rows);
+                    result["mesh_edit"]["next_offset"] = json!((end < count).then_some(end));
+                }
+                let s = &self.scene;
+                let (visible, vertices, triangles) = s.total_stats();
+                result["title"] = json!(s.title);
+                result["camera"] = json!(s.camera);
+                result["shading"] = json!(s.shading);
+                result["lights"] = json!(s.lights);
+                result["rect_light"] = json!(s.rect_light);
+                result["ambient_intensity"] = json!(s.ambient_intensity);
+                result["sun_diameter_deg"] = json!(s.sun_diameter_deg);
+                result["bounce_strength"] = json!(s.bounce_strength);
+                result["reflection_strength"] = json!(s.reflection_strength);
+                result["environment_yaw"] = json!(s.environment_yaw);
+                result["stats"] =
+                    json!({"visible":visible,"vertices":vertices,"triangles":triangles});
+                let rows = s.tree_rows();
+                let mut bounds = std::collections::HashMap::new();
+                for row in rows.iter().rev() {
+                    let n = row.node;
+                    let b = bounds.entry(n.id).or_insert_with(qa_3d_core::Aabb3::empty);
+                    if !n.is_group {
+                        b.merge(&n.mesh.aabb.transformed(n.transform.matrix()));
+                    }
+                    let subtree = *b;
+                    if let Some(parent) = n.parent_id {
+                        bounds
+                            .entry(parent)
+                            .or_insert_with(qa_3d_core::Aabb3::empty)
+                            .merge(&subtree);
+                    }
+                }
+                result["nodes"] = Value::Array(rows.iter().map(|row| {
+                    let n = row.node;
+                    let b = bounds[&n.id];
+                    json!({
+                        "id":n.id, "name":n.name, "group":n.group, "parent_id":n.parent_id,
+                        "is_group":n.is_group, "depth":row.depth, "visible":n.visible,
+                        "effective_visible":row.visible, "selectable":n.selectable,
+                        "transform":n.transform, "material":n.material,
+                        "curve":n.model.curve,"boolean":n.model.boolean,"bevel_edges":n.model.bevel_edges,
+                        "polygons":n.model.cage.as_ref().map(|c|c.faces.len()),
+                        "creases":n.model.cage.as_ref().map(|c|&c.creases),
+                        "modifiers":n.modifiers, "base_triangles":n.base_mesh().triangle_count(),
+                        "bounds":b.is_valid().then_some(b), "triangles":n.mesh.triangle_count(),
+                    })
+                }).collect());
+                Ok(result)
+            }
+            "studio3d__edit" => {
+                ensure!(
+                    !self.dragging() && self.modifier_input.is_none(),
+                    "3D handle drag or modifier input pending; read the scene again after commit"
+                );
+                let req: EditRequest = serde_json::from_value(args)?;
+                ensure!(
+                    req.expected_revision == self.edit_revision,
+                    "scene changed (expected {}, current {}); read studio3d.get_scene again before editing",
+                    req.expected_revision,
+                    self.edit_revision
+                );
+                self.edit(&req.commands)?;
+                let mut result = self.status();
+                result["applied"] = json!(req.commands.len());
+                self.notice = Some(format!(
+                    "AI 已执行 {} 条编辑命令 · 版本 {}",
+                    req.commands.len(),
+                    self.edit_revision
+                ));
+                self.error = None;
+                Ok(result)
+            }
+            _ => anyhow::bail!("unknown studio3d tool: {name}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_construction_shared_selection_rollback_and_history() -> Result<()> {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        st.edit(&[
+            Edit::RemoveModifier { index: 0 },
+            Edit::MeshMode {
+                mode: Some(qa_3d_core::Element::Face),
+            },
+            Edit::SelectElements {
+                ids: vec![0, 1],
+                extend: false,
+            },
+        ])?;
+        let depth = st.undo_stack.len();
+        let rev = st.edit_revision;
+        let invalid = json!([{"op":"inset_faces","distance":0.1},{"op":"merge_vertices"}]);
+        assert!(run(&mut st, invalid).is_err());
+        assert_eq!(st.edit_revision, rev);
+        assert_eq!(st.scene.nodes[0].mesh.triangle_count(), 12);
+        let mut manual = st.clone();
+        manual.edit(&[Edit::InsetFaces { distance: 0.1 }])?;
+        manual.edit(&[Edit::ExtrudeFaces { distance: -0.05 }])?;
+        let out = run(
+            &mut st,
+            json!([{"op":"inset_faces","distance":0.1},{"op":"extrude_faces","distance":-0.05}]),
+        )?;
+        assert_eq!(out["mesh_edit"]["faces"], 28);
+        assert_eq!(st.undo_stack.len(), depth + 1);
+        assert_eq!(
+            st.scene.nodes[0].mesh.vertices,
+            manual.scene.nodes[0].mesh.vertices
+        );
+        assert_eq!(
+            st.scene.nodes[0].mesh.indices,
+            manual.scene.nodes[0].mesh.indices
+        );
+        assert!(st.undo());
+        let hole = run(&mut st, json!([{"op":"delete_faces"}]))?;
+        assert_eq!(hole["mesh_edit"]["mode"], "edge");
+        let page = st.agent_tool("studio3d__get_scene", json!({}))?;
+        let boundary = page["mesh_edit"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["boundary"] == true)
+            .count();
+        assert_eq!(boundary, 4);
+        st.edit(&[Edit::FillHole {}])?;
+        assert_eq!(st.scene.nodes[0].mesh.triangle_count(), 12);
+        assert!(st.undo() && st.undo());
+        for (mode, ids, op, expected) in [
+            ("edge", vec![0], "loop_cut", 28),
+            ("edge", vec![0], "subdivide_edges", 14),
+            ("vertex", vec![0, 1], "merge_vertices", 10),
+        ] {
+            let result = run(
+                &mut st,
+                json!([{"op":"mesh_mode","mode":mode},{"op":"select_elements","ids":ids},{"op":op}]),
+            )?;
+            assert_eq!(result["mesh_edit"]["faces"], expected);
+            assert!(st.undo());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn background_geometry_does_not_clobber_newer_edits() -> Result<()> {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        let rev = st.edit_revision;
+        let stale = st.scene.clone();
+        st.edit(&[Edit::Polygonize {}])?;
+        assert!(st.publish_geometry(rev, stale).is_err());
+        assert!(st.scene.nodes[0].model.cage.is_some());
+        let mut draft = st.scene.clone();
+        Edit::AddCurve {
+            curve: Default::default(),
+        }
+        .apply_to_draft(&mut draft, false)?;
+        st.scene.camera.distance = 5.;
+        st.publish_geometry(st.edit_revision, draft)?;
+        assert_eq!(st.scene.camera.distance, 5.);
+        assert!(st.undo());
+        assert_eq!(st.scene.nodes.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn polygon_api_face_picking_and_live_curve() -> Result<()> {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        let apply = |st: &mut Studio3DState, commands: Value| {
+            st.agent_tool(
+                "studio3d__edit",
+                json!({"expected_revision":st.edit_revision,"commands":commands}),
+            )
+        };
+        apply(
+            &mut st,
+            json!([{"op":"polygonize"},{"op":"mesh_mode","mode":"face"}]),
+        )?;
+        let snapshot = st.agent_tool("studio3d__get_scene", json!({}))?;
+        let m = &snapshot["mesh_edit"];
+        assert_eq!(m["faces"], 6);
+        assert_eq!(m["edges"], 12);
+        assert_eq!(m["elements"][0]["neighbors"].as_array().unwrap().len(), 4);
+        st.edit(&[Edit::SelectElements {
+            ids: vec![1],
+            extend: false,
+        }])?;
+        assert_eq!(st.scene.mesh_edit.as_ref().unwrap().vertices().len(), 4);
+        apply(
+            &mut st,
+            json!([{"op":"mesh_mode","mode":"edge"},{"op":"select_elements","ids":[0]},
+            {"op":"bevel_edges","width":0.01,"segments":3,"profile":0.5,"clamp":true}]),
+        )?;
+        assert_eq!(st.scene.nodes[0].model.bevel_edges.len(), 1);
+        let rev = st.edit_revision;
+        assert!(apply(&mut st,json!([{"op":"add_curve","curve":{}},{"op":"set_boolean","operation":"difference","operand":999}])).is_err());
+        assert_eq!(st.edit_revision, rev);
+        assert_eq!(st.scene.nodes.len(), 1);
+        apply(
+            &mut st,
+            json!([{"op":"add_curve","curve":{"profile":{"kind":"rectangle","aspect":0.7}}}]),
+        )?;
+        assert!(st.scene.nodes[1].model.curve.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_api_selection_partial_batch_undo_and_rebuild() -> Result<()> {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        st.project.clean = Some(st.stamp());
+        let call = |st: &mut Studio3DState, commands: Value| {
+            st.agent_tool(
+                "studio3d__edit",
+                json!({"expected_revision":st.edit_revision,"commands":commands}),
+            )
+        };
+        call(
+            &mut st,
+            json!([{"op":"mesh_mode","mode":"face"},{"op":"select_elements","ids":[8]}]),
+        )?;
+        assert!(!st.dirty() && st.undo_stack.is_empty());
+        let page = st.agent_tool(
+            "studio3d__get_scene",
+            json!({"mesh_offset":8,"mesh_limit":1}),
+        )?;
+        assert_eq!(page["mesh_edit"]["elements"][0]["selected"], true);
+        assert_eq!(page["mesh_edit"]["next_offset"], 9);
+        let rev = st.edit_revision;
+        assert!(
+            call(
+                &mut st,
+                json!([{"op":"expand_elements"},{"op":"extrude_faces","distance":0.1}])
+            )
+            .is_err()
+        );
+        assert_eq!(st.edit_revision, rev);
+        assert_eq!(st.scene.mesh_edit.as_ref().unwrap().ids.len(), 1);
+        st.edit(&[Edit::ExpandElements { axis: None }])?;
+        assert!(
+            st.agent_tool(
+                "studio3d__edit",
+                json!({"expected_revision":rev,"commands":[{"op":"delete"}]})
+            )
+            .is_err()
+        );
+        let original = st.scene.nodes[0].mesh.aabb.max.y;
+        call(&mut st, json!([{"op":"move_elements","delta":[0,0.125,0]}]))?;
+        assert!((st.scene.nodes[0].mesh.aabb.max.y - original - 0.125).abs() < 1e-5);
+        assert_eq!(st.undo_stack.len(), 1);
+        st.edit(&[Edit::Undo {}])?;
+        assert_eq!(st.scene.nodes[0].mesh.aabb.max.y, original);
+        assert_eq!(st.scene.mesh_edit.as_ref().unwrap().ids.len(), 2);
+        st.edit(&[Edit::Redo {}])?;
+        st.edit(&[Edit::Select { id: 1 }])?;
+        assert!(st.scene.mesh_edit.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn number_draft_rejects_invalid_values_without_consuming_history() {
+        use qa_3d_core::{Axis, Channel};
+        let mut st = Studio3DState::default();
+        let revision = st.edit_revision;
+        for text in ["NaN", "inf", "-1", "0", "", "23"] {
+            st.numeric = Some((Channel::Scale, Axis::X, text.into()));
+            assert!(st.commit_number(Channel::Scale, Axis::X).is_err());
+            assert!(st.undo_stack.is_empty());
+            assert_eq!(st.edit_revision, revision);
+        }
+        st.edit(&[Edit::Deselect {}]).unwrap();
+        assert!(st.numeric.is_none());
+    }
+
+    #[test]
+    fn group_api_precision_drag_and_history_share_one_selection() {
+        use qa_3d_core::{Axis, Channel};
+        let mut st = Studio3DState::default();
+        run(&mut st, json!([{"op":"add","kind":"cube"}])).unwrap();
+        let first = st.scene.selected_id.unwrap();
+        run(&mut st, json!([{"op":"duplicate"}])).unwrap();
+        let second = st.scene.selected_id.unwrap();
+        let depth = st.undo_stack.len();
+        let status = run(&mut st, json!([{"op":"toggle_select","id":first}])).unwrap();
+        assert_eq!(status["selected_ids"], json!([second, first]));
+        assert_eq!(st.undo_stack.len(), depth);
+        let rev = st.edit_revision;
+        let old = st.visual_signature();
+        let drag = Edit::Translate {
+            delta: [0.125, 0., 0.],
+        };
+        st.preview_transform(rev, drag.clone()).unwrap();
+        assert_ne!(old, st.visual_signature());
+        assert_eq!(
+            st.viewport_scene()
+                .selected_node()
+                .unwrap()
+                .transform
+                .position[0],
+            0.125
+        );
+        assert_eq!(st.scene.selected_node().unwrap().transform.position[0], 0.0);
+        assert!(run(&mut st, json!([{"op":"delete"}])).is_err());
+        st.preview.clear();
+        assert_eq!(old, st.visual_signature());
+        st.numeric = Some((Channel::Position, Axis::X, "0.125".into()));
+        st.commit_number(Channel::Position, Axis::X).unwrap();
+        let positions = |s: &Studio3DState| {
+            s.scene
+                .nodes
+                .iter()
+                .filter(|n| s.scene.is_selected(n.id))
+                .map(|n| n.transform.position[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions(&st), vec![0.125, 0.475]);
+        assert!(st.preview_transform(rev, drag).is_err());
+        assert_eq!(st.undo_stack.len(), depth + 1);
+        run(
+            &mut st,
+            json!([{"op":"set_axis","channel":"rotation","axis":"z","value":45.5},
+            {"op":"scale_axis","axis":"x","factor":2}, {"op":"set_metallic","value":0.75}]),
+        )
+        .unwrap();
+        for n in st.scene.nodes.iter().filter(|n| st.scene.is_selected(n.id)) {
+            assert_eq!(n.transform.rotation_deg[2], 45.5);
+            assert_eq!(n.transform.scale, [0.84, 0.42, 0.42]);
+            assert_eq!(n.material.metallic, 0.75);
+        }
+        st.edit(&[Edit::Delete {}]).unwrap();
+        assert!(st.scene.selected_id.is_none());
+        assert!(st.undo());
+        assert_eq!(st.scene.selected_ids().collect::<Vec<_>>(), [second, first]);
+        assert_eq!(positions(&st), vec![0.125, 0.475]);
+        let revision = st.edit_revision;
+        st.edit(&[Edit::ToggleSelect { id: second }]).unwrap();
+        assert!(st.edit_revision > revision);
+        assert_eq!(st.scene.selected_id, Some(first));
+    }
+
+    #[test]
+    fn box_select_and_failed_group_edit_are_atomic() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        st.scene.add_primitive(qa_3d_core::PrimitiveKind::Sphere);
+        st.scene.add_primitive(qa_3d_core::PrimitiveKind::Cube);
+        st.scene.nodes[2].visible = false;
+        run(
+            &mut st,
+            json!([{"op":"select_box","from":[1,1],"to":[0,0],"aspect":1.5}]),
+        )
+        .unwrap();
+        assert_eq!(st.scene.selected_ids().count(), 2);
+        assert!(st.undo_stack.is_empty());
+        let sig = st.visual_signature();
+        let error = run(
+            &mut st,
+            json!([{"op":"duplicate"},
+            {"op":"set_axis","channel":"scale","axis":"y","value":0}]),
+        );
+        assert!(error.is_err());
+        assert_eq!(st.visual_signature(), sig);
+        assert!(st.undo_stack.is_empty());
+        run(&mut st, json!([{"op":"duplicate"}])).unwrap();
+        assert_eq!(st.scene.selected_ids().count(), 2);
+        assert_eq!(st.scene.nodes.len(), 5);
+        assert!(st.undo());
+        assert_eq!(st.scene.nodes.len(), 3);
+    }
+
+    fn run(st: &mut Studio3DState, commands: Value) -> Result<Value> {
+        st.agent_tool(
+            "studio3d__edit",
+            json!({"expected_revision":st.edit_revision, "commands":commands}),
+        )
+    }
+
+    #[test]
+    fn api_hierarchy_and_manual_preview_share_transforms_and_history() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        let status = run(
+            &mut st,
+            json!([
+                {"op":"duplicate"},{"op":"toggle_select","id":1},
+                {"op":"group"},{"op":"rename","name":"组合测试"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(status["selected_id"], 3);
+        let view = st.agent_tool("studio3d__get_scene", json!({})).unwrap();
+        assert_eq!(view["nodes"][0]["name"], "组合测试");
+        assert_eq!(view["nodes"][0]["is_group"], true);
+        assert_eq!(view["nodes"][1]["parent_id"], 3);
+        assert_eq!(view["nodes"][2]["depth"], 1);
+        assert_eq!(view["stats"]["visible"], 2);
+        let cmd = Edit::Rotate {
+            degrees: [0., 90., 0.],
+        };
+        st.preview_transform(st.edit_revision, cmd.clone()).unwrap();
+        let preview = st.viewport_scene();
+        assert_eq!(st.preview.len(), 3);
+        assert_ne!(preview.nodes[0].transform, st.scene.nodes[0].transform);
+        st.preview.clear();
+        st.edit(&[cmd]).unwrap();
+        for (a, b) in preview.nodes.iter().zip(&st.scene.nodes) {
+            assert_eq!(a.transform, b.transform);
+        }
+        run(&mut st, json!([{"op":"undo"}])).unwrap();
+        assert_eq!(st.scene.nodes[0].transform.position, [0., 0.5, 0.]);
+        assert!(st.undo());
+        assert_eq!(st.scene.nodes.len(), 1);
+        assert!(st.redo());
+        assert_eq!(st.scene.nodes[0].parent_id, Some(3));
+        run(
+            &mut st,
+            json!([{"op":"ungroup"},{"op":"set_pivot","pivot":"common"}]),
+        )
+        .unwrap();
+        assert_eq!(st.scene.nodes.len(), 2);
+        assert!(st.scene.common_center().is_some());
+    }
+
+    #[test]
+    fn cycle_rolls_back_new_group_and_keeps_previous_parent() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        run(
+            &mut st,
+            json!([{"op":"duplicate"},{"op":"set_parent","parent_id":1}]),
+        )
+        .unwrap();
+        let token = st.edit_revision;
+        let result = run(
+            &mut st,
+            json!([{"op":"group"},{"op":"set_parent","parent_id":2}]),
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("子级"));
+        assert_eq!(st.edit_revision, token);
+        assert_eq!(st.scene.next_id, 3);
+        assert_eq!(st.scene.nodes[1].parent_id, Some(1));
+        assert_eq!(st.undo_stack.len(), 1);
+        run(
+            &mut st,
+            json!([{"op":"select","id":2},{"op":"clear_parent"}]),
+        )
+        .unwrap();
+        assert_eq!(st.scene.nodes[1].parent_id, None);
+    }
+
+    #[test]
+    fn workstation_group_moves_only_plant_and_preserves_individual_edits() {
+        let mut st = Studio3DState::default();
+        let plant = st
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.is_group && n.name == "绿植盆栽")
+            .unwrap()
+            .id;
+        let pot = st
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "红陶圆腹大花盆")
+            .unwrap()
+            .id;
+        st.edit(&[
+            Edit::Select { id: pot },
+            Edit::Translate {
+                delta: [0., 0.1, 0.],
+            },
+        ])
+        .unwrap();
+        let before = st.scene.clone();
+        run(
+            &mut st,
+            json!([{"op":"select","id":plant},{"op":"translate","delta":[0.3,0,0]}]),
+        )
+        .unwrap();
+        for (a, b) in before.nodes.iter().zip(&st.scene.nodes) {
+            let mut expected = a.transform;
+            if a.parent_id == Some(plant) || a.id == plant {
+                expected.position[0] += 0.3;
+            }
+            assert_eq!(expected, b.transform);
+        }
+        run(
+            &mut st,
+            json!([{"op":"set_visible","id":plant,"visible":false}]),
+        )
+        .unwrap();
+        let tree = st.agent_tool("studio3d__get_scene", json!({})).unwrap();
+        let leaf = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == pot)
+            .unwrap();
+        assert_eq!(leaf["visible"], true);
+        assert_eq!(leaf["effective_visible"], false);
+    }
+
+    #[test]
+    fn spatial_read_and_atomic_placement_share_history() {
+        use qa_3d_core::{Anchor, Axis};
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        run(
+            &mut st,
+            json!([{"op":"duplicate"},{"op":"translate","delta":[2,0.23,0]}]),
+        )
+        .unwrap();
+        let rev = st.edit_revision;
+        let view = st
+            .agent_tool("studio3d__measure", json!({"ids":[1,2]}))
+            .unwrap();
+        assert_eq!(view["revision"], rev);
+        assert_eq!(view["unit"], "m");
+        assert!(view["pair"]["box_clearance"].as_f64().unwrap() > 1.);
+        assert_eq!(st.scene.selected_id, Some(2));
+        assert_eq!(st.undo_stack.len(), 1);
+        assert!(
+            st.agent_tool("studio3d__measure", json!({"ids":[]}))
+                .is_err()
+        );
+        st.edit(&[Edit::ToggleSelect { id: 1 }]).unwrap();
+        let mut manual = st.clone();
+        manual
+            .edit(&[
+                Edit::Align {
+                    axis: Axis::Y,
+                    anchor: Anchor::Min,
+                },
+                Edit::Ground {},
+                Edit::SetSnap { step: 0.05 },
+                Edit::SnapGrid {
+                    axis: None,
+                    step: 0.05,
+                },
+            ])
+            .unwrap();
+        let batch = json!([{"op":"align","axis":"y","anchor":"min"},{"op":"ground"},
+            {"op":"set_snap","step":0.05},{"op":"snap_grid","step":0.05}]);
+        run(&mut st, batch).unwrap();
+        assert_eq!(manual.visual_signature(), st.visual_signature());
+        assert_eq!(st.scene.snap_step, 0.05);
+        assert_eq!(st.undo_stack.len(), 2);
+        let before = st.edit_revision;
+        assert!(
+            run(
+                &mut st,
+                json!([{"op":"ground"},{"op":"snap_grid","step":0}])
+            )
+            .is_err()
+        );
+        assert_eq!(st.edit_revision, before);
+        assert!(st.undo());
+        assert_eq!(st.scene.snap_step, 0.);
+        assert_eq!(st.scene.nodes[1].transform.position[1], 0.73);
+    }
+
+    #[test]
+    fn modifier_api_and_inspector_share_geometry_undo_and_atomic_failure() -> Result<()> {
+        use qa_3d_core::{Axis, Modifier};
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        let mut manual = st.clone();
+        let before = st.scene.nodes[0].mesh.triangle_count();
+        manual.edit(&[Edit::AddModifier {
+            modifier: Modifier::Array {
+                axis: Axis::X,
+                count: 3,
+                offset: 2.,
+            },
+        }])?;
+        run(
+            &mut st,
+            json!([{"op":"add_modifier","modifier":{"kind":"array","axis":"x","count":3,"offset":2.}}]),
+        )?;
+        assert_eq!(
+            manual.scene.nodes[0].mesh.vertices,
+            st.scene.nodes[0].mesh.vertices
+        );
+        let view = st.agent_tool("studio3d__get_scene", json!({}))?;
+        assert_eq!(view["nodes"][0]["base_triangles"], 12);
+        assert_eq!(view["nodes"][0]["modifiers"][1]["modifier"]["count"], 3);
+        assert_eq!(view["nodes"][0]["triangles"], before * 3);
+        let rev = st.edit_revision;
+        let bad = json!([{"op":"set_modifier_enabled","index":1,"enabled":false},
+            {"op":"update_modifier","index":0,"modifier":{"kind":"bevel","width":1.0,"segments":4}}]);
+        assert!(run(&mut st, bad).is_err());
+        assert_eq!(st.edit_revision, rev);
+        assert_eq!(st.undo_stack.len(), 1);
+        assert_eq!(st.scene.nodes[0].mesh.triangle_count(), before * 3);
+        run(
+            &mut st,
+            json!([{"op":"update_modifier","index":1,"modifier":{"kind":"array","axis":"y","count":2,"offset":1.5}},
+            {"op":"apply_modifiers"}]),
+        )?;
+        assert!(st.scene.nodes[0].modifiers.is_empty());
+        assert_eq!(st.scene.nodes[0].base_mesh().triangle_count(), before * 2);
+        assert!(st.undo());
+        assert_eq!(st.scene.nodes[0].modifiers.len(), 2);
+        assert_eq!(st.scene.nodes[0].mesh.triangle_count(), before * 3);
+        assert!(st.redo());
+        assert_eq!(st.scene.nodes[0].mesh.triangle_count(), before * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn human_selection_agent_batch_and_shared_history() {
+        let mut st = Studio3DState::default();
+        let id = st.scene.nodes.iter().find(|n| n.selectable).unwrap().id;
+        st.edit(&[Edit::Select { id }]).unwrap();
+        let view = st.agent_tool("studio3d__get_scene", json!({})).unwrap();
+        assert_eq!(view["selected_id"], id);
+        let before = st.scene.selected_node().unwrap().transform;
+        let out = run(
+            &mut st,
+            json!([
+                {"op":"translate", "delta":[0.2,0,0]}, {"op":"set_roughness","value":0.24},
+                {"op":"rotate", "degrees":[0,15,0]}, {"op":"set_ambient_intensity","value":0.6}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(out["applied"], 4);
+        assert_eq!(st.undo_stack.len(), 1);
+        let node = st.scene.selected_node().unwrap();
+        assert_eq!(node.transform.position[0], before.position[0] + 0.2);
+        assert_eq!(node.material.roughness, 0.24);
+        st.edit(&[Edit::Undo {}]).unwrap();
+        assert_eq!(st.scene.selected_node().unwrap().transform, before);
+        run(&mut st, json!([{"op":"redo"}])).unwrap();
+        assert_eq!(st.scene.selected_node().unwrap().material.roughness, 0.24);
+        assert!(st.edit_revision > out["revision"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn failed_batches_preserve_scene_selection_ids_and_redo() {
+        let mut st = Studio3DState::default();
+        run(&mut st, json!([{"op":"add","kind":"sphere"}])).unwrap();
+        let added = st.scene.selected_id.unwrap();
+        assert!(st.undo());
+        let before = (
+            st.edit_revision,
+            st.scene.revision,
+            st.scene.next_id,
+            st.scene.selected_id,
+            st.visual_signature(),
+        );
+        for commands in [
+            json!([]),
+            json!([{"op":"duplicate","typo":1}]),
+            json!([{"op":"add","kind":"cube"},{"op":"select","id":999999}]),
+            json!([{"op":"add","kind":"cone"},{"op":"undo"}]),
+            json!([{"op":"deselect"},{"op":"delete"}]),
+            json!([{"op":"add","kind":"plane"},{"op":"scale","factor":-1}]),
+        ] {
+            assert!(run(&mut st, commands).is_err());
+            assert_eq!(
+                before,
+                (
+                    st.edit_revision,
+                    st.scene.revision,
+                    st.scene.next_id,
+                    st.scene.selected_id,
+                    st.visual_signature()
+                )
+            );
+            assert!(st.undo_stack.is_empty());
+            assert_eq!(st.redo_stack.len(), 1);
+        }
+        run(&mut st, json!([{"op":"add","kind":"cube"}])).unwrap();
+        assert!(st.scene.selected_id.unwrap() > added);
+        assert!(st.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn selection_change_invalidates_an_agent_request_without_creating_history() {
+        let mut st = Studio3DState::default();
+        let id = st
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.selectable && Some(n.id) != st.scene.selected_id)
+            .unwrap()
+            .id;
+        let revision = st.edit_revision;
+        st.edit(&[Edit::Select { id }]).unwrap();
+        let request = json!({"expected_revision":revision,"commands":[{"op":"delete"}]});
+        assert!(st.agent_tool("studio3d__edit", request).is_err());
+        assert_eq!(st.scene.selected_id, Some(id));
+        assert!(st.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn manual_and_serialized_commands_produce_the_same_scene() {
+        let mut manual = Studio3DState::default();
+        let mut agent = manual.clone();
+        let commands = [
+            Edit::Add {
+                kind: qa_3d_core::PrimitiveKind::Sphere,
+            },
+            Edit::Translate {
+                delta: [0.25, 0.1, 0.0],
+            },
+            Edit::Rotate {
+                degrees: [90.0, 15.0, 10.0],
+            },
+            Edit::Scale { factor: 1.1 },
+            Edit::SetTexture {
+                texture: qa_3d_core::ProceduralTex::Terracotta,
+            },
+            Edit::SetColor {
+                rgba: [0.8, 0.3, 0.2, 1.0],
+            },
+            Edit::SetMetallic { value: 0.2 },
+            Edit::SetRoughness { value: 0.4 },
+            Edit::SetSunIntensity { value: 2.5 },
+            Edit::SetRectLight {
+                light: Default::default(),
+            },
+            Edit::Duplicate {},
+        ];
+        for command in &commands {
+            manual.edit(std::slice::from_ref(command)).unwrap();
+        }
+        run(&mut agent, json!(commands)).unwrap();
+        assert_eq!(manual.visual_signature(), agent.visual_signature());
+        assert_eq!(manual.scene.selected_id, agent.scene.selected_id);
+        assert_eq!(manual.undo_stack.len(), commands.len());
+        assert_eq!(agent.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn stale_agent_cannot_overwrite_manual_change_even_after_undo() {
+        let mut st = Studio3DState::default();
+        let request =
+            json!({"expected_revision":st.edit_revision,"commands":[{"op":"add","kind":"cube"}]});
+        st.edit(&[Edit::SetSunIntensity { value: 3.5 }]).unwrap();
+        assert!(st.agent_tool("studio3d__edit", request.clone()).is_err());
+        assert!(st.undo());
+        assert!(st.agent_tool("studio3d__edit", request).is_err());
+        assert_eq!(st.redo_stack.len(), 1);
+    }
+}

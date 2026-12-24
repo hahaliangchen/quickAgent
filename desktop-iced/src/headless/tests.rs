@@ -4,6 +4,99 @@ use std::sync::Arc;
 
 
 #[test]
+fn studio3d_pointer_drag_numeric_entry_and_api_undo_share_the_document() {
+    use crate::state::{Message, Studio3DMessage};
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut session = HeadlessSession::new(Size::new(1530., 970.), 1.0, Some("tiny-skia"), None, 0).await.unwrap();
+        let _ = session.app.update(Message::OpenStudioHome("studio3d".into()));
+        let _ = session.app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let st = &mut session.app.state.studio3d;
+        st.scene.camera.target = [0., 0.5, 0.];
+        st.scene.camera.yaw_deg = 0.;
+        st.scene.camera.pitch_deg = 0.;
+        let camera = st.scene.camera;
+        let depth = st.undo_stack.len();
+        let top = session.find_text_nodes("对象 /", false).remove(0);
+        let bottom = session.find_text_nodes("Esc 取消", false).remove(0);
+        let first_x = session.find_text_nodes("X", true).remove(0);
+        // Position the camera target in the image center; grab the middle of the X shaft.
+        let center_x = (top.x - 22. + first_x.cx - 37.) / 2.;
+        let center_y = (top.cy + bottom.cy) / 2.;
+        session.exec_action(HeadlessAction::Drag {
+            from_x: center_x + 40., from_y: center_y,
+            to_x: center_x + 85., to_y: center_y,
+        }).await.unwrap();
+        let st = &mut session.app.state.studio3d;
+        assert_eq!(st.scene.camera, camera, "dragging an axis must not orbit");
+        assert_eq!(st.undo_stack.len(), depth + 1, "six mouse moves should only commit once");
+        assert!(st.preview.is_empty());
+        let dragged = st.scene.selected_node().unwrap().transform.position[0];
+        assert!(dragged > 0.0);
+        session.exec_action(HeadlessAction::Click { x:first_x.cx + 60., y:first_x.cy, button:None }).await.unwrap();
+        let key = |key: &str, command| HeadlessAction::Key {
+            key:key.into(), ctrl:command && !cfg!(target_os="macos"), logo:command && cfg!(target_os="macos"),
+            alt:false, shift:false,
+        };
+        session.exec_action(key("a", true)).await.unwrap();
+        session.exec_action(HeadlessAction::Type { text:"0.625".into() }).await.unwrap();
+        session.exec_action(key("Enter", false)).await.unwrap();
+        let st = &mut session.app.state.studio3d;
+        assert_eq!(st.scene.selected_node().unwrap().transform.position[0], 0.625);
+        assert_eq!(st.undo_stack.len(), depth + 2);
+        let request = serde_json::json!({"expected_revision":st.edit_revision,"commands":[{"op":"undo"}]});
+        st.agent_tool("studio3d__edit", request).unwrap();
+        assert_eq!(st.scene.selected_node().unwrap().transform.position[0], dragged);
+    });
+}
+
+#[test]
+fn studio3d_mesh_pointer_and_agent_share_element_ids() {
+    use crate::state::{Message, Studio3DMessage};
+    use qa_3d_core::{Edit, Element};
+    use serde_json::json;
+    let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut session = HeadlessSession::new(Size::new(1530., 970.), 1.0, Some("tiny-skia"), None, 0).await.unwrap();
+        let _ = session.app.update(Message::OpenStudioHome("studio3d".into()));
+        let _ = session.app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let st = &mut session.app.state.studio3d;
+        st.scene.camera.target = [0., 0.5, 0.];
+        st.scene.camera.yaw_deg = 0.;
+        st.scene.camera.pitch_deg = 0.;
+        st.edit(&[Edit::RemoveModifier { index: 0 }]).unwrap();
+        let depth = st.undo_stack.len();
+        let first_x = session.find_text_nodes("X", true).remove(0);
+        session.app.state.studio3d.edit(&[Edit::MeshMode { mode: Some(Element::Face) }]).unwrap();
+        let top = session.find_text_nodes("对象 /", false).remove(0);
+        let bottom = session.find_text_nodes("Esc 取消", false).remove(0);
+        let x = (top.x - 22. + first_x.cx - 37.) / 2.;
+        let y = (top.cy + bottom.cy) / 2.;
+        session.exec_action(HeadlessAction::Click { x: x+22., y: y+20., button: None }).await.unwrap();
+        let st = &mut session.app.state.studio3d;
+        let view = st.agent_tool("studio3d__get_scene", json!({})).unwrap();
+        assert_eq!(view["mesh_edit"]["selected"], json!([0]));
+        let req = json!({"expected_revision": st.edit_revision, "commands":[{"op":"expand_elements"}]});
+        st.agent_tool("studio3d__edit", req).unwrap();
+        assert_eq!(st.undo_stack.len(), depth);
+        session.exec_action(HeadlessAction::Drag {
+            from_x: x+38., from_y: y, to_x: x+60., to_y: y,
+        }).await.unwrap();
+        let st = &mut session.app.state.studio3d;
+        assert_eq!(st.undo_stack.len(), depth+1);
+        assert!(!st.dragging());
+        assert_eq!(st.scene.nodes[0].transform.position, [0., 0.5, 0.]);
+        assert!(st.scene.nodes[0].mesh.vertices[0].pos[0] > -0.5);
+        let req = json!({"expected_revision": st.edit_revision, "commands":[{"op":"undo"}]});
+        st.agent_tool("studio3d__edit", req).unwrap();
+        assert_eq!(st.scene.nodes[0].mesh.vertices[0].pos[0], -0.5);
+        assert_eq!(st.scene.mesh_edit.as_ref().unwrap().ids.len(), 2);
+    });
+}
+
+#[test]
 fn preview_fallback_directory_links_skip_the_document_tab() {
     use crate::state::Message;
     let _ui = UI_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());

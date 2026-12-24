@@ -3,14 +3,14 @@
 
 use iced::wgpu;
 use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
-use iced::widget::{container, image, stack, text};
-use iced::{Alignment, Color, Element, Event, Length, Point, Rectangle, mouse};
-use qa_3d_core::Scene3D;
+use iced::widget::{canvas, column, container, image, row, stack, text};
+use iced::{Alignment, Color, Element, Event, Length, Rectangle, mouse};
+use qa_3d_core::{Channel, Scene3D};
 use qa_3d_renderer::{PREVIEW_SAMPLES, Studio3DPipeline};
 use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
 
-use crate::state::{AppRuntime, Message, Studio3DMessage};
+use crate::state::{AppRuntime, Message, PreviewQuality, Studio3DMessage, ViewportTool};
 use crate::theme::{Palette, flat_surface, rgba};
 use crate::views::ui_font;
 
@@ -32,6 +32,7 @@ pub struct Studio3DPrimitive {
     signature: u64,
     content_key: u64,
     refine: bool,
+    samples: u32,
     progress: Arc<AtomicU32>,
 }
 
@@ -51,8 +52,8 @@ impl Primitive for Studio3DPrimitive {
         let vp_h = (bounds.height * scale).round().max(1.0) as u32;
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
         let count = if self.refine {
-            pipeline.0.prepare_progressive(
-                device, queue, &self.scene, (vp_w, vp_h), aspect, self.signature,
+            pipeline.0.prepare_preview(
+                device, queue, &self.scene, (vp_w, vp_h), aspect, self.signature, self.samples,
             )
         } else {
             pipeline.0.prepare_interactive(device, queue, &self.scene, (vp_w, vp_h), aspect, self.content_key);
@@ -79,20 +80,8 @@ impl Primitive for Studio3DPrimitive {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum DragKind {
-    #[default]
-    None,
-    Orbit,
-    Pan,
-}
-
 #[derive(Debug, Default)]
 pub struct ViewportInteractionState {
-    drag: DragKind,
-    press_pos: Point,
-    last_pos: Point,
-    moved: bool,
     idle: Option<((u64, u32, u32), Instant)>,
     refine: bool,
     progress: Arc<AtomicU32>,
@@ -102,6 +91,7 @@ pub struct Studio3DViewportProgram {
     scene: Scene3D,
     signature: u64,
     content_key: u64,
+    samples: u32,
 }
 
 impl shader::Program<Message> for Studio3DViewportProgram {
@@ -113,10 +103,10 @@ impl shader::Program<Message> for Studio3DViewportProgram {
         state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
-        cursor: mouse::Cursor,
+        _cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            if self.scene.shading != qa_3d_core::ShadingMode::Rendered {
+            if self.samples == 0 || self.scene.shading != qa_3d_core::ShadingMode::Rendered {
                 state.idle = None;
                 state.refine = false;
                 return None;
@@ -143,92 +133,10 @@ impl shader::Program<Message> for Studio3DViewportProgram {
                 return Some(Action::request_redraw_at(deadline));
             }
             // The GPU primitive reports actual prepared samples, not UI event counts.
-            return (state.progress.load(Ordering::Relaxed) < PREVIEW_SAMPLES)
+            return (state.progress.load(Ordering::Relaxed) < self.samples)
                 .then(Action::request_redraw);
         }
-        let Event::Mouse(me) = event else {
-            return None;
-        };
-        match me {
-            mouse::Event::ButtonPressed(btn) => {
-                let pos = cursor.position_in(bounds)?;
-                state.press_pos = pos;
-                state.last_pos = pos;
-                state.moved = false;
-                state.drag = match btn {
-                    mouse::Button::Left => DragKind::Orbit,
-                    mouse::Button::Right | mouse::Button::Middle => DragKind::Pan,
-                    _ => DragKind::None,
-                };
-                if state.drag != DragKind::None {
-                    return Some(Action::capture());
-                }
-                None
-            }
-            mouse::Event::CursorMoved { .. } => {
-                if state.drag == DragKind::None {
-                    return None;
-                }
-                let pos = cursor.position_over(bounds).or_else(|| {
-                    cursor.position().map(|p| Point::new(p.x - bounds.x, p.y - bounds.y))
-                })?;
-                let dx = pos.x - state.last_pos.x;
-                let dy = pos.y - state.last_pos.y;
-                state.last_pos = pos;
-                if (pos.x - state.press_pos.x).hypot(pos.y - state.press_pos.y) > 4.0 {
-                    state.moved = true;
-                }
-                let msg = match state.drag {
-                    DragKind::Orbit => Message::Studio3D(Studio3DMessage::OrbitDelta { dx, dy }),
-                    DragKind::Pan => Message::Studio3D(Studio3DMessage::PanDelta { dx, dy }),
-                    DragKind::None => return None,
-                };
-                Some(Action::publish(msg).and_capture())
-            }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                let was_orbit = state.drag == DragKind::Orbit;
-                let was_click = was_orbit && !state.moved;
-                state.drag = DragKind::None;
-                if was_click && let Some(pos) = cursor.position_in(bounds) {
-                    let norm_x = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
-                    let norm_y = (pos.y / bounds.height.max(1.0)).clamp(0.0, 1.0);
-                    let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
-                    return Some(
-                        Action::publish(Message::Studio3D(Studio3DMessage::PickAt {
-                            norm_x,
-                            norm_y,
-                            aspect,
-                        }))
-                        .and_capture(),
-                    );
-                }
-                None
-            }
-            mouse::Event::ButtonReleased(mouse::Button::Right | mouse::Button::Middle) => {
-                if state.drag == DragKind::Pan {
-                    state.drag = DragKind::None;
-                    return Some(Action::capture());
-                }
-                None
-            }
-            mouse::Event::WheelScrolled { delta } => {
-                if cursor.position_in(bounds).is_none() {
-                    return None;
-                }
-                let lines = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y / 32.0,
-                };
-                if lines.abs() > 0.001 {
-                    return Some(
-                        Action::publish(Message::Studio3D(Studio3DMessage::ZoomDelta(lines)))
-                            .and_capture(),
-                    );
-                }
-                None
-            }
-            _ => None,
-        }
+        None
     }
 
     fn draw(
@@ -241,21 +149,9 @@ impl shader::Program<Message> for Studio3DViewportProgram {
             scene: self.scene.clone(),
             signature: self.signature,
             content_key: self.content_key,
+            samples: self.samples,
             refine: state.refine && state.idle.is_some_and(|(key, _)| key.0 == self.signature),
             progress: Arc::clone(&state.progress),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &Self::State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        match state.drag {
-            DragKind::Orbit | DragKind::Pan => mouse::Interaction::Grabbing,
-            DragKind::None if cursor.is_over(bounds) => mouse::Interaction::Grab,
-            DragKind::None => mouse::Interaction::default(),
         }
     }
 }
@@ -265,13 +161,52 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     let (vis_count, verts, tris) = st.scene.total_stats();
     let mode_label = st.scene.shading.label();
     let proj_label = if st.scene.camera.orthographic { "正交" } else { "透视" };
-    let backend_label = if app.graphics.software() {
-        "WGPU 1.5×SSAA + 4×MSAA 离屏 PBR"
-    } else if st.scene.shading == qa_3d_core::ShadingMode::Rendered {
-        "WGPU · 静止后 16 次采样"
-    } else {
-        "WGPU · 4×MSAA + FXAA"
+    let software = app.graphics.software();
+    let (quality, samples, next) = match st.preview_quality {
+        PreviewQuality::Performance => ("画质：性能", 0, PreviewQuality::Balanced),
+        PreviewQuality::Balanced => ("画质：均衡", 4, PreviewQuality::High),
+        PreviewQuality::High => ("画质：高清", PREVIEW_SAMPLES, PreviewQuality::Ultra),
+        PreviewQuality::Ultra => ("画质：极致", qa_3d_renderer::EXPORT_SAMPLES, PreviewQuality::Performance),
     };
+    let rendered = st.scene.shading == qa_3d_core::ShadingMode::Rendered;
+    let backend_label = if software {
+        "离屏 1.5×SSAA + 4×MSAA".to_owned()
+    } else if rendered && samples > 0 {
+        format!("静止后 {samples} 次采样")
+    } else {
+        "4×MSAA + FXAA".to_owned()
+    };
+    let tool = |label, mode| {
+        super::toolbar_pill(label, st.tool == mode, p, Message::Studio3D(Studio3DMessage::SetTool(mode)))
+    };
+    let mut tools = row![
+        tool("旋转", ViewportTool::Orbit),
+        tool("平移", ViewportTool::Pan),
+        tool("缩放", ViewportTool::Zoom),
+        tool("框选", ViewportTool::BoxSelect),
+    ];
+    if st.scene.mesh_edit.is_none(){
+        for (label,channel) in [("移动物体",Channel::Position),("旋转物体",Channel::Rotation),("缩放物体",Channel::Scale)]{
+            tools=tools.push(super::toolbar_pill(label,st.scene.show_gizmo && st.gizmo==channel,p,
+                Message::Studio3D(Studio3DMessage::SetGizmo(channel))));
+        }
+    }else{
+        tools=tools.push(super::toolbar_pill("返回物体模式",true,p,super::edit(qa_3d_core::Edit::MeshMode{mode:None})));
+    }
+    tools=tools.push(super::toolbar_pill("初始视角", false, p, Message::Studio3D(Studio3DMessage::InitialView)));
+    if !software && rendered {
+        tools = tools.push(super::toolbar_pill(quality, false, p,
+            Message::Studio3D(Studio3DMessage::SetPreviewQuality(next))));
+    }
+    if st.geometry_pending {
+        tools=tools.push(super::toolbar_pill("取消几何更新",true,p,Message::Studio3D(Studio3DMessage::CancelGeometry)));
+    }
+    let tool_label = if st.scene.mesh_edit.is_some() { "基础网格 · 点选元素 / 拖轴移动" } else { match st.tool {
+        ViewportTool::BoxSelect => "拖框选中心点",
+        ViewportTool::Orbit => "空白处拖动旋转",
+        ViewportTool::Pan => "左拖平移",
+        ViewportTool::Zoom => "左键上下拖动缩放",
+    }};
 
     let main_view: Element<'a, Message> = if app.graphics.software() {
         if let Some(ref handle) = st.offscreen_frame {
@@ -304,8 +239,9 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         }
     } else {
         iced::widget::shader(Studio3DViewportProgram {
-            scene: st.scene.clone(),
-            signature: st.visual_signature(),
+            scene: st.viewport_scene(),
+            signature: st.visual_signature() ^ u64::from(samples),
+            samples,
             content_key: st.content_signature(),
         })
         .width(Length::Fill)
@@ -329,8 +265,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
 
     let bottom_hud = container(
         text(format!(
-            "左键拖旋转 · 左键点选物体 · 右键/中键平移 · 滚轮缩放 · {} · {} 顶点",
-            backend_label, verts
+            "{tool_label} · Shift 多选 · 右键平移 · F 聚焦 · Esc 取消 · {backend_label} · {verts} 顶点"
         ))
         .size(10.5)
         .font(ui_font())
@@ -353,11 +288,46 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     .width(Length::Fill)
     .height(Length::Fill);
 
-    container(stack![main_view, hud_overlay])
+    let gizmo = st.scene.transform_target().filter(|node| {
+        st.scene.show_gizmo && st.tool != ViewportTool::BoxSelect &&
+            st.scene.tree_rows().iter().any(|r| r.node.id == node.id && r.visible)
+    }).map(|node| {
+        let mut transform = st.preview.get(&node.id).copied().unwrap_or(node.transform);
+        if let Some(mut center) = st.scene.common_center() {
+            // During rotation/scale the active mesh can orbit the pivot. Do not chase it.
+            if st.gizmo == qa_3d_core::Channel::Position {
+                for (i, value) in center.iter_mut().enumerate() {
+                    *value += transform.position[i] - node.transform.position[i];
+                }
+            }
+            transform.position = center;
+        }
+        super::gizmo::Gizmo { camera: st.scene.camera, transform, channel: st.gizmo }
+    });
+    let cage=st.scene.mesh_edit.as_ref().and_then(|mesh| {
+        let node=st.scene.selected_node()?;
+        Some(super::elements::Cage{mesh:mesh.clone(),camera:st.scene.camera,model:node.transform,drag:st.mesh_drag})
+    });
+    let gizmo = if let Some(c)=&cage {
+        c.mesh.world_center(c.model).filter(|_|st.tool!=ViewportTool::BoxSelect).map(|position|super::gizmo::Gizmo{
+            camera:st.scene.camera,transform:qa_3d_core::Transform3D{position,..Default::default()},channel:Channel::Position
+        })
+    }else{gizmo};
+    let input = canvas(super::navigation::Navigation {
+        cage, viewport_aspect: st.viewport_aspect,
+        tool: st.tool, software, gizmo, revision: st.edit_revision, extend: st.extend_selection,
+    })
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let viewport = container(stack![main_view, input, hud_overlay])
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
-        .style(move |_| flat_surface(Color::from_rgb8(20, 24, 30), 10.0.into()))
+        .style(move |_| flat_surface(Color::from_rgb8(20, 24, 30), 10.0.into()));
+    column![tools.spacing(5).width(Length::Fill).wrap(), viewport]
+        .spacing(6)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
@@ -365,6 +335,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
 mod tests {
     use super::*;
     use iced::widget::shader::Program;
+    use iced::Point;
 
     #[test]
     fn idle_preview_waits_stops_and_restarts_on_edit_or_resize() {
@@ -372,6 +343,7 @@ mod tests {
             scene: qa_3d_core::workstation_lab_scene(),
             signature: 1,
             content_key: 1,
+            samples: PREVIEW_SAMPLES,
         };
         let mut state = ViewportInteractionState::default();
         let start = Instant::now();

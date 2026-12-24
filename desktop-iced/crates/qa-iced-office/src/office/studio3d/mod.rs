@@ -1,18 +1,25 @@
 //! Pure-Rust WGPU 3D Studio (`ActiveDock::Studio3D`) — Blender-inspired viewport, Outliner,
 //! primitive creator, PBR Material & Lighting Inspector, and `.glb` / `.obj` asset I/O.
 
+mod gizmo;
+mod elements;
 mod inspector;
+mod navigation;
 mod viewport;
 
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length};
-use qa_3d_core::{PrimitiveKind, ShadingMode};
+use qa_3d_core::{Edit, Pivot, PrimitiveKind, ShadingMode};
 
 use super::studio_back_button;
 use crate::icons::material_studio_icon;
-use crate::state::{AppRuntime, Message, Studio3DMessage};
+use crate::state::{AppRuntime, Message, ProjectAction, Studio3DMessage};
 use crate::theme::{Palette, flat_button, flat_surface, paper_scroll, rgba};
 use crate::views::{semibold_font, ui_font};
+
+fn edit(command: Edit) -> Message {
+    Message::Studio3D(Studio3DMessage::Edit(command))
+}
 
 fn toolbar_pill<'a>(label: &'a str, active: bool, p: Palette, msg: Message) -> Element<'a, Message> {
     let bg = if active { p.brand_soft } else { p.bg_tint_panel };
@@ -40,15 +47,15 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
 
     // Quick Primitive Creator grid (Blender Shift+A)
     let add_row_1 = row![
-        toolbar_pill("+ 立方体", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Cube))),
-        toolbar_pill("+ 球体", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Sphere))),
-        toolbar_pill("+ 圆柱", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Cylinder))),
+        toolbar_pill("+ 立方体", false, p, edit(Edit::Add { kind: PrimitiveKind::Cube })),
+        toolbar_pill("+ 球体", false, p, edit(Edit::Add { kind: PrimitiveKind::Sphere })),
+        toolbar_pill("+ 圆柱", false, p, edit(Edit::Add { kind: PrimitiveKind::Cylinder })),
     ]
     .spacing(5);
     let add_row_2 = row![
-        toolbar_pill("+ 圆锥", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Cone))),
-        toolbar_pill("+ 圆环", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Torus))),
-        toolbar_pill("+ 平面", false, p, Message::Studio3D(Studio3DMessage::AddPrimitive(PrimitiveKind::Plane))),
+        toolbar_pill("+ 圆锥", false, p, edit(Edit::Add { kind: PrimitiveKind::Cone })),
+        toolbar_pill("+ 圆环", false, p, edit(Edit::Add { kind: PrimitiveKind::Torus })),
+        toolbar_pill("+ 平面", false, p, edit(Edit::Add { kind: PrimitiveKind::Plane })),
     ]
     .spacing(5);
 
@@ -61,6 +68,7 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
                 .color(ink1),
             add_row_1,
             add_row_2,
+            toolbar_pill("+ 贝塞尔路径",false,p,edit(Edit::AddCurve{curve:Default::default()})),
         ]
         .spacing(6),
     )
@@ -70,22 +78,38 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
 
     // Scene Outliner tree
     let mut tree = column![].spacing(3).width(Length::Fill);
-    for node in &st.scene.nodes {
-        let selected = st.scene.selected_id == Some(node.id);
+    let mut collapsed_depth = None;
+    for branch in st.scene.tree_rows() {
+        if collapsed_depth.is_some_and(|depth| branch.depth > depth) { continue; }
+        let node = branch.node;
+        let folded = branch.has_children && st.collapsed.contains(&node.id);
+        collapsed_depth = folded.then_some(branch.depth);
+        let inset = Length::Fixed(branch.depth.min(5) as f32 * 10.0);
+        let toggle: Element<'a, Message> = if branch.has_children {
+            button(text(if folded { "▶" } else { "▼" }).size(10).color(ink2))
+                .padding([4, 3]).width(Length::Fixed(18.0))
+                .style(flat_button(Color::TRANSPARENT, p.bg_tint_hover, ink2, 4.0.into()))
+                .on_press(Message::Studio3D(Studio3DMessage::ToggleBranch(node.id))).into()
+        } else {
+            space::horizontal().width(Length::Fixed(18.0)).into()
+        };
+        let selected = st.scene.is_selected(node.id);
         let row_bg = if selected { p.brand_soft } else { Color::TRANSPARENT };
         let row_hover = if selected { p.brand_soft } else { p.bg_tint_hover };
         let fg = if selected {
             rgba(p.brand_deep)
-        } else if node.visible {
+        } else if branch.visible {
             ink1
         } else {
             ink3
         };
         let eye_label = if node.visible { "显" } else { "隐" };
         let item = row![
+            space::horizontal().width(inset),
+            toggle,
             button(
                 row![
-                    text(if selected { "● " } else { "◦ " })
+                    text(if st.scene.selected_id == Some(node.id) { "● " } else if selected { "◆ " } else if node.is_group { "◇ " } else { "◦ " })
                         .size(10.0)
                         .color(if selected { rgba(p.brand_deep) } else { ink3 }),
                     text(&node.name)
@@ -100,7 +124,12 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             .width(Length::Fill)
             .padding([5, 7])
             .style(flat_button(row_bg, row_hover, fg, 6.0.into()))
-            .on_press(Message::Studio3D(Studio3DMessage::SelectNode(Some(node.id)))),
+            .on_press(edit(if st.extend_selection { Edit::ToggleSelect { id: node.id } }
+                else { Edit::Select { id: node.id } })),
+            button(text(if selected { "−" } else { "+" }).size(12).color(fg))
+                .padding([3, 6])
+                .style(flat_button(row_bg, p.bg_tint_hover, fg, 5.0.into()))
+                .on_press(edit(Edit::ToggleSelect { id: node.id })),
             button(
                 text(eye_label)
                     .size(10.0)
@@ -110,9 +139,9 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             )
             .padding([4, 6])
             .style(flat_button(Color::TRANSPARENT, p.bg_tint_hover, ink2, 5.0.into()))
-            .on_press(Message::Studio3D(Studio3DMessage::ToggleNodeVisible(node.id))),
+            .on_press(edit(Edit::SetVisible { id: node.id, visible: !node.visible })),
         ]
-        .spacing(4)
+        .spacing(2)
         .align_y(Alignment::Center);
         tree = tree.push(item);
     }
@@ -126,13 +155,42 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
                     .shaping(text::Shaping::Advanced)
                     .color(ink1),
                 space::horizontal(),
-                text("点选编辑")
+                text(format!("已选 {}", st.scene.selected_ids().count()))
                     .size(10.2)
                     .font(ui_font())
                     .shaping(text::Shaping::Advanced)
                     .color(ink3),
             ]
             .align_y(Alignment::Center),
+            row![
+                toolbar_pill("全选", false, p, edit(Edit::SelectAll {})),
+                toolbar_pill("取消选择", false, p, edit(Edit::Deselect {})),
+                text("Shift 多选").font(ui_font()).size(10.0).color(ink3),
+            ].spacing(5).align_y(Alignment::Center),
+            row![
+                toolbar_pill("成组", false, p, edit(Edit::Group {})),
+                toolbar_pill("解组", false, p, edit(Edit::Ungroup {})),
+                toolbar_pill("移到根层", false, p, edit(Edit::ClearParent {})),
+            ].spacing(5),
+            row![
+                toolbar_pill("设为父级", false, p, edit(Edit::SetParent {
+                    parent_id: st.scene.selected_id.unwrap_or_default(),
+                })),
+                text("最后选中的是父级").size(10.0).font(ui_font())
+                    .shaping(text::Shaping::Advanced).color(ink3),
+            ].spacing(6).align_y(Alignment::Center),
+            row![
+                toolbar_pill("各自原点", st.scene.pivot == Pivot::Individual, p,
+                    edit(Edit::SetPivot { pivot: Pivot::Individual })),
+                toolbar_pill("公共中心", st.scene.pivot == Pivot::Common, p,
+                    edit(Edit::SetPivot { pivot: Pivot::Common })),
+            ].spacing(5),
+            if let Some(err) = &st.error {
+                text(err).font(ui_font()).size(10.5).shaping(text::Shaping::Advanced)
+                    .color(Color::from_rgb8(198, 57, 52))
+            } else {
+                text("").size(1.0)
+            },
             paper_scroll(tree, p)
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -156,6 +214,26 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
 pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     let st = &app.studio3d;
     let shading = st.scene.shading;
+    let project_action = |action| Message::Studio3D(Studio3DMessage::Project(action));
+    let mut project_info = row![].spacing(6).align_y(Alignment::Center);
+    if !st.project.previous.is_empty() {
+        project_info = project_info.push(toolbar_pill("恢复上次草稿", true, p, project_action(ProjectAction::Recover)));
+        if let Some(dir) = st.project.previous[0].parent() {
+            project_info = project_info.push(toolbar_pill("草稿目录", false, p, Message::OpenDirInOs(dir.to_owned())));
+        }
+    }
+    let status = if st.project.autosave_error.is_some() { "自动保存失败" }
+        else if !st.dirty() { if st.project.path.is_some() { "已保存" } else { "" } }
+        else if st.project.backed_up == Some(st.stamp()) { "草稿已自动保存" } else { "有未保存的更改" };
+    let filename = st.project.path.as_ref().and_then(|p|p.file_name()).map(|n| n.to_string_lossy());
+    let caption = match filename {
+        Some(name) => format!("{} · {status}", name.chars().take(36).collect::<String>()),
+        None => status.to_owned(),
+    };
+    if !caption.is_empty() {
+        project_info = project_info.push(text(caption).font(ui_font()).size(11).color(rgba(p.ink_2))
+            .shaping(text::Shaping::Advanced));
+    }
 
     // ── Top 48px Studio Toolbar ───────────────────────────────────────────────
     let top_bar = container(
@@ -168,6 +246,10 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
                 .wrapping(text::Wrapping::None)
                 .shaping(text::Shaping::Advanced)
                 .color(rgba(p.ink_1)),
+            toolbar_pill("打开工程", false, p, project_action(ProjectAction::Open)),
+            toolbar_pill(if st.project.busy { "读写中…" } else if st.dirty() { "保存工程 *" } else { "保存工程" },
+                st.dirty(), p, project_action(ProjectAction::Save)),
+            toolbar_pill("另存为", false, p, project_action(ProjectAction::SaveAs)),
             // Scene Presets
             toolbar_pill(
                 "工位实验室",
@@ -187,7 +269,7 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             toolbar_pill("材质", shading == ShadingMode::Material, p, Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Material))),
             toolbar_pill("写实光影", shading == ShadingMode::Rendered, p, Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Rendered))),
             // Camera & Overlays
-            toolbar_pill("重置视角", false, p, Message::Studio3D(Studio3DMessage::CameraPreset("hero".into()))),
+            toolbar_pill("默认视角", false, p, Message::Studio3D(Studio3DMessage::CameraPreset("hero".into()))),
             toolbar_pill("顶视", false, p, Message::Studio3D(Studio3DMessage::CameraPreset("top".into()))),
             toolbar_pill(
                 if st.scene.camera.orthographic { "正交" } else { "透视" },
@@ -198,10 +280,17 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             toolbar_pill("网格", st.scene.show_grid, p, Message::Studio3D(Studio3DMessage::ToggleGrid)),
             toolbar_pill("坐标轴", st.scene.show_gizmo, p, Message::Studio3D(Studio3DMessage::ToggleGizmo)),
             space::horizontal(),
+            project_info,
             // History & Asset I/O
-            toolbar_pill("撤销", !st.undo_stack.is_empty(), p, Message::Studio3D(Studio3DMessage::Undo)),
-            toolbar_pill("重做", !st.redo_stack.is_empty(), p, Message::Studio3D(Studio3DMessage::Redo)),
+            toolbar_pill("撤销", !st.undo_stack.is_empty(), p, edit(Edit::Undo {})),
+            toolbar_pill("重做", !st.redo_stack.is_empty(), p, edit(Edit::Redo {})),
             toolbar_pill("导入 .glb/.obj", false, p, Message::Studio3D(Studio3DMessage::ImportAssetPick)),
+            toolbar_pill("视口快照", false, p, Message::Studio3D(Studio3DMessage::Capture {
+                multi: false, selection_only: false,
+            })),
+            toolbar_pill("四视图", false, p, Message::Studio3D(Studio3DMessage::Capture {
+                multi: true, selection_only: false,
+            })),
             toolbar_pill("导出 GLB", false, p, Message::Studio3D(Studio3DMessage::ExportGlb)),
             toolbar_pill(
                 if st.exporting_png { "渲染中…" } else { "导出 PNG" },
@@ -209,7 +298,9 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             ),
         ]
         .spacing(6)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .wrap(),
     )
     .padding([8, 12])
     .width(Length::Fill)
