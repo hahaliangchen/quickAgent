@@ -999,6 +999,47 @@ pub struct ObserverSuggestion {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub struct ObserverGoalState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "default_observer_goal_status")]
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default = "default_observer_max_auto_turns")]
+    pub max_auto_turns: i64,
+    #[serde(default)]
+    pub auto_turns_used: i64,
+    #[serde(default)]
+    pub stagnant_count: i64,
+}
+
+fn default_observer_goal_status() -> String {
+    "idle".to_owned()
+}
+
+fn default_observer_max_auto_turns() -> i64 {
+    8
+}
+
+impl Default for ObserverGoalState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: String::new(),
+            status: default_observer_goal_status(),
+            reason: String::new(),
+            max_auto_turns: default_observer_max_auto_turns(),
+            auto_turns_used: 0,
+            stagnant_count: 0,
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ObserverLink {
     pub observer_task_id: Option<String>,
@@ -1008,6 +1049,8 @@ pub struct ObserverLink {
     pub dismissed_suggestion_ids: Vec<String>,
     #[serde(default)]
     pub dismissed_titles: Vec<String>,
+    #[serde(default)]
+    pub goal: ObserverGoalState,
 }
 
 #[allow(dead_code)]

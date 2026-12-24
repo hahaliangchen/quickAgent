@@ -653,6 +653,7 @@ pub(crate) fn observer_router(state: crate::server::agent_service::AgentServiceS
         .route("/api/blueprint/observer/inspect", post(post_observer_inspect))
         .route("/api/blueprint/observer/chat", post(post_observer_chat))
         .route("/api/blueprint/observer/dismiss", post(post_observer_dismiss))
+        .route("/api/blueprint/observer/goal", post(post_observer_goal))
         .route("/api/blueprint/observer/reset", post(post_observer_reset))
         .route("/agent/blueprint/turn-evidence", get(turn_evidence))
         .route("/agent/blueprint/task-turns", get(task_turns))
@@ -765,6 +766,36 @@ async fn post_observer_chat(
     {
         Ok(observer_task_id) => Json(json!({ "observer_task_id": observer_task_id })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ObserverGoalBody {
+    watched_task_id: String,
+    op: String,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    max_auto_turns: Option<i64>,
+}
+
+async fn post_observer_goal(
+    State(state): State<crate::server::agent_service::AgentServiceState>,
+    Json(body): Json<ObserverGoalBody>,
+) -> Response {
+    let root = state.workspace.root().to_path_buf();
+    let watched = body.watched_task_id.clone();
+    let op = body.op.clone();
+    let goal = body.goal.clone();
+    let max_turns = body.max_auto_turns;
+    let res = tokio::task::spawn_blocking(move || {
+        observer_daemon::apply_goal_action(&root, &watched, &op, goal.as_deref(), max_turns)
+    })
+    .await;
+    match res {
+        Ok(Ok(link)) => Json(json!({ "link": link })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "observer goal update failed" }))).into_response(),
     }
 }
 

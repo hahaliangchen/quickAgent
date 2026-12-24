@@ -308,6 +308,16 @@ pub async fn continue_task(
     Path(task_id): Path<String>,
     Json(request): Json<ContinueTaskRequest>,
 ) -> impl IntoResponse {
+    let root = state.workspace.root().to_path_buf();
+    let tid = task_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::server::builtin_plugins::blueprint::observer_daemon::pause_goal_on_user_action(
+            &root,
+            &tid,
+            "用户已手动接管主会话，自动代理已暂停。",
+        )
+    })
+    .await;
     let (status, data) = send_message(state, task_id, request).await;
     (status, Json(data)).into_response()
 }
@@ -1506,6 +1516,16 @@ pub async fn cancel_task(
     State(state): State<AgentServiceState>,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
+    let root = state.workspace.root().to_path_buf();
+    let tid = task_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::server::builtin_plugins::blueprint::observer_daemon::pause_goal_on_user_action(
+            &root,
+            &tid,
+            "用户已手动停止主会话，自动代理已暂停。",
+        )
+    })
+    .await;
     let (status, data) = cancel_message_task(state, task_id).await;
     (status, Json(data)).into_response()
 }

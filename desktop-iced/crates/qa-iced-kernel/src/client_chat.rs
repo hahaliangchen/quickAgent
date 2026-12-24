@@ -1220,6 +1220,29 @@ impl KernelClient {
         Ok(serde_json::from_value(res["link"].clone()).unwrap_or_default())
     }
 
+    pub fn update_observer_goal(
+        &self,
+        watched_task_id: &str,
+        op: &str,
+        goal: Option<&str>,
+        max_auto_turns: Option<i64>,
+    ) -> Result<ObserverLink> {
+        let mut payload = json!({ "watched_task_id": watched_task_id, "op": op });
+        if let Some(g) = goal {
+            payload["goal"] = json!(g);
+        }
+        if let Some(m) = max_auto_turns {
+            payload["max_auto_turns"] = json!(m);
+        }
+        let res: Value = self.send_json(
+            reqwest::Method::POST,
+            "/api/blueprint/observer/goal",
+            &payload,
+            true,
+        )?;
+        Ok(serde_json::from_value(res["link"].clone()).unwrap_or_default())
+    }
+
     pub fn reset_observer_session(&self, watched_task_id: &str) -> Result<()> {
         let _: Value = self.send_json(
             reqwest::Method::POST,

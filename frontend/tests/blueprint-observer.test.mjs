@@ -372,3 +372,59 @@ test('parseObserverBlueprintNote extracts pure-JS blueprint-js fences with zero 
   assert.doesNotMatch(stripped, /blueprint-js/)
   assert.match(stripped, /已呈报战地蓝图线索：\*\*代码文件预览与原子保存蓝图\*\*/)
 })
+
+test('parseObserverSuggestion parses draft_next, goal actions, and goal_control metadata', () => {
+  const draftSug = parseObserverSuggestion(
+    [
+      '建议补跑测试。',
+      '```observer-suggestion',
+      JSON.stringify({
+        should_interject: true,
+        action: 'draft_next',
+        severity: 'tip',
+        title: '补跑单测',
+        reason: '代码刚改完',
+        interject: '运行 cargo test 验证改动',
+      }),
+      '```',
+    ].join('\n'),
+    77,
+  )
+  assert.ok(draftSug)
+  assert.equal(draftSug.shouldInterject, true)
+  assert.equal(draftSug.action, 'draft_next')
+  assert.equal(draftSug.interject, '运行 cargo test 验证改动')
+
+  const goalSug = parseObserverSuggestion(
+    [
+      '已启用代理。',
+      '```observer-suggestion',
+      JSON.stringify({
+        should_interject: true,
+        action: 'auto_continue',
+        severity: 'tip',
+        title: '开始代理',
+        reason: '自动推进',
+        interject: '先跑 npm run typecheck',
+        goal_control: { op: 'start', goal: '确保类型检查与单测全过', max_auto_turns: 6 },
+      }),
+      '```',
+    ].join('\n'),
+    88,
+  )
+  assert.ok(goalSug)
+  assert.equal(goalSug.action, 'auto_continue')
+  assert.deepEqual(goalSug.goalControl, {
+    op: 'start',
+    goal: '确保类型检查与单测全过',
+    maxAutoTurns: 6,
+  })
+
+  const doneSug = parseObserverSuggestion(
+    '```observer-suggestion\n{"should_interject":true,"action":"goal_done","title":"完成","reason":"全部通过","interject":""}\n```',
+    89,
+  )
+  assert.ok(doneSug)
+  assert.equal(doneSug.shouldInterject, true)
+  assert.equal(doneSug.action, 'goal_done')
+})

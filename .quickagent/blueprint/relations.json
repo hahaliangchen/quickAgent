@@ -401,6 +401,27 @@
       "source_port": "",
       "target_entity": "js:decision.db_workbench.SqlEditorExecutionProposal",
       "target_port": ""
+    },
+    {
+      "id": "rel-30c84031",
+      "invariant": null,
+      "label": "输入框幽灵建议与会话级 Goal 代理的两端实现，对应提案中的交互、状态存放与护栏约定",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 813,
+          "task_id": "task_4499785fcef95494f329de76b5bbaa98",
+          "turn": 2,
+          "updated_at": "2026-12-24T04:45:48.654613467+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.blueprint_observer.ObserverGoalProxy",
+      "source_port": "",
+      "target_entity": "js:decision.blueprint_observer.ObserverDraftAndGoalProposal",
+      "target_port": ""
     }
   ]
 }

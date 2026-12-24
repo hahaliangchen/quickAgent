@@ -124,11 +124,18 @@ pub(crate) fn build_system_prompt(target_task_id: &str, libs: &Libraries) -> Str
 - **轻量自主观察（先搜全局蓝图知识图谱）**：巡检优先调用一次 `blueprint.inspect_session({{ task_id: \"{target_task_id}\" }})` 掌握全局；涉及跨模块或需要核对项目约束时，先调用 `blueprint.search({{ query }})` 共享查看全局已有命名空间、JS 类、关系边和相似类（若有现成只读 `BP.<namespace>.<Class>` 串联查询方法，也可直接在 `run_js` 中调用核实），正常推进时不要做耗时深挖。\n\
 - **理解完整工程意图（拒绝机械抠字眼）**：按时间顺序整合全部 `user_instructions`（后续轮次覆盖早先冲突限制，简短续跑指令继承上一轮实质任务与授权）。对授权隔离环境内分阶段的可逆准备动作，按工程阶段语义理解，绝不做机械字面计数。\n\
 - **默认安静，高阈值介入**：默认主会话正在正常推进；正常时用 1~3 句简明交代“围绕核心目标当前推进到哪一步、是否正常”即可，`should_interject: false`。仅在发现**真红线越界（触碰生产/禁改目标/不可逆破坏）、明显偏离核心目标、反复死循环空转或真实卡死**时才设 `should_interject: true`；对授权测试环境的可逆操作绝不拉 `blocker`/`stop`。若用户已忽略某条旧建议，尊重用户判断，不再重复提醒。\n\
-- 每次回复末尾附精简 JSON 代码块供界面按需渲染确认卡片：\n\
+- **输入框幽灵建议（`draft_next`）**：当主会话处于**中断、报错停下、或本轮已完成但明显有未竟事项/下一步收尾动作**时，可使用 `action: \"draft_next\"`、`should_interject: true`，并在 `interject` 中写一句可直接放进主输入框、用户按 `Tab` 即可采纳的精简下一步指令（没有明确需要补充的下一步时保持 `should_interject: false`）。\n\
+- **会话级 Goal 代理驱动（严守只读，仅由内核代为执行）**：\n\
+  - 当用户在**观察者聊天**里明确要求你代管/盯着这个会话直到某个目标完成（如“帮我盯着跑通单测”），在 `observer-suggestion` JSON 中附带 `\"goal_control\": {{\"op\": \"start\", \"goal\": \"精简目标描述\", \"max_auto_turns\": 8}}`；要求暂停时附带 `{{\"op\": \"pause\"}}`；要求恢复时附带 `{{\"op\": \"resume\"}}`；要求清除时附带 `{{\"op\": \"clear\"}}`。\n\
+  - 仅在收到 `[代理目标模式]` 且目标尚未达成时，才使用：\n\
+    - `action: \"auto_continue\"` + `interject`: 明确的下一步指令（由 Rust 内核经安全护栏校验后自动发给主会话）；\n\
+    - `action: \"goal_done\"`: 目标与关键验收项已全部达标，自动结束代理；\n\
+    - `action: \"need_user\"` + 可选 `interject`: 遇到歧义、高风险操作或连续停滞，暂停代理并把建议草稿交给用户按 `Tab` 接管。\n\
+- 每次回复末尾附精简 JSON 代码块供界面按需渲染确认卡片/输入框建议/代理控制：\n\
 ```observer-suggestion\n\
 {{\"should_interject\": false, \"action\": \"interject\", \"severity\": \"tip\", \"title\": \"\", \"reason\": \"当前推进正常\", \"interject\": \"\"}}\n\
 ```\n\
-（`action` 可选 `\"interject\"` | `\"stop\"` | `\"stop_and_continue\"`；`severity` 可选 `\"tip\"` | `\"warn\"` | `\"blocker\"`。）\n\
+（`action` 可选 `\"interject\"` | `\"stop\"` | `\"stop_and_continue\"` | `\"draft_next\"` | `\"auto_continue\"` | `\"goal_done\"` | `\"need_user\"`；`severity` 可选 `\"tip\"` | `\"warn\"` | `\"blocker\"`。）\n\
 - **职责边界（仅巡检纠偏，不生成蓝图）**：你只负责对照已有蓝图和项目事实做只读巡检、风险预警与纠偏建议，**不要生成或输出任何 `blueprint-js` 或 `blueprint-note` 蓝图代码块**；项目蓝图沉淀由独立的工作流异步整理机制负责。\n"
     ));
     text.push_str("\n/* === RUNTIME HOST SDK (.d.ts) === */\n");

@@ -3,6 +3,7 @@ import { clipboardHasFileUriList, extractClipboardFiles, isPasteShortcut, readFa
 import {AttachmentRail,useAttachmentDraft,type AttachmentSubmission} from './Attachments.tsx'
 import { PREFILL_EVENT, recentPrefill } from './RewindControl.tsx'
 import { draftFor, draftOf, keepDraft, type HeldDraft } from '../composerDraft.ts'
+import { clearComposerGhost, getComposerGhost, subscribeComposerGhost, type ComposerGhostSuggestion } from '../composerGhost.ts'
 import { composerHistory, historyDirection, isCompositionKey, stepHistoryDown, stepHistoryUp, type HistoryStep } from '../composerHistory.ts'
 import { ContextRing } from './ContextRing.tsx'
 import type { ContextUsage } from './contextUsage.ts'
@@ -163,6 +164,11 @@ export function Composer({
   contextUsage?: ContextUsage | undefined
 }) {
   const [savedDraft, setDraft] = useDraft(draftKey)
+  const [ghost, setGhost] = useState<ComposerGhostSuggestion | undefined>(() => getComposerGhost(draftKey))
+  useEffect(() => {
+    setGhost(getComposerGhost(draftKey))
+    return subscribeComposerGhost(draftKey, () => setGhost(getComposerGhost(draftKey)))
+  }, [draftKey])
   // Recalled text is only a preview; the underlying session draft stays intact.
   const [browsing, setBrowsing] = useState<{ key: string; step: HistoryStep } | null>(null)
   const activeHistory = browsing?.key === draftKey ? browsing.step : undefined
@@ -441,6 +447,24 @@ export function Composer({
         return
       }
     }
+    const showGhost = Boolean(!midTurn && !disabled && !submitting && !menuOpen && draft === '' && ghost?.text)
+    if (showGhost && ghost) {
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        setBrowsing(null)
+        setDraft(ghost.text)
+        setCaret(ghost.text.length)
+        clearComposerGhost(draftKey, ghost.id)
+        ghost.onAccept?.()
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        clearComposerGhost(draftKey, ghost.id)
+        ghost.onDismiss?.()
+        return
+      }
+    }
     const input = event.currentTarget
     const overlayOpen = menuOpen || workspaceMenuOpen || permMenuOpen || modelMenuOpen || showRiskConfirm
     const cursor = activeHistory?.cursor ?? null
@@ -608,7 +632,11 @@ export function Composer({
                   })
                 }
               }}
-              placeholder={midTurn ? '补充或纠正方向，回车插话；也可以排队等这轮结束' : placeholder}
+              placeholder={
+                midTurn
+                  ? '补充或纠正方向，回车插话；也可以排队等这轮结束'
+                  : (draft === '' && ghost?.text ? '' : placeholder)
+              }
               aria-label={placeholder}
               onChange={(event) => {
                 setBrowsing(null)
@@ -621,6 +649,16 @@ export function Composer({
               onClick={syncCaret}
               onKeyDown={onKeyDown}
             />
+            {!midTurn && !disabled && !submitting && !menuOpen && draft === '' && ghost?.text && (
+              <>
+                <span className={codexCss.ghostOverlay} aria-hidden="true">
+                  {ghost.text}
+                </span>
+                <span className={codexCss.ghostHint} aria-hidden="true">
+                  Tab 采纳 · Esc 忽略
+                </span>
+              </>
+            )}
           </div>
 
           <div className={codexCss.toolbar}>

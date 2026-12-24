@@ -386,6 +386,9 @@ impl QuickAgentApp {
                     // is never lost when `TasksRefreshed` arrives before `TaskPolled`.
                     if let Some(tid) = self.state.active_task_id.clone() {
                         follow_up.push(self.poll_main_chat(tid));
+                        if self.state.can_observe_active_task() {
+                            follow_up.push(self.load_observer_state());
+                        }
                     }
                 } else if !had_approval && now_approval {
                     send_desktop_notification("QuickAgent", "有工具操作等待您的审批");

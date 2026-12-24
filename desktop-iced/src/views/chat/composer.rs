@@ -344,9 +344,10 @@ pub(in crate::views) fn view_target_composer<'a>(
         );
     }
 
-    if let Some(completion) =
-        view_composer_completion(draft, &app.slash_commands, file_suggestions, target, p)
-    {
+    let completion_opt =
+        view_composer_completion(draft, &app.slash_commands, file_suggestions, target, p);
+    let has_completion_popup = completion_opt.is_some();
+    if let Some(completion) = completion_opt {
         stack_col = stack_col.push(completion);
     }
 
@@ -369,8 +370,17 @@ pub(in crate::views) fn view_target_composer<'a>(
     let has_content = app.composer_has_content(target);
     let mid_turn = running && app.permission_task(target).is_some();
     let show_interject = mid_turn && has_content;
+    let ghost_suggestion = (target == PermissionTarget::Main
+        && !mid_turn
+        && draft.is_empty()
+        && !has_completion_popup)
+        .then(|| app.active_observer_ghost())
+        .flatten();
+    let ghost_active = ghost_suggestion.is_some();
     let active_placeholder = if mid_turn {
         "补充或纠正方向，回车插话；Shift+Enter 换行"
+    } else if let Some(gs) = ghost_suggestion {
+        gs.interject.trim()
     } else {
         placeholder
     };
@@ -437,6 +447,14 @@ pub(in crate::views) fn view_target_composer<'a>(
         .height(Length::Fixed(editor_h))
         .key_binding(move |key_press| {
             let mods = key_press.modifiers;
+            if ghost_active && !mods.command() && !mods.alt() && !mods.control() && !mods.shift() {
+                if matches!(key_press.key, Key::Named(Named::Tab)) {
+                    return Some(text_editor::Binding::Custom(Message::ObserverAcceptGhost));
+                }
+                if matches!(key_press.key, Key::Named(Named::Escape)) {
+                    return Some(text_editor::Binding::Custom(Message::ObserverDismissGhost));
+                }
+            }
             if matches!(key_press.key, Key::Named(Named::Enter)) {
                 if mods.shift() {
                     return Some(text_editor::Binding::Enter);
@@ -466,11 +484,30 @@ pub(in crate::views) fn view_target_composer<'a>(
                 width: 0.0,
                 radius: 0.0.into(),
             },
-            placeholder: rgba(p.ink_3),
+            placeholder: if ghost_active { rgba(p.brand_deep) } else { rgba(p.ink_3) },
             value: rgba(p.ink_1),
             selection: p.brand_soft,
         });
     card_inner = card_inner.push(input);
+    if ghost_active {
+        card_inner = card_inner.push(
+            row![
+                leaf_dot(5.0, brand),
+                text("观察者建议")
+                    .size(10.5)
+                    .font(semibold_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(brand_deep),
+                space::horizontal(),
+                text("Tab 采纳 · Esc 忽略")
+                    .size(10.5)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink3),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        );
+    }
 
     // Left controls: `+` Attach + `PermissionPicker` pill
     let attach_btn = composer_tip(

@@ -70,6 +70,58 @@ pub struct ObserverConfigPatch {
     pub fast_mode: Option<bool>,
 }
 
+pub const DEFAULT_MAX_AUTO_TURNS: i64 = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserverGoalState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub text: String,
+    /// One of `"idle" | "active" | "paused" | "done" | "need_user"`.
+    #[serde(default = "default_goal_status")]
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default = "default_max_auto_turns")]
+    pub max_auto_turns: i64,
+    #[serde(default)]
+    pub auto_turns_used: i64,
+    #[serde(default)]
+    pub stagnant_count: i64,
+}
+
+fn default_goal_status() -> String {
+    "idle".to_owned()
+}
+
+fn default_max_auto_turns() -> i64 {
+    DEFAULT_MAX_AUTO_TURNS
+}
+
+impl Default for ObserverGoalState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: String::new(),
+            status: default_goal_status(),
+            reason: String::new(),
+            max_auto_turns: DEFAULT_MAX_AUTO_TURNS,
+            auto_turns_used: 0,
+            stagnant_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserverGoalControl {
+    pub op: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub max_auto_turns: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserverSuggestionRecord {
     pub id: String,
@@ -80,6 +132,8 @@ pub struct ObserverSuggestionRecord {
     pub reason: String,
     pub interject: String,
     pub source_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_control: Option<ObserverGoalControl>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -93,6 +147,12 @@ pub struct ObserverLinkState {
     pub latest_suggestion: Option<ObserverSuggestionRecord>,
     pub dismissed_ids: Vec<String>,
     pub dismissed_titles: Vec<String>,
+    #[serde(default)]
+    pub goal: ObserverGoalState,
+    #[serde(skip)]
+    pub(crate) last_auto_prompt: String,
+    #[serde(skip)]
+    pub(crate) last_auto_error_sig: String,
 }
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -118,9 +178,32 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             last_suggestion_json TEXT,
             dismissed_ids_json TEXT NOT NULL DEFAULT '[]',
             dismissed_titles_json TEXT NOT NULL DEFAULT '[]',
-            updated_at TEXT NOT NULL DEFAULT ''
+            updated_at TEXT NOT NULL DEFAULT '',
+            goal_enabled INTEGER NOT NULL DEFAULT 0,
+            goal_text TEXT NOT NULL DEFAULT '',
+            goal_status TEXT NOT NULL DEFAULT 'idle',
+            goal_reason TEXT NOT NULL DEFAULT '',
+            max_auto_turns INTEGER NOT NULL DEFAULT 8,
+            auto_turns_used INTEGER NOT NULL DEFAULT 0,
+            last_auto_prompt TEXT NOT NULL DEFAULT '',
+            last_auto_error_sig TEXT NOT NULL DEFAULT '',
+            stagnant_count INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    // Migrate existing SQLite databases created before Goal/draft_next columns existed.
+    for stmt in [
+        "ALTER TABLE blueprint_observer_links ADD COLUMN goal_enabled INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN goal_text TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN goal_status TEXT NOT NULL DEFAULT 'idle'",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN goal_reason TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN max_auto_turns INTEGER NOT NULL DEFAULT 8",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN auto_turns_used INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN last_auto_prompt TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN last_auto_error_sig TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blueprint_observer_links ADD COLUMN stagnant_count INTEGER NOT NULL DEFAULT 0",
+    ] {
+        let _ = conn.execute(stmt, []);
+    }
     Ok(())
 }
 
@@ -218,7 +301,9 @@ fn load_link_conn(conn: &Connection, watched_task_id: &str) -> Result<ObserverLi
     let row = conn
         .query_row(
             "SELECT observer_task_id, last_inspected_seq, last_inspected_at, last_applied_seq,
-                    last_apply_notice, last_suggestion_json, dismissed_ids_json, dismissed_titles_json
+                    last_apply_notice, last_suggestion_json, dismissed_ids_json, dismissed_titles_json,
+                    goal_enabled, goal_text, goal_status, goal_reason,
+                    max_auto_turns, auto_turns_used, last_auto_prompt, last_auto_error_sig, stagnant_count
              FROM blueprint_observer_links WHERE watched_task_id = ?1",
             [watched_task_id],
             |r| {
@@ -230,6 +315,20 @@ fn load_link_conn(conn: &Connection, watched_task_id: &str) -> Result<ObserverLi
                 let last_suggestion_json: Option<String> = r.get(5)?;
                 let dismissed_ids_json: String = r.get(6)?;
                 let dismissed_titles_json: String = r.get(7)?;
+                let goal_enabled = r.get::<_, i64>(8)? != 0;
+                let goal_text: String = r.get(9)?;
+                let goal_status_raw: String = r.get(10)?;
+                let goal_reason: String = r.get(11)?;
+                let max_auto_turns: i64 = r.get::<_, i64>(12)?.clamp(1, 30);
+                let auto_turns_used: i64 = r.get::<_, i64>(13)?.max(0);
+                let last_auto_prompt: String = r.get(14)?;
+                let last_auto_error_sig: String = r.get(15)?;
+                let stagnant_count: i64 = r.get::<_, i64>(16)?.max(0);
+                let goal_status = if goal_status_raw.trim().is_empty() {
+                    "idle".to_owned()
+                } else {
+                    goal_status_raw
+                };
                 Ok(ObserverLinkState {
                     watched_task_id: watched_task_id.to_owned(),
                     observer_task_id: (!obs_id.trim().is_empty()).then_some(obs_id),
@@ -243,6 +342,17 @@ fn load_link_conn(conn: &Connection, watched_task_id: &str) -> Result<ObserverLi
                     dismissed_ids: serde_json::from_str(&dismissed_ids_json).unwrap_or_default(),
                     dismissed_titles: serde_json::from_str(&dismissed_titles_json)
                         .unwrap_or_default(),
+                    goal: ObserverGoalState {
+                        enabled: goal_enabled,
+                        text: goal_text,
+                        status: goal_status,
+                        reason: goal_reason,
+                        max_auto_turns,
+                        auto_turns_used,
+                        stagnant_count,
+                    },
+                    last_auto_prompt,
+                    last_auto_error_sig,
                 })
             },
         )
@@ -279,6 +389,207 @@ fn load_link_conn(conn: &Connection, watched_task_id: &str) -> Result<ObserverLi
         observer_task_id: existing_obs,
         ..Default::default()
     })
+}
+
+fn save_link_goal_conn(conn: &Connection, link: &ObserverLinkState) -> Result<()> {
+    let obs_id = link.observer_task_id.clone().unwrap_or_default();
+    conn.execute(
+        "INSERT INTO blueprint_observer_links
+         (watched_task_id, observer_task_id, last_inspected_seq, last_inspected_at, last_applied_seq,
+          last_apply_notice, last_suggestion_json, dismissed_ids_json, dismissed_titles_json, updated_at,
+          goal_enabled, goal_text, goal_status, goal_reason,
+          max_auto_turns, auto_turns_used, last_auto_prompt, last_auto_error_sig, stagnant_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT(watched_task_id) DO UPDATE SET
+            observer_task_id = CASE WHEN excluded.observer_task_id != '' THEN excluded.observer_task_id ELSE blueprint_observer_links.observer_task_id END,
+            last_suggestion_json = excluded.last_suggestion_json,
+            goal_enabled = excluded.goal_enabled,
+            goal_text = excluded.goal_text,
+            goal_status = excluded.goal_status,
+            goal_reason = excluded.goal_reason,
+            max_auto_turns = excluded.max_auto_turns,
+            auto_turns_used = excluded.auto_turns_used,
+            last_auto_prompt = excluded.last_auto_prompt,
+            last_auto_error_sig = excluded.last_auto_error_sig,
+            stagnant_count = excluded.stagnant_count,
+            updated_at = excluded.updated_at",
+        params![
+            link.watched_task_id,
+            obs_id,
+            link.last_inspected_seq,
+            link.last_inspected_at,
+            link.last_applied_seq,
+            link.last_apply_notice,
+            link.latest_suggestion
+                .as_ref()
+                .and_then(|s| serde_json::to_string(s).ok()),
+            serde_json::to_string(&link.dismissed_ids)?,
+            serde_json::to_string(&link.dismissed_titles)?,
+            chrono::Utc::now().to_rfc3339(),
+            i64::from(link.goal.enabled),
+            link.goal.text,
+            link.goal.status,
+            link.goal.reason,
+            link.goal.max_auto_turns.clamp(1, 30),
+            link.goal.auto_turns_used.max(0),
+            link.last_auto_prompt,
+            link.last_auto_error_sig,
+            link.goal.stagnant_count.max(0),
+        ],
+    )?;
+    Ok(())
+}
+
+fn apply_goal_control_to_link(
+    link: &mut ObserverLinkState,
+    op: &str,
+    goal_text: Option<&str>,
+    max_auto_turns: Option<i64>,
+    reason_override: Option<&str>,
+) {
+    let op_norm = op.trim().to_ascii_lowercase();
+    let max_turns = max_auto_turns
+        .map(|n| n.clamp(1, 30))
+        .unwrap_or(link.goal.max_auto_turns.clamp(1, 30));
+    match op_norm.as_str() {
+        "start" | "enable" | "set" => {
+            let next_text = goal_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| link.goal.text.clone());
+            link.goal.enabled = true;
+            link.goal.text = next_text;
+            link.goal.status = "active".to_owned();
+            link.goal.reason = reason_override.unwrap_or("").trim().to_owned();
+            link.goal.max_auto_turns = max_turns;
+            link.goal.auto_turns_used = 0;
+            link.goal.stagnant_count = 0;
+            link.last_auto_prompt.clear();
+            link.last_auto_error_sig.clear();
+        }
+        "resume" => {
+            if let Some(t) = goal_text.map(str::trim).filter(|s| !s.is_empty()) {
+                link.goal.text = t.to_owned();
+            }
+            if !link.goal.text.trim().is_empty() {
+                link.goal.enabled = true;
+                link.goal.status = "active".to_owned();
+                link.goal.reason = reason_override.unwrap_or("").trim().to_owned();
+                link.goal.max_auto_turns = max_turns;
+                link.goal.stagnant_count = 0;
+                if link.goal.auto_turns_used >= link.goal.max_auto_turns {
+                    link.goal.auto_turns_used = 0;
+                }
+            }
+        }
+        "pause" | "stop" => {
+            link.goal.enabled = false;
+            if link.goal.status != "idle" && link.goal.status != "done" {
+                link.goal.status = "paused".to_owned();
+            }
+            if let Some(r) = reason_override {
+                link.goal.reason = r.trim().to_owned();
+            }
+        }
+        "clear" | "reset" | "disable" => {
+            link.goal = ObserverGoalState::default();
+            link.last_auto_prompt.clear();
+            link.last_auto_error_sig.clear();
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn apply_goal_action(
+    state_root: &Path,
+    watched_task_id: &str,
+    op: &str,
+    goal: Option<&str>,
+    max_auto_turns: Option<i64>,
+) -> Result<ObserverLinkState> {
+    let conn = open_db(state_root)?;
+    ensure_schema(&conn)?;
+    let mut link = load_link_conn(&conn, watched_task_id)?;
+    let op_norm = op.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(
+            op_norm.as_str(),
+            "start" | "enable" | "set" | "resume" | "pause" | "stop" | "clear" | "reset" | "disable"
+        ),
+        "unsupported observer goal op: {op}"
+    );
+    apply_goal_control_to_link(&mut link, &op_norm, goal, max_auto_turns, None);
+    save_link_goal_conn(&conn, &link)?;
+    Ok(link)
+}
+
+/// Guardrail #4: User preemption immediately pauses autonomous Goal mode for this session.
+/// Called ONLY from user-facing HTTP handlers (`continue_task` / `cancel_task`), never from
+/// internal kernel dispatches.
+pub(crate) fn pause_goal_on_user_action(state_root: &Path, task_id: &str, reason: &str) {
+    let Ok(conn) = open_db(state_root) else {
+        return;
+    };
+    if ensure_schema(&conn).is_err() {
+        return;
+    }
+    let Ok(mut link) = load_link_conn(&conn, task_id) else {
+        return;
+    };
+    if !link.goal.enabled || link.goal.status != "active" {
+        return;
+    }
+    link.goal.enabled = false;
+    link.goal.status = "paused".to_owned();
+    link.goal.reason = reason.to_owned();
+    let _ = save_link_goal_conn(&conn, &link);
+}
+
+fn normalize_for_dedup(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Guardrail #3: Deterministic high-risk gate for autonomous Goal continuation.
+/// Any match refuses automatic dispatch and falls back to `need_user` + `draft_next`.
+pub(crate) fn is_high_risk_auto_prompt(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const HIGH_RISK_KEYWORDS: &[&str] = &[
+        "rm -rf",
+        "rm -fr",
+        "drop table",
+        "drop database",
+        "truncate table",
+        "delete from ",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "git clean -fd",
+        "mkfs",
+        "dd if=",
+        "shutdown",
+        "reboot",
+        "sudo ",
+        "chmod -r 777",
+        "发布上线",
+        "发布到生产",
+        "部署生产",
+        "生产环境",
+        "线上环境",
+        "重启生产",
+        "重启线上",
+        "删库",
+        "删除数据库",
+        "清空数据库",
+        "清空生产",
+        "重置仓库",
+        "强制推送",
+        "扩大权限",
+    ];
+    HIGH_RISK_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 pub(crate) fn dismiss_suggestion(
@@ -484,7 +795,8 @@ pub(crate) fn parse_observer_suggestion(
                 && val.is_object()
                 && (val.get("should_interject").is_some()
                     || val.get("interject").is_some()
-                    || val.get("action").is_some())
+                    || val.get("action").is_some()
+                    || val.get("goal_control").is_some())
             {
                 last_parsed = Some(val);
             }
@@ -495,6 +807,10 @@ pub(crate) fn parse_observer_suggestion(
     let action = match rec["action"].as_str().unwrap_or("") {
         "stop" => "stop",
         "stop_and_continue" | "stop_and_interject" => "stop_and_continue",
+        "draft_next" | "placeholder" | "next_draft" => "draft_next",
+        "auto_continue" => "auto_continue",
+        "goal_done" => "goal_done",
+        "need_user" => "need_user",
         _ => "interject",
     }
     .to_owned();
@@ -507,9 +823,35 @@ pub(crate) fn parse_observer_suggestion(
     let title = rec["title"].as_str().unwrap_or("").trim().to_owned();
     let reason = rec["reason"].as_str().unwrap_or("").trim().to_owned();
     let interject = rec["interject"].as_str().unwrap_or("").trim().to_owned();
+    let goal_control = rec.get("goal_control").and_then(|gc| {
+        let obj = gc.as_object()?;
+        let op = obj.get("op").and_then(Value::as_str)?.trim().to_owned();
+        if op.is_empty() {
+            return None;
+        }
+        let goal = obj
+            .get("goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let max_auto_turns = obj
+            .get("max_auto_turns")
+            .and_then(Value::as_i64)
+            .map(|n| n.clamp(1, 30));
+        Some(ObserverGoalControl {
+            op,
+            goal,
+            max_auto_turns,
+        })
+    });
 
-    let actionable = should_interject && (action == "stop" || !interject.is_empty());
-    if !actionable {
+    let requires_action = match action.as_str() {
+        "stop" | "goal_done" | "need_user" => should_interject,
+        "draft_next" | "auto_continue" => should_interject && !interject.is_empty(),
+        _ => should_interject && !interject.is_empty(),
+    };
+    if !requires_action {
         return Some(ObserverSuggestionRecord {
             id: format!("obs:{source_seq}:noop"),
             should_interject: false,
@@ -519,6 +861,7 @@ pub(crate) fn parse_observer_suggestion(
             reason,
             interject: String::new(),
             source_seq,
+            goal_control,
         });
     }
     let id_tail = if !title.is_empty() {
@@ -532,10 +875,13 @@ pub(crate) fn parse_observer_suggestion(
         action: action.clone(),
         severity,
         title: if title.is_empty() {
-            if action == "stop" {
-                "建议停止当前运行".into()
-            } else {
-                "观察者纠偏建议".into()
+            match action.as_str() {
+                "stop" => "建议停止当前运行".into(),
+                "draft_next" => "下一步输入建议".into(),
+                "auto_continue" => "自动代理推进".into(),
+                "goal_done" => "代理目标已完成".into(),
+                "need_user" => "代理暂停等待确认".into(),
+                _ => "观察者纠偏建议".into(),
             }
         } else {
             title
@@ -547,6 +893,7 @@ pub(crate) fn parse_observer_suggestion(
         },
         interject,
         source_seq,
+        goal_control,
     })
 }
 
@@ -760,55 +1107,166 @@ fn task_title_and_workspace(conn: &Connection, state_root: &Path, task_id: &str)
     Ok((title, ws))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ObserverPostTurnAction {
+    AutoContinueMain { prompt: String },
+}
+
+fn load_latest_error_sig(conn: &Connection, task_id: &str) -> String {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.reason.message') FROM agent_task_events
+             WHERE task_id = ?1 AND kind = 'turn/end' ORDER BY seq DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    normalize_for_dedup(row.as_deref().unwrap_or(""))
+}
+
 /// Process a completed Observer turn directly in the Rust kernel:
-/// extracts and persists structured interjection suggestions only.
-/// Blueprint summarization/application is decoupled from Observer and handled
-/// by the dedicated workflow archivist pipeline instead.
+/// extracts structured suggestions (`draft_next` / `interject` / `stop` / `auto_continue` /
+/// `goal_done` / `need_user`), applies any `goal_control` from Observer chat, and enforces
+/// all 5 Goal proxy guardrails before returning an optional automatic main-task prompt.
 pub(crate) fn handle_observer_turn_finished_sync(
     state_root: &Path,
     observer_task_id: &str,
     watched_task_id: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<ObserverPostTurnAction>> {
     let conn = open_db(state_root)?;
     ensure_schema(&conn)?;
     let Some((seq, text)) = load_latest_assistant_message(&conn, observer_task_id)? else {
         return Ok(None);
     };
     let mut link = load_link_conn(&conn, watched_task_id)?;
-    let suggestion = parse_observer_suggestion(&text, seq);
-    if let Some(ref sug) = suggestion {
-        link.latest_suggestion = Some(sug.clone());
+    link.observer_task_id = Some(observer_task_id.to_owned());
+    let mut post_action: Option<ObserverPostTurnAction> = None;
+
+    if let Some(mut sug) = parse_observer_suggestion(&text, seq) {
+        // 1. Apply any explicit goal_control requested by user chatting with the Observer.
+        if let Some(ref gc) = sug.goal_control {
+            apply_goal_control_to_link(
+                &mut link,
+                &gc.op,
+                gc.goal.as_deref(),
+                gc.max_auto_turns,
+                None,
+            );
+        }
+
+        // 2. If session Goal proxy mode is active, evaluate autonomous progression with 5 guardrails.
+        if link.goal.enabled && link.goal.status == "active" {
+            let watched_status: String = conn
+                .query_row(
+                    "SELECT status FROM agent_tasks WHERE id = ?1",
+                    [watched_task_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            let watched_busy = matches!(watched_status.as_str(), "running" | "cancelling");
+
+            match sug.action.as_str() {
+                "goal_done" if sug.should_interject => {
+                    link.goal.enabled = false;
+                    link.goal.status = "done".to_owned();
+                    link.goal.reason = if sug.reason.is_empty() {
+                        "目标验收通过，代理已自动结束。".to_owned()
+                    } else {
+                        sug.reason.clone()
+                    };
+                    link.goal.stagnant_count = 0;
+                }
+                "need_user" if sug.should_interject => {
+                    link.goal.enabled = false;
+                    link.goal.status = "need_user".to_owned();
+                    link.goal.reason = if sug.reason.is_empty() {
+                        "需要你确认后再继续。".to_owned()
+                    } else {
+                        sug.reason.clone()
+                    };
+                    // Convert non-empty interject into ghost text draft_next for seamless handoff.
+                    if !sug.interject.trim().is_empty() {
+                        sug.action = "draft_next".to_owned();
+                        sug.id = format!("obs:{seq}:draft_next:{}", sug.title);
+                    }
+                }
+                "auto_continue" if sug.should_interject && !sug.interject.trim().is_empty() => {
+                    let next_prompt = sug.interject.trim().to_owned();
+                    let next_norm = normalize_for_dedup(&next_prompt);
+                    let prev_norm = normalize_for_dedup(&link.last_auto_prompt);
+                    let err_sig = load_latest_error_sig(&conn, watched_task_id);
+                    let same_prompt = !next_norm.is_empty() && next_norm == prev_norm;
+                    let same_error = !err_sig.is_empty() && err_sig == link.last_auto_error_sig;
+
+                    if same_prompt || same_error {
+                        link.goal.stagnant_count += 1;
+                    } else {
+                        link.goal.stagnant_count = 0;
+                    }
+
+                    // Guardrail #1: Max auto-turns cap.
+                    if link.goal.auto_turns_used >= link.goal.max_auto_turns {
+                        let reason = format!(
+                            "已达到自动代理上限（{}/{} 轮），请确认后继续或调整目标。",
+                            link.goal.auto_turns_used, link.goal.max_auto_turns
+                        );
+                        link.goal.enabled = false;
+                        link.goal.status = "need_user".to_owned();
+                        link.goal.reason = reason.clone();
+                        sug.action = "draft_next".to_owned();
+                        sug.reason = reason;
+                        sug.title = "达到自动代理轮数上限".to_owned();
+                        sug.id = format!("obs:{seq}:draft_next:max_turns");
+                    }
+                    // Guardrail #2: Stagnation / duplicate circuit breaker.
+                    else if link.goal.stagnant_count >= 2 || same_prompt {
+                        let reason = "连续推进出现重复指令或相同报错，已暂停自动代理等待你确认。"
+                            .to_owned();
+                        link.goal.enabled = false;
+                        link.goal.status = "need_user".to_owned();
+                        link.goal.reason = reason.clone();
+                        sug.action = "draft_next".to_owned();
+                        sug.reason = reason;
+                        sug.title = "检测到停滞，已暂停自动代理".to_owned();
+                        sug.id = format!("obs:{seq}:draft_next:stagnant");
+                    }
+                    // Guardrail #3: High-risk action gate.
+                    else if is_high_risk_auto_prompt(&next_prompt) {
+                        let reason = "下一步涉及高风险操作（如删除/生产/发布/强推等），已拦截自动执行等待你确认。"
+                            .to_owned();
+                        link.goal.enabled = false;
+                        link.goal.status = "need_user".to_owned();
+                        link.goal.reason = reason.clone();
+                        sug.action = "draft_next".to_owned();
+                        sug.severity = "blocker".to_owned();
+                        sug.reason = reason;
+                        sug.title = "高风险操作已拦截，需手动确认".to_owned();
+                        sug.id = format!("obs:{seq}:draft_next:high_risk");
+                    }
+                    // Guardrail #5: Only auto-dispatch when main session is idle.
+                    else if !watched_busy {
+                        link.goal.auto_turns_used += 1;
+                        link.last_auto_prompt = next_prompt.clone();
+                        link.last_auto_error_sig = err_sig;
+                        post_action = Some(ObserverPostTurnAction::AutoContinueMain {
+                            prompt: next_prompt,
+                        });
+                        // Mark this suggestion consumed so it doesn't linger as a popup.
+                        sug.should_interject = false;
+                        sug.id = format!("obs:{seq}:auto_dispatched");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        link.latest_suggestion = Some(sug);
     }
-    let notice: Option<String> = None;
 
-    conn.execute(
-        "INSERT INTO blueprint_observer_links
-         (watched_task_id, observer_task_id, last_inspected_seq, last_inspected_at, last_applied_seq,
-          last_apply_notice, last_suggestion_json, dismissed_ids_json, dismissed_titles_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(watched_task_id) DO UPDATE SET
-            observer_task_id = excluded.observer_task_id,
-            last_applied_seq = excluded.last_applied_seq,
-            last_apply_notice = excluded.last_apply_notice,
-            last_suggestion_json = excluded.last_suggestion_json,
-            updated_at = excluded.updated_at",
-        params![
-            watched_task_id,
-            observer_task_id,
-            link.last_inspected_seq,
-            link.last_inspected_at,
-            link.last_applied_seq,
-            link.last_apply_notice,
-            link.latest_suggestion
-                .as_ref()
-                .and_then(|s| serde_json::to_string(s).ok()),
-            serde_json::to_string(&link.dismissed_ids)?,
-            serde_json::to_string(&link.dismissed_titles)?,
-            chrono::Utc::now().to_rfc3339(),
-        ],
-    )?;
-
-    Ok(notice)
+    save_link_goal_conn(&conn, &link)?;
+    Ok(post_action)
 }
 
 fn ensure_observer_session_conn(
@@ -881,6 +1339,7 @@ fn build_inspect_prompt(
     watched_status: &str,
     detail: Option<&str>,
     dismissed_titles: &[String],
+    goal: &ObserverGoalState,
 ) -> String {
     let detail_note = detail
         .map(str::trim)
@@ -895,7 +1354,17 @@ fn build_inspect_prompt(
             dismissed_titles.join("」「")
         )
     };
-    match trigger_kind {
+    let goal_note = if goal.enabled && goal.status == "active" {
+        format!(
+            "\n[代理目标模式] 当前正在代理驱动主会话完成目标：「{}」（已自动推进 {}/{} 轮）。请核实目标是否已达标：未达标且无高风险时输出 action=\"auto_continue\" 并给出精简明确的下一步 interject 指令；已达标输出 action=\"goal_done\"；有歧义/停滞/高风险输出 action=\"need_user\"。",
+            goal.text.trim(),
+            goal.auto_turns_used,
+            goal.max_auto_turns,
+        )
+    } else {
+        String::new()
+    };
+    let base = match trigger_kind {
         "blueprint_report" => format!(
             "[主会话动态] 请围绕本轮核心目标复盘主会话截至目前的进展、关键风险与遗漏点；仅给出巡检与纠偏结论即可（无需生成蓝图）。{dismissed_note}"
         ),
@@ -914,7 +1383,8 @@ fn build_inspect_prompt(
         _ => format!(
             "[主会话动态] 用户手动触发巡检{detail_note}（状态：{watched_status}）。请围绕本轮核心目标自主判断主会话当前主线进展与是否需要提醒。{dismissed_note}"
         ),
-    }
+    };
+    format!("{base}{goal_note}")
 }
 
 pub(crate) async fn dispatch_observer_prompt(
@@ -1008,8 +1478,8 @@ pub(crate) async fn trigger_inspect(
 ) -> Result<String> {
     let root = state.workspace.root().to_path_buf();
     let wid = watched_task_id.clone();
-    let (watched_status, latest_seq, dismissed_titles) =
-        tokio::task::spawn_blocking(move || -> Result<(String, i64, Vec<String>)> {
+    let (watched_status, latest_seq, dismissed_titles, goal) =
+        tokio::task::spawn_blocking(move || -> Result<(String, i64, Vec<String>, ObserverGoalState)> {
             let conn = open_db(&root)?;
             ensure_schema(&conn)?;
             let status: String = conn
@@ -1028,7 +1498,7 @@ pub(crate) async fn trigger_inspect(
                 )
                 .unwrap_or(0);
             let link = load_link_conn(&conn, &wid)?;
-            Ok((status, seq, link.dismissed_titles))
+            Ok((status, seq, link.dismissed_titles, link.goal))
         })
         .await??;
 
@@ -1037,6 +1507,7 @@ pub(crate) async fn trigger_inspect(
         &watched_status,
         detail.as_deref(),
         &dismissed_titles,
+        &goal,
     );
     let is_auto = !matches!(trigger_kind.as_str(), "manual" | "blueprint_report");
     dispatch_observer_prompt(state, watched_task_id, prompt, Some(latest_seq), is_auto).await
@@ -1069,13 +1540,54 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
                 handle_observer_turn_finished_sync(&root_apply, &obs_id, &wid)
             })
             .await;
-            if let Ok(Err(err)) = res {
-                tracing::warn!(
-                    observer_task_id = %tid,
-                    watched_task_id = %watched_task_id,
-                    error = %err,
-                    "observer post-turn blueprint sync failed"
-                );
+            match res {
+                Ok(Ok(Some(ObserverPostTurnAction::AutoContinueMain { prompt }))) => {
+                    tracing::info!(
+                        observer_task_id = %tid,
+                        watched_task_id = %watched_task_id,
+                        "kernel auto-driving watched task for active observer goal"
+                    );
+                    let req = ContinueTaskRequest {
+                        program_resource: None,
+                        prompt,
+                        content: Vec::new(),
+                        request_id: Some(format!("kernel-obs-goal-{}", uuid_like())),
+                        model: None,
+                        provider: None,
+                        reasoning_effort: None,
+                        fast_mode: None,
+                        permission_mode: None,
+                    };
+                    if let Err(err) = agent_service::dispatch_internal_turn(
+                        state.clone(),
+                        watched_task_id.clone(),
+                        req,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            watched_task_id = %watched_task_id,
+                            error = %err,
+                            "observer goal auto-continue dispatch failed"
+                        );
+                        let root_fail = root.clone();
+                        let wid_fail = watched_task_id.clone();
+                        let msg = format!("自动续跑主会话失败：{err}");
+                        let _ = tokio::task::spawn_blocking(move || {
+                            pause_goal_on_user_action(&root_fail, &wid_fail, &msg)
+                        })
+                        .await;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        observer_task_id = %tid,
+                        watched_task_id = %watched_task_id,
+                        error = %err,
+                        "observer post-turn sync failed"
+                    );
+                }
+                _ => {}
             }
             return;
         }
@@ -1085,7 +1597,9 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
             let conn = open_db(&root)?;
             ensure_schema(&conn)?;
             let cfg = load_config_conn(&conn)?;
-            if !cfg.enabled || !cfg.auto_inspect {
+            let pre_link = load_link_conn(&conn, &tid)?;
+            let goal_active = pre_link.goal.enabled && pre_link.goal.status == "active";
+            if !goal_active && (!cfg.enabled || !cfg.auto_inspect) {
                 return Ok(None);
             }
             // Never observe blueprint/observer/plugin sessions or subagents.
@@ -1166,6 +1680,7 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
 
             let now_ms = chrono::Utc::now().timestamp_millis();
             if trigger_kind != "turn_failed"
+                && !(link.goal.enabled && link.goal.status == "active")
                 && link.last_inspected_at > 0
                 && now_ms.saturating_sub(link.last_inspected_at) < OBSERVER_COOLDOWN_MS
             {

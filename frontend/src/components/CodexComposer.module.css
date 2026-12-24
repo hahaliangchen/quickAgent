@@ -865,3 +865,48 @@
   background: #282723;
   box-shadow: 0 12px 42px rgba(0, 0, 0, 0.44);
 }
+
+.ghostOverlay {
+  position: absolute;
+  inset: 0;
+  padding: 2px 132px 0 0;
+  font: inherit;
+  line-height: 22px;
+  color: var(--codex-text-muted, #6b7280);
+  opacity: 0.72;
+  font-style: italic;
+  white-space: pre-wrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+}
+
+:global(body[data-ds-dark-theme]) .ghostOverlay {
+  color: #a1a1aa;
+}
+
+.ghostHint {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 550;
+  color: #047857;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  pointer-events: none;
+  user-select: none;
+}
+
+:global(body[data-ds-dark-theme]) .ghostHint {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(110, 231, 183, 0.3);
+}

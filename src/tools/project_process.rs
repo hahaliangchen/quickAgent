@@ -932,8 +932,44 @@ fn discover_managed_node_in(env_var: &dyn Fn(&str) -> Option<PathBuf>) -> Option
         if let Some(found) = highest_version_node_in(&h.join(".local/share/mise/installs/node"), subpaths) {
             return Some(found);
         }
+        let local_bin = h.join(".local/bin").join(exe_name);
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+        // 4. Standalone extracted Node.js archives (e.g. `~/.local/node-v22.22.1/bin/node`, `~/node-v*/bin/node`)
+        for parent_dir in [h.join(".local"), h.clone()] {
+            if let Some(found) = highest_prefixed_node_in(&parent_dir, subpaths) {
+                return Some(found);
+            }
+        }
+    }
+    if !cfg!(windows) {
+        if let Some(found) = highest_prefixed_node_in(Path::new("/opt"), &["bin/node"]) {
+            return Some(found);
+        }
     }
     None
+}
+
+fn highest_prefixed_node_in(parent_dir: &Path, subpaths: &[&str]) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(parent_dir).ok()?;
+    let mut candidates: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        let Some(rest) = name_str.strip_prefix("node-") else { continue };
+        let Some(ver) = parse_semver_dir_name(rest) else { continue };
+        let root = entry.path();
+        for sub in subpaths {
+            let exe = root.join(sub);
+            if exe.is_file() {
+                candidates.push((ver, exe));
+                break;
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
 }
 
 fn node_npm() -> Result<(PathBuf, PathBuf)> {

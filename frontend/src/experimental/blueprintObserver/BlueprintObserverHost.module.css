@@ -1024,3 +1024,106 @@
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
   pointer-events: none;
 }
+
+.goalBar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  background: rgba(16, 185, 129, 0.08);
+  font-size: 12px;
+}
+
+.goalBar[data-status='paused'],
+.goalBar[data-status='need_user'] {
+  border-color: rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.goalBar[data-status='done'] {
+  border-color: rgba(59, 130, 246, 0.32);
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.goalBarTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.goalBadge {
+  font-weight: 650;
+  color: #047857;
+}
+
+.goalBar[data-status='paused'] .goalBadge,
+.goalBar[data-status='need_user'] .goalBadge {
+  color: #b45309;
+}
+
+.goalBar[data-status='done'] .goalBadge {
+  color: #1d4ed8;
+}
+
+:global(body[data-ds-dark-theme]) .goalBadge {
+  color: #6ee7b7;
+}
+
+:global(body[data-ds-dark-theme]) .goalBar[data-status='paused'] .goalBadge,
+:global(body[data-ds-dark-theme]) .goalBar[data-status='need_user'] .goalBadge {
+  color: #fcd34d;
+}
+
+:global(body[data-ds-dark-theme]) .goalBar[data-status='done'] .goalBadge {
+  color: #93c5fd;
+}
+
+.goalTurns {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.goalText {
+  opacity: 0.9;
+  line-height: 1.4;
+}
+
+.goalReason {
+  opacity: 0.72;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.goalActions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.goalActionBtn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.75);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+:global(body[data-ds-dark-theme]) .goalActionBtn {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.goalActionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

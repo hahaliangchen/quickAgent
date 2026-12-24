@@ -146,6 +146,72 @@ impl QuickAgentApp {
                     Message::ObserverActionDone,
                 )
             }
+            Message::ObserverAcceptGhost => {
+                let Some(sug) = self.state.active_observer_ghost().cloned() else {
+                    return Task::none();
+                };
+                let text = sug.interject.trim().to_owned();
+                if text.is_empty() {
+                    return Task::none();
+                }
+                self.state.draft = text.clone();
+                self.state.draft_editor = iced::widget::text_editor::Content::with_text(&text);
+                if let (Some(client), Some(tid)) =
+                    (self.state.client.clone(), self.state.active_task_id.clone())
+                {
+                    let sid = sug.id.clone();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                client
+                                    .dismiss_observer_suggestion(&tid, &sid)
+                                    .map(|_| "已采纳建议到输入框".into())
+                                    .map_err(|e| format!("{e:#}"))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("{e}")))
+                        },
+                        Message::ObserverActionDone,
+                    );
+                }
+                Task::none()
+            }
+            Message::ObserverDismissGhost => {
+                let Some(sug) = self.state.active_observer_ghost().cloned() else {
+                    return Task::none();
+                };
+                self.update(Message::ObserverDismissSuggestion(sug.id))
+            }
+            Message::ObserverGoalAction {
+                op,
+                goal,
+                max_auto_turns,
+            } => {
+                let (Some(client), Some(tid)) =
+                    (self.state.client.clone(), self.state.active_task_id.clone())
+                else {
+                    return Task::none();
+                };
+                let toast = match op.as_str() {
+                    "pause" => "已暂停目标代理",
+                    "resume" => "已恢复目标代理",
+                    "clear" => "已清除代理目标",
+                    _ => "已更新代理目标",
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            client
+                                .update_observer_goal(&tid, &op, goal.as_deref(), max_auto_turns)
+                                .map(|_| toast.into())
+                                .map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("{e}")))
+                    },
+                    Message::ObserverActionDone,
+                )
+            }
             Message::ObserverDismissSuggestion(sid) => {
                 let (Some(client), Some(tid)) =
                     (self.state.client.clone(), self.state.active_task_id.clone())

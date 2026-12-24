@@ -193,7 +193,8 @@ pub(crate) async fn execute_allowlisted(
         }
     };
 
-    let mut command = crate::tools::process_sandbox::command(executable, workspace.root(), &cwd, boundary)?;
+    let mut command = crate::tools::process_sandbox::command(executable.clone(), workspace.root(), &cwd, boundary)?;
+    apply_program_path(&mut command, Path::new(&executable));
     command
         .args(&request.args)
         .current_dir(&cwd)
@@ -465,28 +466,73 @@ fn resolve_project_path(root: &Path, raw: &str) -> Result<(PathBuf, String)> {
     Ok((canonical, relative))
 }
 
+fn apply_program_path(command: &mut tokio::process::Command, executable: &Path) {
+    let mut directories = Vec::new();
+    if let Some(parent) = executable.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        directories.push(parent.to_path_buf());
+    }
+    if let Ok(node) = crate::tools::project_process::resolve_node_executable()
+        && let Some(parent) = node.parent()
+    {
+        directories.push(parent.to_path_buf());
+    }
+    if let Some(inherited) = std::env::var_os("PATH") {
+        directories.extend(std::env::split_paths(&inherited));
+    }
+    directories.extend(crate::tools::shell_environment::existing_standard_toolchain_dirs());
+    let unique = crate::tools::shell_environment::deduplicate_path_dirs(directories, cfg!(windows));
+    if let Ok(joined) = std::env::join_paths(unique) {
+        command.env("PATH", joined);
+    }
+}
+
+fn program_candidate_names(program: &str, is_windows: bool) -> Vec<String> {
+    if is_windows {
+        if matches!(program, "npm" | "npx" | "pnpm" | "yarn") {
+            vec![format!("{program}.cmd"), format!("{program}.exe"), format!("{program}.bat")]
+        } else {
+            vec![format!("{program}.exe")]
+        }
+    } else if program == "python" {
+        // Many Linux distributions install Python 3 only as `python3`.
+        vec!["python".to_owned(), "python3".to_owned()]
+    } else {
+        vec![program.to_owned()]
+    }
+}
+
+fn resolve_program_in_dirs(program: &str, dirs: &[PathBuf], is_windows: bool) -> Option<PathBuf> {
+    let names = program_candidate_names(program, is_windows);
+    for name in &names {
+        for directory in dirs {
+            let candidate = directory.join(name);
+            if directory.is_absolute() && candidate.is_file() {
+                // Executable dispatchers such as rustup depend on argv[0].
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_program(program: &str) -> Result<PathBuf> {
     if program == "node" {
         return crate::tools::project_process::resolve_node_executable();
     }
-    let executable = if cfg!(windows) {
-        format!("{program}.exe")
-    } else {
-        program.to_owned()
-    };
-    // Many Linux distributions install Python 3 only as `python3`.
-    let fallback = (program == "python" && !cfg!(windows)).then_some("python3");
-    let paths = std::env::var_os("PATH")
+    let mut paths = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .unwrap_or_default();
-    for name in std::iter::once(executable.as_str()).chain(fallback) {
-        for directory in &paths {
-            let candidate = directory.join(name);
-            if directory.is_absolute() && candidate.is_file() {
-                // Executable dispatchers such as rustup depend on argv[0].
-                return Ok(candidate);
-            }
-        }
+    if let Ok(node) = crate::tools::project_process::resolve_node_executable()
+        && let Some(node_dir) = node.parent()
+    {
+        paths.push(node_dir.to_path_buf());
+    }
+    paths.extend(crate::tools::shell_environment::existing_standard_toolchain_dirs());
+    let unique = crate::tools::shell_environment::deduplicate_path_dirs(paths, cfg!(windows));
+    if let Some(found) = resolve_program_in_dirs(program, &unique, cfg!(windows)) {
+        return Ok(found);
     }
     anyhow::bail!("supported program '{program}' was not found in the host PATH")
 }
@@ -572,5 +618,37 @@ mod tests {
         cancel.cancel();
         assert_eq!(task.await.unwrap()["outcome"], "cancelled");
         let _ = root;
+    }
+
+    #[test]
+    fn resolve_program_in_dirs_supports_toolchain_dirs_and_windows_npm_cmd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_bin = tmp.path().join(".cargo").join("bin");
+        let node_bin = tmp.path().join("node-v22.22.1").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        std::fs::create_dir_all(&node_bin).unwrap();
+
+        std::fs::write(cargo_bin.join("cargo"), "").unwrap();
+        std::fs::write(node_bin.join("npm"), "").unwrap();
+        let dirs = vec![cargo_bin.clone(), node_bin.clone()];
+        assert_eq!(
+            resolve_program_in_dirs("cargo", &dirs, false),
+            Some(cargo_bin.join("cargo"))
+        );
+        assert_eq!(
+            resolve_program_in_dirs("npm", &dirs, false),
+            Some(node_bin.join("npm"))
+        );
+
+        std::fs::write(cargo_bin.join("cargo.exe"), "").unwrap();
+        std::fs::write(node_bin.join("npm.cmd"), "").unwrap();
+        assert_eq!(
+            resolve_program_in_dirs("cargo", &dirs, true),
+            Some(cargo_bin.join("cargo.exe"))
+        );
+        assert_eq!(
+            resolve_program_in_dirs("npm", &dirs, true),
+            Some(node_bin.join("npm.cmd"))
+        );
     }
 }

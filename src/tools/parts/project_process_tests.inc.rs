@@ -787,5 +787,19 @@
         };
         assert_eq!(super::discover_managed_node_in(&env_volta), Some(volta_exe));
 
+        // Standalone tarball extracted under `~/.local/node-v22.22.1/`.
+        let fake_home = root.join("home");
+        let sub = if cfg!(windows) { "node.exe" } else { "bin/node" };
+        let n20 = fake_home.join(".local/node-v20.11.0").join(sub);
+        let n22 = fake_home.join(".local/node-v22.22.1").join(sub);
+        std::fs::create_dir_all(n20.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(n22.parent().unwrap()).unwrap();
+        std::fs::write(&n20, b"").unwrap();
+        std::fs::write(&n22, b"").unwrap();
+        assert_eq!(
+            super::highest_prefixed_node_in(&fake_home.join(".local"), &[sub]),
+            Some(n22)
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1997,3 +1997,170 @@ fn class_ast_patches_are_immediately_visible_to_graph_and_vm() {
     let state = vm.append_segment("return new BP.app.entry.Child().prove();", libs, true).unwrap();
     assert!(matches!(state, State::Returned(value) if value == json!(42)));
 }
+
+#[test]
+fn observer_draft_next_and_goal_guardrails_work_end_to_end() {
+    let state_dir = tempfile::TempDir::new().unwrap();
+    let project_dir = tempfile::TempDir::new().unwrap();
+    let conn = crate::server::agent_service::open_db(state_dir.path()).unwrap();
+    conn.execute(
+        "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('task_g1','修复单测','gpt-6.2-sol','completed','2026-12-24T00:00:00Z','2026-12-24T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_session_meta(task_id,title,archived,workspace,kind) VALUES ('task_g1','修复单测',0,?1,'code')",
+        [project_dir.path().to_string_lossy().as_ref()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('task_obs_g1','观察','gpt-6.2-sol','completed','2026-12-24T00:00:01Z','2026-12-24T00:00:01Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_session_meta(task_id,title,archived,workspace,kind,watched_task_id) VALUES ('task_obs_g1','[观察者] 修复单测',1,?1,'observer','task_g1')",
+        [project_dir.path().to_string_lossy().as_ref()],
+    )
+    .unwrap();
+
+    let push_obs = |seq: i64, text: &str| {
+        let ev = serde_json::json!({
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] }
+        });
+        conn.execute(
+            "INSERT INTO agent_task_events(task_id,seq,timestamp,kind,data) VALUES ('task_obs_g1',?1,1700000000,'assistant/message',?2)",
+            rusqlite::params![seq, ev.to_string()],
+        )
+        .unwrap();
+    };
+
+    // 1. Parse draft_next
+    let draft = super::observer_daemon::parse_observer_suggestion(
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"draft_next\",\"severity\":\"tip\",\"title\":\"继续跑测试\",\"reason\":\"刚修完代码\",\"interject\":\"运行 cargo test 验证修复\"}\n```",
+        10,
+    )
+    .unwrap();
+    assert_eq!(draft.action, "draft_next");
+    assert!(draft.should_interject);
+    assert_eq!(draft.interject, "运行 cargo test 验证修复");
+
+    // 2. Observer chat starts Goal mode via goal_control + emits auto_continue -> dispatches turn 1/2
+    push_obs(
+        1,
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"auto_continue\",\"severity\":\"tip\",\"title\":\"启动代理\",\"reason\":\"开始盯测\",\"interject\":\"先跑 cargo test --lib\",\"goal_control\":{\"op\":\"start\",\"goal\":\"跑通全部单测\",\"max_auto_turns\":2}}\n```",
+    );
+    let act1 = super::observer_daemon::handle_observer_turn_finished_sync(
+        state_dir.path(),
+        "task_obs_g1",
+        "task_g1",
+    )
+    .unwrap();
+    assert!(matches!(
+        act1,
+        Some(super::observer_daemon::ObserverPostTurnAction::AutoContinueMain { ref prompt })
+        if prompt == "先跑 cargo test --lib"
+    ));
+    let link1 = super::observer_daemon::load_link(state_dir.path(), "task_g1").unwrap();
+    assert!(link1.goal.enabled);
+    assert_eq!(link1.goal.status, "active");
+    assert_eq!(link1.goal.auto_turns_used, 1);
+
+    // 3. Guardrail #2: Duplicate prompt triggers circuit breaker -> need_user + draft_next
+    push_obs(
+        2,
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"auto_continue\",\"severity\":\"tip\",\"title\":\"重复\",\"reason\":\"retry\",\"interject\":\"先跑 cargo test --lib\"}\n```",
+    );
+    let act2 = super::observer_daemon::handle_observer_turn_finished_sync(
+        state_dir.path(),
+        "task_obs_g1",
+        "task_g1",
+    )
+    .unwrap();
+    assert!(act2.is_none());
+    let link2 = super::observer_daemon::load_link(state_dir.path(), "task_g1").unwrap();
+    assert!(!link2.goal.enabled);
+    assert_eq!(link2.goal.status, "need_user");
+    assert_eq!(link2.latest_suggestion.as_ref().unwrap().action, "draft_next");
+
+    // 4. Resume + Guardrail #3: High-risk prompt is intercepted -> need_user + draft_next
+    super::observer_daemon::apply_goal_action(
+        state_dir.path(),
+        "task_g1",
+        "resume",
+        None,
+        Some(2),
+    )
+    .unwrap();
+    push_obs(
+        3,
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"auto_continue\",\"severity\":\"tip\",\"title\":\"清理\",\"reason\":\"清理\",\"interject\":\"执行 rm -rf /tmp/prod 并发布上线\"}\n```",
+    );
+    let act3 = super::observer_daemon::handle_observer_turn_finished_sync(
+        state_dir.path(),
+        "task_obs_g1",
+        "task_g1",
+    )
+    .unwrap();
+    assert!(act3.is_none());
+    let link3 = super::observer_daemon::load_link(state_dir.path(), "task_g1").unwrap();
+    assert!(!link3.goal.enabled);
+    assert_eq!(link3.goal.status, "need_user");
+    assert_eq!(link3.latest_suggestion.as_ref().unwrap().severity, "blocker");
+    assert_eq!(link3.latest_suggestion.as_ref().unwrap().action, "draft_next");
+
+    // 5. Resume + Guardrail #1: Max auto-turns cap (already used 1, run 2nd -> hit cap on 3rd)
+    super::observer_daemon::apply_goal_action(
+        state_dir.path(),
+        "task_g1",
+        "resume",
+        None,
+        Some(2),
+    )
+    .unwrap();
+    push_obs(
+        4,
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"auto_continue\",\"severity\":\"tip\",\"title\":\"第二步\",\"reason\":\"继续修复\",\"interject\":\"修复断言失败\"}\n```",
+    );
+    let act4 = super::observer_daemon::handle_observer_turn_finished_sync(
+        state_dir.path(),
+        "task_obs_g1",
+        "task_g1",
+    )
+    .unwrap();
+    assert!(act4.is_some());
+    push_obs(
+        5,
+        "```observer-suggestion\n{\"should_interject\":true,\"action\":\"auto_continue\",\"severity\":\"tip\",\"title\":\"第三步\",\"reason\":\"超上限\",\"interject\":\"再跑一次全量集成测试\"}\n```",
+    );
+    let act5 = super::observer_daemon::handle_observer_turn_finished_sync(
+        state_dir.path(),
+        "task_obs_g1",
+        "task_g1",
+    )
+    .unwrap();
+    assert!(act5.is_none());
+    let link5 = super::observer_daemon::load_link(state_dir.path(), "task_g1").unwrap();
+    assert!(!link5.goal.enabled);
+    assert_eq!(link5.goal.status, "need_user");
+    assert!(link5.goal.reason.contains("上限"));
+
+    // 6. Guardrail #4: User preemption pauses active goal immediately
+    super::observer_daemon::apply_goal_action(
+        state_dir.path(),
+        "task_g1",
+        "start",
+        Some("新目标"),
+        Some(5),
+    )
+    .unwrap();
+    super::observer_daemon::pause_goal_on_user_action(
+        state_dir.path(),
+        "task_g1",
+        "用户已手动接管",
+    );
+    let link6 = super::observer_daemon::load_link(state_dir.path(), "task_g1").unwrap();
+    assert!(!link6.goal.enabled);
+    assert_eq!(link6.goal.status, "paused");
+    assert_eq!(link6.goal.reason, "用户已手动接管");
+}

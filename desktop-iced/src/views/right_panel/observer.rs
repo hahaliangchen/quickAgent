@@ -190,6 +190,110 @@ pub(super) fn view_observer_body<'a>(
 
     // 3. Observer Model & Per-Model Thinking Level selector now renders via floating `view_model_picker_overlay`!
 
+    // 3b. Persistent Goal Proxy Status Bar (when goal status != idle)
+    if let Some(obs) = &app.observer.state
+        && obs.link.goal.status != "idle"
+    {
+        let goal = &obs.link.goal;
+        let (status_label, badge_color, bar_bg) = match goal.status.as_str() {
+            "active" => ("代理中", brand_deep, p.brand_soft),
+            "paused" => ("已暂停", rgba(p.ochre), p.ochre_soft),
+            "need_user" => ("等待你确认", rgba(p.ochre), p.ochre_soft),
+            "done" => ("已完成", brand_deep, p.brand_soft),
+            _ => (goal.status.as_str(), ink2, p.bg_tint_solid),
+        };
+        let mut goal_header = row![
+            leaf_dot(6.0, badge_color),
+            text(status_label)
+                .size(11.0)
+                .font(bold_font())
+                .shaping(text::Shaping::Advanced)
+                .color(badge_color),
+            text(format!("{}/{} 轮", goal.auto_turns_used, goal.max_auto_turns))
+                .size(10.5)
+                .shaping(text::Shaping::Advanced)
+                .color(ink3),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if goal.status == "active" {
+            goal_header = goal_header.push(
+                button(
+                    text("暂停")
+                        .size(10.5)
+                        .font(semibold_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink1),
+                )
+                .padding([3, 8])
+                .style(flat_button(p.bg_paper, p.bg_tint_hover, ink1, 6.0.into()))
+                .on_press(Message::ObserverGoalAction {
+                    op: "pause".into(),
+                    goal: None,
+                    max_auto_turns: None,
+                }),
+            );
+        } else if (goal.status == "paused" || goal.status == "need_user")
+            && !goal.text.trim().is_empty()
+        {
+            goal_header = goal_header.push(
+                button(
+                    text("继续")
+                        .size(10.5)
+                        .font(semibold_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(p.brand_ink),
+                )
+                .padding([3, 8])
+                .style(flat_button(brand, brand_deep, p.brand_ink, 6.0.into()))
+                .on_press(Message::ObserverGoalAction {
+                    op: "resume".into(),
+                    goal: None,
+                    max_auto_turns: None,
+                }),
+            );
+        }
+        goal_header = goal_header.push(
+            button(
+                text("清除")
+                    .size(10.5)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink3),
+            )
+            .padding([3, 6])
+            .style(ghost_button(ink3, ink1))
+            .on_press(Message::ObserverGoalAction {
+                op: "clear".into(),
+                goal: None,
+                max_auto_turns: None,
+            }),
+        );
+        let mut goal_col = column![goal_header].spacing(4);
+        if !goal.text.trim().is_empty() {
+            goal_col = goal_col.push(
+                text(format!("目标：{}", goal.text.trim()))
+                    .size(11.0)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink1),
+            );
+        }
+        if !goal.reason.trim().is_empty() {
+            goal_col = goal_col.push(
+                text(goal.reason.trim().to_owned())
+                    .size(10.5)
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink2),
+            );
+        }
+        top_col = top_col.push(
+            container(goal_col)
+                .padding(Padding::from([8, 10]))
+                .width(Length::Fill)
+                .style(move |_| flat_surface(bar_bg, 10.0.into())),
+        );
+    }
+
     // 4. Suggestion card (if unhandled suggestion exists)
     if let Some(obs) = &app.observer.state
         && let Some(sug) = &obs.link.latest_suggestion
@@ -220,15 +324,23 @@ pub(super) fn view_observer_body<'a>(
                         .shaping(text::Shaping::Advanced)
                         .color(ink2),
                     row![
-                        leaf_primary_btn(
-                            "注入主会话纠偏",
-                            p,
-                            Message::ObserverInterjectSuggestion(if sug.interject.is_empty() {
-                                sug.reason.clone()
-                            } else {
-                                sug.interject.clone()
-                            }),
-                        ),
+                        if sug.action == "draft_next" {
+                            leaf_primary_btn(
+                                "填入输入框 (Tab)",
+                                p,
+                                Message::ObserverAcceptGhost,
+                            )
+                        } else {
+                            leaf_primary_btn(
+                                "注入主会话纠偏",
+                                p,
+                                Message::ObserverInterjectSuggestion(if sug.interject.is_empty() {
+                                    sug.reason.clone()
+                                } else {
+                                    sug.interject.clone()
+                                }),
+                            )
+                        },
                         button(
                             text("忽略")
                                 .size(11.5)

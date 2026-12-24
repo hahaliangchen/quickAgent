@@ -310,6 +310,13 @@ pub enum Message {
     ObserverSendChat,
     ObserverToggleAutoInspect,
     ObserverDismissSuggestion(String),
+    ObserverAcceptGhost,
+    ObserverDismissGhost,
+    ObserverGoalAction {
+        op: String,
+        goal: Option<String>,
+        max_auto_turns: Option<i64>,
+    },
     ObserverInterjectSuggestion(String),
     ObserverActionDone(Result<String, String>),
 

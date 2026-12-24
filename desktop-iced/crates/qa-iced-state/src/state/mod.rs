@@ -1573,6 +1573,25 @@ impl AppRuntime {
             .unwrap_or(false)
     }
 
+    /// Active `draft_next` / `need_user` ghost suggestion for the main composer when idle.
+    pub fn active_observer_ghost(&self) -> Option<&ObserverSuggestion> {
+        if self.is_active_running() {
+            return None;
+        }
+        let obs = self.observer.state.as_ref()?;
+        let sug = obs.link.latest_suggestion.as_ref()?;
+        if !sug.should_interject || sug.interject.trim().is_empty() {
+            return None;
+        }
+        if !matches!(sug.action.as_str(), "draft_next" | "need_user") {
+            return None;
+        }
+        if obs.link.dismissed_suggestion_ids.iter().any(|id| id == &sug.id) {
+            return None;
+        }
+        Some(sug)
+    }
+
     pub fn observer_is_running(&self) -> bool {
         if self.observer.sending {
             return true;

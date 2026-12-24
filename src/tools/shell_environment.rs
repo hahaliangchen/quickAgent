@@ -95,12 +95,12 @@ pub(crate) fn validate_bash_path(raw: &str) -> Result<Option<PathBuf>> {
 fn resolve_with_path(configured: Option<&Path>) -> Result<ShellEnvironment> {
     let shell = detect_shell(configured, false)?;
     let executable = shell.executable;
-    let bundled = bundled_rg()?;
-    let rg_directory = bundled.or_else(|| on_path(rg_name()).and_then(parent));
-    ensure!(
-        rg_directory.is_some(),
-        "ripgrep (rg) is missing. Build the desktop app to prepare its verified bundled rg, or install ripgrep and add its directory to PATH"
-    );
+    // `rg` is optional: QuickAgent's native `io.search` does not depend on external ripgrep,
+    // and release archives / user machines may not bundle or install `rg`.
+    let rg_directory = bundled_rg()
+        .ok()
+        .flatten()
+        .or_else(|| on_path(rg_name()).and_then(parent));
     Ok(ShellEnvironment {
         executable,
         rg_directory,
@@ -278,7 +278,7 @@ fn path_dedup_key(path: &Path, is_windows: bool) -> String {
     }
 }
 
-fn deduplicate_path_dirs(directories: Vec<PathBuf>, is_windows: bool) -> Vec<PathBuf> {
+pub(crate) fn deduplicate_path_dirs(directories: Vec<PathBuf>, is_windows: bool) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::with_capacity(directories.len());
     for path in directories {
@@ -751,25 +751,20 @@ fn status_json(
     checked_at: Option<u64>,
     validated: bool,
 ) -> Value {
-    let (executable, version, mut error) = match result {
+    let (executable, version, error) = match result {
         Ok(shell) => (Some(shell.executable), shell.version, None),
         Err(error) => (None, None, Some(error)),
     };
     let detected = executable.is_some();
-    let rg = bundled_rg().and_then(|directory| {
-        directory.or_else(|| on_path(rg_name()).and_then(parent))
-            .context("ripgrep (rg) is missing. Build the desktop app to prepare its verified bundled rg, or install ripgrep in PATH")
-    });
-    if detected {
-        if let Err(rg_error) = &rg {
-            error = Some(format!("{rg_error:#}"));
-        }
-    }
+    let rg_directory = bundled_rg()
+        .ok()
+        .flatten()
+        .or_else(|| on_path(rg_name()).and_then(parent));
     json!({
-        "available": detected && rg.is_ok(), "pwsh_detected": cfg!(windows) && detected,
+        "available": detected, "pwsh_detected": cfg!(windows) && detected,
         "platform": {"os":env::consts::OS,"arch":env::consts::ARCH},
         "executable":executable,"version":version,"error":error,
-        "rg_directory":rg.ok(),
+        "rg_directory":rg_directory,
         "node_directory":crate::tools::project_process::resolve_node_executable().ok().and_then(parent),
         "cache":{"validated":validated,"cached":cached,"checked_at":checked_at},
         "configuration":{"setting":if cfg!(windows) {"pwsh_path"} else {"bash_path"},"environment_override":if cfg!(windows) {"GROW_PWSH_PATH"} else {"GROW_BASH_PATH"}},
@@ -1251,6 +1246,21 @@ mod tests {
         );
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0], PathBuf::from(r"C:\Users\Alice\.cargo\bin\"));
+    }
+
+    #[test]
+    fn status_json_remains_available_without_ripgrep() {
+        let status = status_json(
+            Ok(DetectedShell {
+                executable: PathBuf::from("/bin/bash"),
+                version: Some("5.2.0".to_owned()),
+            }),
+            false,
+            None,
+            true,
+        );
+        assert_eq!(status["available"], true);
+        assert!(status["error"].is_null(), "missing rg must not fail shell availability: {status}");
     }
 
     #[test]

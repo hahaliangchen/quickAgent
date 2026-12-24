@@ -8,7 +8,20 @@
 import type { AgentEvent, Task } from '../../api.ts'
 
 export type ObserverSeverity = 'tip' | 'warn' | 'blocker'
-export type ObserverAction = 'interject' | 'stop' | 'stop_and_continue'
+export type ObserverAction =
+  | 'interject'
+  | 'stop'
+  | 'stop_and_continue'
+  | 'draft_next'
+  | 'auto_continue'
+  | 'goal_done'
+  | 'need_user'
+
+export interface ObserverGoalControl {
+  readonly op: string
+  readonly goal?: string | undefined
+  readonly maxAutoTurns?: number | undefined
+}
 
 export interface ObserverSuggestion {
   readonly id: string
@@ -19,6 +32,7 @@ export interface ObserverSuggestion {
   readonly reason: string
   readonly interject: string
   readonly sourceSeq?: number | undefined
+  readonly goalControl?: ObserverGoalControl | undefined
 }
 
 export interface ObserverBlueprintModule {
@@ -588,6 +602,10 @@ function normalizeSeverity(raw: unknown): ObserverSeverity {
 function normalizeAction(raw: unknown): ObserverAction {
   if (raw === 'stop') return 'stop'
   if (raw === 'stop_and_continue' || raw === 'stop_and_interject') return 'stop_and_continue'
+  if (raw === 'draft_next' || raw === 'placeholder' || raw === 'next_draft') return 'draft_next'
+  if (raw === 'auto_continue') return 'auto_continue'
+  if (raw === 'goal_done') return 'goal_done'
+  if (raw === 'need_user') return 'need_user'
   return 'interject'
 }
 
@@ -606,7 +624,7 @@ export function parseObserverSuggestion(
     try {
       const parsed = JSON.parse(body) as unknown
       const rec = asRecord(parsed)
-      if (rec && ('should_interject' in rec || 'interject' in rec || 'action' in rec)) {
+      if (rec && ('should_interject' in rec || 'interject' in rec || 'action' in rec || 'goal_control' in rec)) {
         lastParsed = rec
       }
     } catch {
@@ -621,8 +639,20 @@ export function parseObserverSuggestion(
   const title = typeof lastParsed.title === 'string' ? lastParsed.title.trim() : ''
   const reason = typeof lastParsed.reason === 'string' ? lastParsed.reason.trim() : ''
   const severity = normalizeSeverity(lastParsed.severity)
+  const gcRaw = asRecord(lastParsed.goal_control)
+  const gcOp = typeof gcRaw?.op === 'string' ? gcRaw.op.trim() : ''
+  const goalControl: ObserverGoalControl | undefined = gcOp
+    ? {
+        op: gcOp,
+        ...(typeof gcRaw?.goal === 'string' && gcRaw.goal.trim() ? { goal: gcRaw.goal.trim() } : {}),
+        ...(typeof gcRaw?.max_auto_turns === 'number' && Number.isFinite(gcRaw.max_auto_turns)
+          ? { maxAutoTurns: Math.min(30, Math.max(1, Math.round(gcRaw.max_auto_turns))) }
+          : {}),
+      }
+    : undefined
 
-  const actionable = shouldInterject && (action === 'stop' || interject.length > 0)
+  const actionable =
+    shouldInterject && (action === 'stop' || action === 'goal_done' || action === 'need_user' || interject.length > 0)
   if (!actionable) {
     return {
       id: `obs:${sourceSeq ?? 0}:noop`,
@@ -633,18 +663,33 @@ export function parseObserverSuggestion(
       reason,
       interject: '',
       sourceSeq,
+      ...(goalControl ? { goalControl } : {}),
     }
   }
+
+  const defaultTitle =
+    action === 'stop'
+      ? '建议停止当前运行'
+      : action === 'draft_next'
+        ? '下一步输入建议'
+        : action === 'goal_done'
+          ? '代理目标已完成'
+          : action === 'need_user'
+            ? '代理暂停等待确认'
+            : action === 'auto_continue'
+              ? '自动代理推进'
+              : '观察者纠偏建议'
 
   return {
     id: `obs:${sourceSeq ?? 0}:${action}:${title || interject.slice(0, 24)}`,
     shouldInterject: true,
     action,
     severity,
-    title: title || (action === 'stop' ? '建议停止当前运行' : '观察者纠偏建议'),
+    title: title || defaultTitle,
     reason: reason || '观察者从 SQLite 任务记录中发现了值得确认的决断事项。',
     interject,
     sourceSeq,
+    ...(goalControl ? { goalControl } : {}),
   }
 }
 

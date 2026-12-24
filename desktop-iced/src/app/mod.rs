@@ -462,6 +462,9 @@ impl QuickAgentApp {
                 | Message::ObserverSendChat
                 | Message::ObserverToggleAutoInspect
                 | Message::ObserverDismissSuggestion(..)
+                | Message::ObserverAcceptGhost
+                | Message::ObserverDismissGhost
+                | Message::ObserverGoalAction { .. }
                 | Message::ObserverInterjectSuggestion(..)
                 | Message::ObserverActionDone(..)
                 | Message::SelectBlueprintTab(..)

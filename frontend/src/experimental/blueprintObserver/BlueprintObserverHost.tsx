@@ -18,6 +18,7 @@ import { useAgentApi } from '../../host/runtime.tsx'
 import { ChatView } from '../../components/ChatView.tsx'
 import { startHorizontalResize } from '../../components/dragResize.ts'
 import { PREFILL_EVENT, type PrefillDetail } from '../../components/RewindControl.tsx'
+import { clearComposerGhost, setComposerGhost } from '../../composerGhost.ts'
 import { ScrollToBottom, transcriptScroller, useScrollToBottom } from '../../components/ScrollToBottom.tsx'
 import { Icon } from '../../components/WorkbenchIcon.tsx'
 import { ParchmentQuillIcon } from '../../components/ParchmentQuillIcon.tsx'
@@ -53,10 +54,20 @@ interface KernelObserverConfig {
   readonly fast_mode: boolean
 }
 
+interface KernelObserverGoal {
+  readonly enabled: boolean
+  readonly text: string
+  readonly status: 'idle' | 'active' | 'paused' | 'done' | 'need_user'
+  readonly reason: string
+  readonly max_auto_turns: number
+  readonly auto_turns_used: number
+  readonly stagnant_count: number
+}
+
 interface KernelObserverSuggestion {
   readonly id: string
   readonly should_interject: boolean
-  readonly action: 'interject' | 'stop' | 'stop_and_continue'
+  readonly action: 'interject' | 'stop' | 'stop_and_continue' | 'draft_next' | 'auto_continue' | 'goal_done' | 'need_user'
   readonly severity: ObserverSeverity
   readonly title: string
   readonly reason: string
@@ -72,6 +83,7 @@ interface KernelObserverLink {
   readonly last_apply_notice: string | null
   readonly latest_suggestion: KernelObserverSuggestion | null
   readonly dismissed_ids: readonly string[]
+  readonly goal?: KernelObserverGoal
 }
 
 const DEFAULT_CONFIG: KernelObserverConfig = {
@@ -132,7 +144,18 @@ function actionLabel(action: KernelObserverSuggestion['action'], mainRunning: bo
   switch (action) {
     case 'stop': return '确认停止主会话'
     case 'stop_and_continue': return mainRunning ? '停止并发送纠偏指令' : '确认发送纠偏指令'
+    case 'draft_next': return '填入输入框 (Tab)'
     default: return mainRunning ? '确认插嘴' : '确认发送给主会话'
+  }
+}
+
+function goalStatusLabel(status: KernelObserverGoal['status']): string {
+  switch (status) {
+    case 'active': return '代理中'
+    case 'paused': return '已暂停'
+    case 'done': return '已完成'
+    case 'need_user': return '等待你确认'
+    default: return ''
   }
 }
 
@@ -470,9 +493,63 @@ function BlueprintObserverInner({
   const hasUnhandledSuggestion = Boolean(
     activeSuggestion && activeSuggestion.should_interject && !dismissedSet.has(activeSuggestion.id),
   )
-  const showFloatingPopup = Boolean(
-    config.enabled && !drawerOpen && hasUnhandledSuggestion && activeSuggestion && popupDismissedId !== activeSuggestion.id,
+  const isGhostDraftSuggestion = Boolean(
+    !watchedRunning
+    && hasUnhandledSuggestion
+    && activeSuggestion
+    && (activeSuggestion.action === 'draft_next' || activeSuggestion.action === 'need_user')
+    && activeSuggestion.interject.trim().length > 0,
   )
+  const goalState = link?.goal
+  const showGoalBar = Boolean(goalState && goalState.status !== 'idle')
+  const showFloatingPopup = Boolean(
+    config.enabled
+    && !drawerOpen
+    && hasUnhandledSuggestion
+    && activeSuggestion
+    && !isGhostDraftSuggestion
+    && popupDismissedId !== activeSuggestion.id,
+  )
+
+  const sendGoalOp = useCallback(async (op: 'pause' | 'resume' | 'clear') => {
+    setExecuting(true)
+    setError('')
+    try {
+      const res = await kernelJson<{ link: KernelObserverLink }>('/api/blueprint/observer/goal', {
+        method: 'POST',
+        body: JSON.stringify({ watched_task_id: watchedTaskId, op }),
+      })
+      setLink(res.link)
+      showToast(op === 'pause' ? '已暂停目标代理' : op === 'resume' ? '已恢复目标代理' : '已清除代理目标')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setExecuting(false)
+    }
+  }, [showToast, watchedTaskId])
+
+  // Bridge draft_next / need_user ghost suggestion into the main Composer (Tab to accept, Esc to dismiss).
+  useEffect(() => {
+    if (!isGhostDraftSuggestion || !activeSuggestion) {
+      clearComposerGhost(watchedTaskId)
+      return
+    }
+    setComposerGhost({
+      taskId: watchedTaskId,
+      id: activeSuggestion.id,
+      text: activeSuggestion.interject.trim(),
+      reason: activeSuggestion.reason,
+      onAccept: () => {
+        void markSuggestionHandled(activeSuggestion.id)
+      },
+      onDismiss: () => {
+        void markSuggestionHandled(activeSuggestion.id, activeSuggestion.title)
+      },
+    })
+    return () => {
+      clearComposerGhost(watchedTaskId, activeSuggestion.id)
+    }
+  }, [activeSuggestion, isGhostDraftSuggestion, markSuggestionHandled, watchedTaskId])
 
   const handleToggleEnabled = () => {
     const nextEnabled = !config.enabled
@@ -512,7 +589,13 @@ function BlueprintObserverInner({
             <span className={clsx(css.eyeDot, config.enabled && css.eyeDotLive, observerRunning && css.eyeDotPulse)} />
             <span>观察者</span>
             <span className={css.launcherState}>
-              {observerRunning ? '巡检中…' : config.enabled ? (hasUnhandledSuggestion ? '有建议' : '开') : '关'}
+              {goalState?.status === 'active'
+                ? `代理 ${goalState.auto_turns_used}/${goalState.max_auto_turns}`
+                : observerRunning
+                  ? '巡检中…'
+                  : config.enabled
+                    ? (hasUnhandledSuggestion ? '有建议' : '开')
+                    : '关'}
             </span>
           </button>
         </div>
@@ -695,6 +778,47 @@ function BlueprintObserverInner({
             {lastTriggerLabel && (
               <div className={css.triggerNote}>最近触发：{lastTriggerLabel}</div>
             )}
+            {showGoalBar && goalState && (
+              <div className={css.goalBar} data-status={goalState.status} role="status">
+                <div className={css.goalBarTop}>
+                  <span className={css.goalBadge}>{goalStatusLabel(goalState.status)}</span>
+                  <span className={css.goalTurns}>
+                    {goalState.auto_turns_used}/{goalState.max_auto_turns} 轮
+                  </span>
+                  <div className={css.goalActions}>
+                    {goalState.status === 'active' ? (
+                      <button
+                        type="button"
+                        className={css.goalActionBtn}
+                        disabled={executing}
+                        onClick={() => { void sendGoalOp('pause') }}
+                      >
+                        暂停
+                      </button>
+                    ) : (goalState.status === 'paused' || goalState.status === 'need_user') && goalState.text ? (
+                      <button
+                        type="button"
+                        className={css.goalActionBtn}
+                        disabled={executing}
+                        onClick={() => { void sendGoalOp('resume') }}
+                      >
+                        继续
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={css.goalActionBtn}
+                      disabled={executing}
+                      onClick={() => { void sendGoalOp('clear') }}
+                    >
+                      清除
+                    </button>
+                  </div>
+                </div>
+                {goalState.text && <div className={css.goalText}>目标：{goalState.text}</div>}
+                {goalState.reason && <div className={css.goalReason}>{goalState.reason}</div>}
+              </div>
+            )}
             {link?.last_apply_notice && (
               <div className={css.triggerNote}>{link.last_apply_notice}</div>
             )}
@@ -806,6 +930,23 @@ function BlueprintObserverInner({
                     onClick={() => { void executeStopAndContinue() }}
                   >
                     {actionLabel('stop_and_continue', watchedRunning)}
+                  </button>
+                ) : activeSuggestion.action === 'draft_next' ? (
+                  <button
+                    type="button"
+                    className={css.confirmPrimaryBtn}
+                    disabled={!decisionText.trim()}
+                    onClick={() => {
+                      const text = decisionText.trim()
+                      if (!text) return
+                      window.dispatchEvent(new CustomEvent<PrefillDetail>(PREFILL_EVENT, {
+                        detail: { text, taskId: watchedTaskId },
+                      }))
+                      void markSuggestionHandled(activeSuggestion.id)
+                      showToast('已填入主输入框')
+                    }}
+                  >
+                    填入输入框 (Tab)
                   </button>
                 ) : (
                   <button
