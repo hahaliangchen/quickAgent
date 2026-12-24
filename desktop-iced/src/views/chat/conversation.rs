@@ -10,7 +10,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use super::composer::view_composer;
 use super::plan_and_media::view_plan_progress;
 use super::transcript::view_chat_transcript;
-use super::view_conversation_header;
+use super::{compute_turn_duration_badge, view_conversation_header, view_turn_duration_badge};
 
 pub(super) fn view_conversation<'a>(
     app: &'a AppRuntime,
@@ -95,11 +95,18 @@ pub(super) fn view_conversation<'a>(
     // Bottom seat: PlanProgress (variant="dock") sits directly above Composer (or Subagent read-only bar)
     let mut composer_seat = column![].spacing(8).width(Length::Fill);
 
+    let is_running = app.is_active_running();
+    let active_status = active_task.map(|t| t.status.as_str()).unwrap_or("");
+    let running_badge = is_running
+        .then(|| compute_turn_duration_badge(true, active_status, &app.events, app.client.is_some()))
+        .flatten();
+
     if !app.cached_plan.is_empty() {
         let docked_plan = container(view_plan_progress(
             &app.cached_plan,
             app.plan_expanded,
-            app.is_active_running(),
+            is_running,
+            running_badge.as_ref(),
             p,
             app.tone,
             content_w,
@@ -108,6 +115,15 @@ pub(super) fn view_conversation<'a>(
         .width(Length::Fill)
         .align_x(Alignment::Center);
         composer_seat = composer_seat.push(docked_plan);
+    } else if let Some(badge) = running_badge.as_ref() {
+        let running_row = container(
+            row![space::horizontal(), view_turn_duration_badge(badge, p, true)]
+                .width(Length::Fixed(content_w))
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+        composer_seat = composer_seat.push(running_row);
     }
 
     let is_subagent = active_task

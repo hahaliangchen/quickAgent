@@ -169,6 +169,7 @@ pub(super) fn view_plan_progress<'a>(
     steps: &'a [crate::kernel::PlanStepItem],
     plan_expanded_override: Option<bool>,
     task_running: bool,
+    running_badge: Option<&super::TurnDurationBadge>,
     p: Palette,
     tone: PaperTone,
     content_w: f32,
@@ -261,16 +262,18 @@ pub(super) fn view_plan_progress<'a>(
     } else if !expanded
         && let Some((status, title)) = find_focus_step(steps)
     {
-        let max_chars = ((content_w - bar_w - 190.0) / 12.0).clamp(8.0, 28.0) as usize;
-        let short_title = truncate_single_line(&title, max_chars);
-        header_row = header_row
-            .push(
-                text(format!("{done}/{total}"))
-                    .size(11.5)
-                    .font(mono_font())
-                    .color(ink2),
-            )
-            .push(
+        let reserved = if running_badge.is_some() { 285.0 } else { 190.0 };
+        let avail = content_w - bar_w - reserved;
+        header_row = header_row.push(
+            text(format!("{done}/{total}"))
+                .size(11.5)
+                .font(mono_font())
+                .color(ink2),
+        );
+        if avail >= 60.0 {
+            let max_chars = (avail / 12.0).clamp(6.0, 28.0) as usize;
+            let short_title = truncate_single_line(&title, max_chars);
+            header_row = header_row.push(
                 text(short_title)
                     .size(11.5)
                     .font(semibold_font())
@@ -284,6 +287,7 @@ pub(super) fn view_plan_progress<'a>(
                         ink1
                     }),
             );
+        }
     } else {
         header_row = header_row.push(
             text(format!("{done}/{total}"))
@@ -293,9 +297,11 @@ pub(super) fn view_plan_progress<'a>(
         );
     }
 
-    header_row = header_row
-        .push(space::horizontal())
-        .push(chevron_icon(expanded, is_dark));
+    header_row = header_row.push(space::horizontal());
+    if let Some(badge) = running_badge {
+        header_row = header_row.push(super::view_turn_duration_badge(badge, p, true));
+    }
+    header_row = header_row.push(chevron_icon(expanded, is_dark));
 
     let header_btn = button(header_row.width(Length::Fill))
         .width(Length::Fill)

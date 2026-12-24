@@ -12,6 +12,27 @@ use super::chat_scroll_id;
 use super::message_blocks::{MessageBlockContext, view_conversation_user, view_message_block};
 use super::plan_and_media::view_plan_progress;
 use super::process_row::{TranscriptRow, transcript_rows, view_process_header};
+use super::{compute_turn_duration_badge, view_turn_duration_badge};
+
+pub(super) fn latest_turn_assistant_body_seq(blocks: &[TranscriptBlock]) -> Option<i64> {
+    for blk in blocks.iter().rev() {
+        match blk {
+            TranscriptBlock::Assistant {
+                seq,
+                text,
+                question,
+                ..
+            } => {
+                if question.is_none() && !text.trim().is_empty() {
+                    return Some(*seq);
+                }
+            }
+            TranscriptBlock::User { .. } => break,
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Draw the session selected by `target`; the caller owns headers and composer chrome.
 pub(in crate::views) fn view_chat_transcript<'a>(
@@ -29,15 +50,24 @@ pub(in crate::views) fn view_chat_transcript<'a>(
     let active_task = app.composer_task(target);
     let markdown_workspace = app.transcript_workspace(target);
     let (blocks, expanded_process, expanded_tools, tool_details, pending_tool_details, toggled_json_paths,
-        visuals, changes, approvals, start_idx, running) = if main {
+        visuals, changes, approvals, start_idx, running, events) = if main {
         (&app.transcript_blocks, &app.expanded_process, &app.expanded_tools, &app.tool_details,
             &app.pending_tool_details, &app.toggled_json_paths, &app.cached_visuals,
-            &app.cached_changes, &app.cached_approvals, app.chat_history_start(), app.is_active_running())
+            &app.cached_changes, &app.cached_approvals, app.chat_history_start(), app.is_active_running(), &app.events)
     } else {
         (&side.blocks, &side.expanded_process, &side.expanded_tools, &side.tool_details,
             &side.pending_tool_details, &side.toggled_json_paths, &side.evidence.visuals,
-            &side.evidence.changes, &side.evidence.approvals, side.history_start(), app.code_chat_is_running())
+            &side.evidence.changes, &side.evidence.approvals, side.history_start(), app.code_chat_is_running(), &side.events)
     };
+    let active_status = active_task.map(|t| t.status.as_str()).unwrap_or("");
+    let pending_items: Vec<_> = app.visible_pending(target).collect();
+    let has_pending = !pending_items.is_empty();
+    let finished_badge = (!running && !has_pending)
+        .then(|| compute_turn_duration_badge(false, active_status, events, app.client.is_some()))
+        .flatten();
+    let latest_summary_seq = finished_badge
+        .as_ref()
+        .and_then(|_| latest_turn_assistant_body_seq(blocks));
     let widget_id = |suffix: &str| if main { format!("chat-{suffix}") }
         else { format!("code-chat-{}-{suffix}", task_id.unwrap_or_default()) };
 
@@ -99,6 +129,8 @@ pub(in crate::views) fn view_chat_transcript<'a>(
     let block_context = MessageBlockContext {
         app, target, task_id, markdown_workspace: &markdown_workspace, cache, content_w, p, main,
         expanded_tools, tool_details, pending_tool_details, toggled_json_paths, visuals,
+        latest_summary_seq,
+        finished_duration_badge: finished_badge.as_ref(),
     };
     // The outer viewport crops the center below its layout minimum. Keep the
     // file actions inside its visible edge while there is room for a full row.
@@ -138,9 +170,7 @@ pub(in crate::views) fn view_chat_transcript<'a>(
             history = history.push(rendered);
         }
     }
-    let mut has_pending = false;
-    for pending in app.visible_pending(target) {
-        has_pending = true;
+    for pending in pending_items {
         history = history.push(view_conversation_user(
             app, task_id, &markdown_workspace, &pending.body, pending.badge.as_deref(), &pending.attachments, None, content_w, p, cache,
             widget_id(&format!("user-pending-{}", pending.request_id)), main,
@@ -155,6 +185,17 @@ pub(in crate::views) fn view_chat_transcript<'a>(
         && let Some(latest_turn) = inline_changes_for_latest_turn(blocks, changes, has_pending)
     {
         stream = stream.push(change_card(latest_turn));
+    }
+
+    if !blocks.is_empty()
+        && latest_summary_seq.is_none()
+        && let Some(badge) = finished_badge.as_ref()
+    {
+        stream = stream.push(
+            container(view_turn_duration_badge(badge, p, true))
+                .width(Length::Fixed(content_w))
+                .align_x(Alignment::Start),
+        );
     }
 
     // T11 · Inline NoteProposals (AGENTS.md suggestions)
@@ -252,13 +293,26 @@ pub(in crate::views) fn view_chat_transcript<'a>(
         session.clone(),
     );
     let mut body = column![scroll].spacing(8).width(Length::Fill).height(Length::Fill);
+    let side_running_badge = running
+        .then(|| compute_turn_duration_badge(true, active_status, events, app.client.is_some()))
+        .flatten();
     if !side.evidence.plan.is_empty() {
         let plan = view_plan_progress(
-            &side.evidence.plan, side.plan_expanded, running, p, app.tone, content_w,
+            &side.evidence.plan, side.plan_expanded, running, side_running_badge.as_ref(), p, app.tone, content_w,
             |expanded| Message::SideTranscript(session, SideTranscriptAction::TogglePlan(expanded)),
         );
         body = body.push(container(paper_scroll(plan, p).height(Length::Shrink))
             .width(Length::Fill).max_height(260.0).align_x(Alignment::Center));
+    } else if let Some(badge) = side_running_badge.as_ref() {
+        body = body.push(
+            container(
+                row![space::horizontal(), view_turn_duration_badge(badge, p, true)]
+                    .width(Length::Fixed(content_w))
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        );
     }
     body.into()
 }

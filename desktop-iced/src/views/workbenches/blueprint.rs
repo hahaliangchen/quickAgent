@@ -148,9 +148,6 @@ pub fn view_blueprint<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messag
         rail_col = rail_col.push(pcol);
     }
 
-    if let Some(task)=app.active_task().filter(|t| t.workspace.as_deref()==Some(graph_workspace.as_str())) {
-        rail_col=rail_col.push(crate::views::event_tree::launch(&task.task_id,p));
-    }
     // Unified Knowledge Graph & Namespaces section
     {
         let kg_all_active = tab == BlueprintTab::Canvas
@@ -1403,7 +1400,6 @@ pub fn view_blueprint<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Messag
                                         8.0.into(),
                                     ))
                                     .on_press(Message::BlueprintOpenInboxSession(tid.clone())),
-                                    crate::views::event_tree::launch(&tid,p),
                                 ]
                                 .spacing(6)
                                 .align_y(Alignment::Center)

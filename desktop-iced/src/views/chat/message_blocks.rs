@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::composer::{attachment_type_label, composer_tip, view_user_text};
 use super::plan_and_media::view_visual_evidence_strip;
-use super::truncate_single_line;
+use super::{TurnDurationBadge, truncate_single_line, view_turn_duration_badge};
 
 pub(super) struct MessageBlockContext<'a, 'view> {
     pub(super) app: &'a AppRuntime,
@@ -32,6 +32,8 @@ pub(super) struct MessageBlockContext<'a, 'view> {
     pub(super) pending_tool_details: &'a HashSet<i64>,
     pub(super) toggled_json_paths: &'a HashSet<String>,
     pub(super) visuals: &'a [VisualEvidenceItem],
+    pub(super) latest_summary_seq: Option<i64>,
+    pub(super) finished_duration_badge: Option<&'view TurnDurationBadge>,
 }
 
 pub(super) fn view_message_block<'a>(
@@ -46,6 +48,7 @@ pub(super) fn view_message_block<'a>(
     let MessageBlockContext {
         app, target, task_id, markdown_workspace, cache, content_w, p, main,
         expanded_tools, tool_details, pending_tool_details, toggled_json_paths, visuals,
+        latest_summary_seq, finished_duration_badge,
     } = *ctx;
     let ink1 = rgba(p.ink_1);
     let ink2 = rgba(p.ink_2);
@@ -117,46 +120,49 @@ pub(super) fn view_message_block<'a>(
                     |code| Message::CopyToClipboard(code, "已复制代码块".into()),
                     Message::OpenLink,
                 ));
-                acol = acol.push(
-                    row![
-                        button(
-                            row![
-                                ui_icon(UiIcon::Copy, 12.5, ink3),
-                                text("复制")
-                                    .size(10.5)
-                                    .shaping(text::Shaping::Advanced)
-                                    .color(ink3),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([3, 7])
-                        .style(flat_button(
-                            Color::TRANSPARENT,
-                            p.bg_tint_solid,
-                            ink1,
-                            6.0.into(),
-                        ))
-                        .on_press(Message::CopyToClipboard(
-                            body.clone(),
-                            "已复制助手回复".into(),
-                        )),
-                        text(if *streaming {
-                            if let Some(progress) = tool_progress {
-                                format!("● {progress}")
-                            } else {
-                                "● 输出中…".into()
-                            }
+                let mut footer_row = row![
+                    button(
+                        row![
+                            ui_icon(UiIcon::Copy, 12.5, ink3),
+                            text("复制")
+                                .size(10.5)
+                                .shaping(text::Shaping::Advanced)
+                                .color(ink3),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 7])
+                    .style(flat_button(
+                        Color::TRANSPARENT,
+                        p.bg_tint_solid,
+                        ink1,
+                        6.0.into(),
+                    ))
+                    .on_press(Message::CopyToClipboard(
+                        body.clone(),
+                        "已复制助手回复".into(),
+                    )),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                if *streaming {
+                    footer_row = footer_row.push(
+                        text(if let Some(progress) = tool_progress {
+                            format!("● {progress}")
                         } else {
-                            String::new()
+                            "● 输出中…".into()
                         })
-                            .size(11.0)
-                            .shaping(text::Shaping::Advanced)
-                            .color(brand),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                );
+                        .size(11.0)
+                        .shaping(text::Shaping::Advanced)
+                        .color(brand),
+                    );
+                } else if latest_summary_seq == Some(seq)
+                    && let Some(badge) = finished_duration_badge
+                {
+                    footer_row = footer_row.push(view_turn_duration_badge(badge, p, true));
+                }
+                acol = acol.push(footer_row);
             }
             if (detail && (!reasoning.trim().is_empty() || (*streaming && tool_progress.is_some())))
                 || (show_body && (question.is_some() || !body.trim().is_empty()))

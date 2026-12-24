@@ -296,13 +296,13 @@ impl QuickAgentApp {
                                 workspace: Some("d:/enterpriseProject/codex-workspace-mcp".into()),
                                 ..Default::default()
                             }];
-                            let event = |seq, event_type: &str, data| AgentEventItem {
-                                seq, time: 0, event_type: event_type.into(), data,
+                            let event = |seq, time, event_type: &str, data| AgentEventItem {
+                                seq, time, event_type: event_type.into(), data,
                             };
                             self.state.apply_chat_events(vec![
-                                event(1, "user/message", json!({"turn":1,"text":"任务面板这重设计一下"})),
-                                event(2, "assistant/message", json!({"turn":1,"text":"我已定位到 `desktop-iced` 中的任务计划面板渲染实现，正在按 Pure-Paper 卡片层级重构头部进度环、分段进度条与步骤时间轴。"})),
-                                event(3, "plan/updated", json!({"steps":[
+                                event(1, 1_000, "user/message", json!({"turn":1,"text":"任务面板这重设计一下"})),
+                                event(2, 12_000, "assistant/message", json!({"turn":1,"text":"我已定位到 `desktop-iced` 中的任务计划面板渲染实现，正在按 Pure-Paper 卡片层级重构头部进度环、分段进度条与步骤时间轴。"})),
+                                event(3, 84_000, "plan/updated", json!({"steps":[
                                     {"id":"locate","title":"定位任务计划面板渲染与调用入口","status":"done","note":"已核对 plan_and_media.rs、conversation.rs 与 transcript.rs。"},
                                     {"id":"design","title":"重构纯纸卡片头部、进度轨与步骤层级","status":"in_progress","note":"统一各状态左侧节点对齐并区分进行中/受阻/完成语义。","substeps":[
                                         {"id":"d1","title":"构建 24px 进度环与全宽分段进度条","status":"done"},
@@ -343,13 +343,13 @@ impl QuickAgentApp {
                                 workspace: Some("d:/enterpriseProject/codex-workspace-mcp".into()),
                                 ..Default::default()
                             }];
-                            let event = |seq, event_type: &str, data| AgentEventItem {
-                                seq, time: 0, event_type: event_type.into(), data,
+                            let event = |seq, time, event_type: &str, data| AgentEventItem {
+                                seq, time, event_type: event_type.into(), data,
                             };
                             self.state.apply_chat_events(vec![
-                                event(1, "user/message", json!({"turn":1,"text":"这个图标在 agent 中应该换种方式渲染"})),
-                                event(2, "assistant/message", json!({"turn":1,"text":"已完成无底色前景图标方案并在浅色 1.0x / 深色 1.25x 下通过无窗口渲染验收。\n\n### 验证结果\n- `cargo build --offline --manifest-path desktop-iced/Cargo.toml` — 成功\n- Iced `wgpu` 无窗口截图 — 图标清晰、无底色"})),
-                                event(3, "plan/updated", json!({"steps":[
+                                event(1, 1_000, "user/message", json!({"turn":1,"text":"这个图标在 agent 中应该换种方式渲染"})),
+                                event(2, 150_000, "assistant/message", json!({"turn":1,"text":"已完成无底色前景图标方案并在浅色 1.0x / 深色 1.25x 下通过无窗口渲染验收。\n\n### 验证结果\n- `cargo build --offline --manifest-path desktop-iced/Cargo.toml` — 成功\n- Iced `wgpu` 无窗口截图 — 图标清晰、无底色"})),
+                                event(3, 170_000, "plan/updated", json!({"steps":[
                                     {"id":"s1","title":"定位 Iced 前端欢迎页图标渲染代码","status":"done","note":"定位到 Iced 首页 Hero 用 design SVG（绿色圆角底+白色 Q），在 chat/mod.rs 直接渲染。"},
                                     {"id":"s2","title":"设计无背景且使用前景色的图标方案并实现","status":"done","note":"新增透明 SVG 与 Iced 渲染函数，Hero 使用调色板 ink_1 前景色，侧边栏原品牌图标保持不变。"},
                                     {"id":"s3","title":"构建并截图展示图标效果","status":"done","note":"使用 Iced --headless-repl + wgpu 在浅色 1.0x、深色 1.25x 渲染并审图通过，截图已保存。"}
@@ -795,13 +795,14 @@ H_{ee}-H_{ei}H_{ii}^{-1}H_{ie}
                         self.state.tasks.push(task);
                         self.state.slash_commands = vec![("review".into(), "检查当前改动".into())];
                         let events: Vec<AgentEventItem> = [
-                            json!({"seq":1,"type":"turn/start","data":{"turn":1}}),
-                            json!({"seq":2,"type":"user/message","data":{"text":"请检查桌面聊天的代码和测试。"}}),
-                            json!({"seq":3,"type":"tool/call","data":{"name":"io.read","callId":"read","input":{"path":"desktop-iced/src/views/chat/mod.rs"}}}),
-                            json!({"seq":4,"type":"tool/result","data":{"callId":"read","output":"已读取聊天组件"}}),
-                            json!({"seq":5,"type":"assistant/message","data":{"text":"## 聊天组件检查完成\n\n工具和计划使用同一套显示方式。"}}),
-                            json!({"seq":6,"type":"workspace/changes","data":{"turn":1,"files":[{"path":"desktop-iced/src/views/chat/mod.rs","added":4,"removed":2}]}}),
-                            json!({"seq":7,"type":"plan/updated","data":{"steps":[{"id":"review","title":"核对聊天组件","status":"done"}]}}),
+                            json!({"seq":1,"time":1000,"type":"turn/start","data":{"turn":1}}),
+                            json!({"seq":2,"time":1500,"type":"user/message","data":{"text":"请检查桌面聊天的代码和测试。"}}),
+                            json!({"seq":3,"time":5000,"type":"tool/call","data":{"name":"io.read","callId":"read","input":{"path":"desktop-iced/src/views/chat/mod.rs"}}}),
+                            json!({"seq":4,"time":8000,"type":"tool/result","data":{"callId":"read","output":"已读取聊天组件"}}),
+                            json!({"seq":5,"time":165000,"type":"assistant/message","data":{"text":"## 聊天组件检查完成\n\n工具和计划使用同一套显示方式。"}}),
+                            json!({"seq":6,"time":168000,"type":"workspace/changes","data":{"turn":1,"files":[{"path":"desktop-iced/src/views/chat/mod.rs","added":4,"removed":2}]}}),
+                            json!({"seq":7,"time":170000,"type":"plan/updated","data":{"steps":[{"id":"review","title":"核对聊天组件","status":"done"}]}}),
+                            json!({"seq":8,"time":170000,"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}}}),
                         ].into_iter().map(|event| serde_json::from_value(event).expect("shared chat mock event")).collect();
                         self.state.active_task_id = Some(TASK.into());
                         self.state.hero_mode = false;

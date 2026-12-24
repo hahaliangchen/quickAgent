@@ -309,3 +309,73 @@ fn turn_end_nested_reason_error_surfaces_in_transcript_and_marks_running_tools_e
         TranscriptBlock::TurnError { interrupted: false, message, .. } if message.contains("本轮执行失败")
     )));
 }
+
+#[test]
+fn latest_turn_summary_seq_stops_at_user_boundary_and_skips_questions() {
+    use super::transcript::latest_turn_assistant_body_seq;
+    use crate::state::UserQuestion;
+
+    let q = UserQuestion {
+        question: "Pick one?".into(),
+        options: vec![],
+    };
+    let blocks = vec![
+        user(1, 1),
+        thought(2, "", "turn 1 summary"),
+        user(3, 2),
+        thought(4, "thinking", ""),
+        TranscriptBlock::Assistant {
+            seq: 5,
+            turn: 2,
+            text: "question text".into(),
+            reasoning: String::new(),
+            streaming: false,
+            tool_progress: None,
+            question: Some(q),
+        },
+    ];
+    // Turn 2 has no plain assistant body yet, so it must NOT fall back to turn 1's summary.
+    assert_eq!(latest_turn_assistant_body_seq(&blocks), None);
+
+    let mut with_summary = blocks;
+    with_summary.push(thought(6, "", "opening"));
+    with_summary.push(tool(7, "a.rs", "done"));
+    with_summary.push(thought(8, "", "final summary"));
+    with_summary.push(tool(9, "b.rs", "done"));
+    assert_eq!(latest_turn_assistant_body_seq(&with_summary), Some(8));
+}
+
+#[test]
+fn turn_duration_badge_formats_running_and_terminal_states() {
+    use super::{TurnDurationKind, compute_turn_duration_badge};
+    use crate::state::EventIndex;
+
+    let mut events = EventIndex::default();
+    events.turn_start_time = Some(1000);
+    events.turn_end_time = Some(170_000);
+
+    let completed = compute_turn_duration_badge(false, "completed", &events, false).unwrap();
+    assert_eq!(completed.kind, TurnDurationKind::Completed);
+    assert_eq!(completed.label, "耗时 2m 49s");
+
+    let running = compute_turn_duration_badge(true, "running", &events, false).unwrap();
+    assert_eq!(running.kind, TurnDurationKind::Running);
+    assert_eq!(running.label, "进行中 2m 49s");
+
+    let failed = compute_turn_duration_badge(false, "failed", &events, false).unwrap();
+    assert_eq!(failed.kind, TurnDurationKind::Failed);
+    assert_eq!(failed.label, "已失败 · 2m 49s");
+
+    let interrupted = compute_turn_duration_badge(false, "interrupted", &events, false).unwrap();
+    assert_eq!(interrupted.kind, TurnDurationKind::Interrupted);
+    assert_eq!(interrupted.label, "已中断 · 2m 49s");
+
+    let cancelled = compute_turn_duration_badge(false, "cancelled", &events, false).unwrap();
+    assert_eq!(cancelled.kind, TurnDurationKind::Cancelled);
+    assert_eq!(cancelled.label, "已取消 · 2m 49s");
+
+    let mut short = EventIndex::default();
+    short.turn_start_time = Some(1000);
+    short.turn_end_time = Some(1500);
+    assert!(compute_turn_duration_badge(false, "completed", &short, false).is_none());
+}

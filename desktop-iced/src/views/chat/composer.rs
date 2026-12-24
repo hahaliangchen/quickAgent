@@ -667,7 +667,7 @@ pub(in crate::views) fn view_target_composer<'a>(
             .spacing(control_gap)
             .align_y(Alignment::Center);
         let mut right_controls = row![].spacing(control_gap).align_y(Alignment::Center);
-        // Event-tree navigation belongs to the flow/blueprint views, not the message composer.
+        // Side token usage already lives in the dock header.
         if target == PermissionTarget::Main
             && !app.hero_mode
             && app.active_task_id.is_some()

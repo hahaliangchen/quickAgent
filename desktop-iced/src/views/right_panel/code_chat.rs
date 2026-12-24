@@ -305,9 +305,6 @@ pub fn view_code_chat_dock<'a>(
     let mut sub_row = row![mode_switch, session_pill, space::horizontal()]
         .spacing(6)
         .align_y(Alignment::Center);
-    if let Some(task) = &app.code_chat.task_id {
-        sub_row = sub_row.push(crate::views::event_tree::launch(task,p));
-    }
     if app.code_chat.task_id.is_some()
         && let Some(ctx) = &app.code_chat.cached_context
     {

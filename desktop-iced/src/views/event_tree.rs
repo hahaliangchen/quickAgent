@@ -20,14 +20,6 @@ fn action<'a>(title: &'a str, msg: Message, p: Palette) -> Element<'a, Message> 
         .into()
 }
 
-pub fn launch<'a>(task: &str, p: Palette) -> Element<'a, Message> {
-    action(
-        "事件树",
-        Message::EventTree(TreeAction::Open(task.into())),
-        p,
-    )
-}
-
 fn label(n: &Value) -> String {
     let name = n["label"]
         .as_str()

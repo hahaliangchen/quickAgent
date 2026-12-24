@@ -668,9 +668,6 @@ pub fn view_flow_canvas<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    if let Some(task) = &app.active_task_id {
-        top_bar = top_bar.push(crate::views::event_tree::launch(task,p));
-    }
     if !turns.is_empty() {
         let mut picker = row![].spacing(4).align_y(Alignment::Center);
         for g in &turns {

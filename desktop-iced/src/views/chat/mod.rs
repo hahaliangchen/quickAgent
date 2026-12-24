@@ -54,6 +54,119 @@ fn format_turn_duration(ms: i64) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TurnDurationBadge {
+    pub(super) label: String,
+    pub(super) kind: TurnDurationKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TurnDurationKind {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+    Cancelled,
+}
+
+pub(super) fn compute_turn_duration_badge(
+    is_running: bool,
+    status: &str,
+    events: &EventIndex,
+    live_clock: bool,
+) -> Option<TurnDurationBadge> {
+    let turn_start_t = events.turn_start_time;
+    let last_t = events.last_time;
+    let end_t = if let Some(end) = events.turn_end_time {
+        Some(end)
+    } else if is_running && live_clock {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Some(last_t.map_or(now_ms, |t| t.max(now_ms)))
+    } else {
+        last_t
+    };
+    let delta_ms = match (turn_start_t, end_t) {
+        (Some(t0), Some(t1)) if t1 > t0 => t1 - t0,
+        _ => 0,
+    };
+    let is_interrupted = !is_running && status == "interrupted";
+    let is_failed = !is_running && matches!(status, "failed" | "error");
+    let is_cancelled = !is_running && status == "cancelled";
+    if !(is_running || is_interrupted || is_failed || is_cancelled || delta_ms >= 1000) {
+        return None;
+    }
+    let dur = format_turn_duration(delta_ms);
+    let (label, kind) = if is_running {
+        (format!("进行中 {dur}"), TurnDurationKind::Running)
+    } else if is_interrupted {
+        (
+            if delta_ms >= 1000 {
+                format!("已中断 · {dur}")
+            } else {
+                "已中断".to_owned()
+            },
+            TurnDurationKind::Interrupted,
+        )
+    } else if is_failed {
+        (
+            if delta_ms >= 1000 {
+                format!("已失败 · {dur}")
+            } else {
+                "已失败".to_owned()
+            },
+            TurnDurationKind::Failed,
+        )
+    } else if is_cancelled {
+        (
+            if delta_ms >= 1000 {
+                format!("已取消 · {dur}")
+            } else {
+                "已取消".to_owned()
+            },
+            TurnDurationKind::Cancelled,
+        )
+    } else {
+        (format!("耗时 {dur}"), TurnDurationKind::Completed)
+    };
+    Some(TurnDurationBadge { label, kind })
+}
+
+pub(super) fn view_turn_duration_badge<'a>(
+    badge: &TurnDurationBadge,
+    p: Palette,
+    compact: bool,
+) -> Element<'a, Message> {
+    let brand = rgba(p.brand);
+    let brand_deep = rgba(p.brand_deep);
+    let ink2 = rgba(p.ink_2);
+    let (dot_color, text_color, bg_color) = match badge.kind {
+        TurnDurationKind::Running => (Some(brand), brand_deep, p.brand_soft),
+        TurnDurationKind::Completed => (None, brand_deep, p.brand_soft),
+        TurnDurationKind::Interrupted => (Some(rgba(p.ochre)), rgba(p.ochre), p.ochre_soft),
+        TurnDurationKind::Failed => (Some(rgba(p.coral)), rgba(p.coral), p.coral_soft),
+        TurnDurationKind::Cancelled => (None, ink2, p.bg_tint_solid),
+    };
+    let mut dur_row = row![].spacing(5).align_y(Alignment::Center);
+    if let Some(dot) = dot_color {
+        dur_row = dur_row.push(leaf_dot(if compact { 5.5 } else { 6.0 }, dot));
+    }
+    dur_row = dur_row.push(
+        text(badge.label.clone())
+            .size(if compact { 11.0 } else { 11.5 })
+            .font(semibold_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(text_color),
+    );
+    container(dur_row)
+        .padding(if compact { [2, 8] } else { [3, 9] })
+        .style(move |_| flat_surface(bg_color, 999.0.into()))
+        .into()
+}
+
 fn truncate_single_line(s: &str, max_units: usize) -> String {
     let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut used = 0usize;
@@ -504,95 +617,6 @@ fn view_conversation_header<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, 
         p,
     );
     right_utils = right_utils.push(history_btn);
-
-    // Real current-turn status & duration badge computed from task status + events
-    let is_running = app.is_active_running();
-    let active_status = app
-        .active_task()
-        .map(|t| t.status.as_str())
-        .unwrap_or("");
-    let turn_start_t = app.events.turn_start_time;
-    let last_t = app.events.last_time;
-    let end_t = if let Some(end) = app.events.turn_end_time {
-        Some(end)
-    } else if is_running && app.client.is_some() {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        Some(last_t.map_or(now_ms, |t| t.max(now_ms)))
-    } else {
-        last_t
-    };
-    let delta_ms = match (turn_start_t, end_t) {
-        (Some(t0), Some(t1)) if t1 > t0 => t1 - t0,
-        _ => 0,
-    };
-    let is_interrupted = !is_running && active_status == "interrupted";
-    let is_failed = !is_running && matches!(active_status, "failed" | "error");
-    let is_cancelled = !is_running && active_status == "cancelled";
-    if is_running || is_interrupted || is_failed || is_cancelled || delta_ms >= 1000 {
-        let dur = format_turn_duration(delta_ms);
-        let (label, dot_color, text_color, bg_color) = if is_running {
-            (
-                format!("进行中 {dur}"),
-                Some(brand),
-                brand_deep,
-                p.brand_soft,
-            )
-        } else if is_interrupted {
-            (
-                if delta_ms >= 1000 {
-                    format!("已中断 · {dur}")
-                } else {
-                    "已中断".to_owned()
-                },
-                Some(rgba(p.ochre)),
-                rgba(p.ochre),
-                p.ochre_soft,
-            )
-        } else if is_failed {
-            (
-                if delta_ms >= 1000 {
-                    format!("已失败 · {dur}")
-                } else {
-                    "已失败".to_owned()
-                },
-                Some(rgba(p.coral)),
-                rgba(p.coral),
-                p.coral_soft,
-            )
-        } else if is_cancelled {
-            (
-                if delta_ms >= 1000 {
-                    format!("已取消 · {dur}")
-                } else {
-                    "已取消".to_owned()
-                },
-                None,
-                ink2,
-                p.bg_tint_solid,
-            )
-        } else {
-            (format!("耗时 {dur}"), None, brand_deep, p.brand_soft)
-        };
-        let mut dur_row = row![].spacing(5).align_y(Alignment::Center);
-        if let Some(dot) = dot_color {
-            dur_row = dur_row.push(leaf_dot(6.0, dot));
-        }
-        dur_row = dur_row.push(
-            text(label)
-                .size(11.5)
-                .font(semibold_font())
-                .shaping(text::Shaping::Advanced)
-                .color(text_color),
-        );
-        right_utils = right_utils.push(
-            container(dur_row)
-                .padding([4, 10])
-                .style(move |_| flat_surface(bg_color, 999.0.into())),
-        );
-    }
 
     if app.can_observe_active_task() {
         let obs_on = app.observer_enabled_for_active();
