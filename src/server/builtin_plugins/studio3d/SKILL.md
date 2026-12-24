@@ -1,31 +1,45 @@
 ---
 name: studio3d
-description: Control QuickAgent's Pure-Rust WGPU 3D Modeling Factory (建模工厂 / 3D Studio) for interactive 3D modeling, photo-to-3D scene reconstruction, PBR materials, lighting, camera framing, and GLB/OBJ export.
+description: Read and edit the live desktop 建模工厂 scene via the same operations and undo history as the user.
 ---
 
-# 建模工厂（`studio3d__*` · Pure-Rust WGPU 3D Studio）
+# 建模工厂 · shared scene editor
 
-> **工具路由铁律**：
-> - 凡是用户要求 **3D 建模、生成三维模型、根据照片重建桌面/房间/物体 3D 模型、搭建三维场景、导出 `.glb`/`.obj` 资产**，或者明确提到 **「建模工厂」「3D 工作台」「3D 建模」** 时，**必须直接使用本插件的 `studio3d__*` 工具**，系统会自动打开并实时同步桌面端的 **「建模工厂」** 实时 WGPU 3D 视口！
-> - **不要**把通用 3D 建模任务路由到 2D 设计软件（`design__model3d_*` 仅用于 2D 动态美术书的素描/水彩辅助起稿）。
+Read `studio3d.get_scene({})` before editing. Use the selected ID or identify a unique node from its name, group and bounds. Do not infer IDs from list positions. Work in meters, Y up. A selection can change while you plan; on version conflict inspect the new scene and reconsider the intended target.
 
-## 推荐三维建模流程
+`studio3d.edit({expected_revision: scene.revision, commands: [{op:"select",id}, {op:"translate",delta:[0.2,0,0]}, {op:"set_roughness",value:0.35}]})` is one atomic edit. Use only the fields required by each op. Add and duplicate select the new object; delete clears selection. Reset transform preserves position. Use at most 256 commands. Selection alone does not occupy undo history. Undo or redo must be the only command and share the user's history. Never undo someone else's work without instruction.
 
-1. **初始化并打开建模工厂**：
-   - 调用 `studio3d__init_scene({ title: "桌面工位重建", preset: "empty", show_grid: true, shading: "rendered" })`（或 `preset: "workstation"` / `"default_cube"`），桌面端会自动切换到 **建模工厂** 视口。
-2. **分模块批量搭建 3D 实体（`studio3d__add_objects`）**：
-   - 一次调用可传入 `objects` 数组批量添加一整组部件（如桌面、支架、显示器、键盘、鼠标、水杯、台灯、绿植、置物架等），实时在 3D 视口生长；
-   - 善用高表现力程序化几何体：
-     - `beveled_box`（倒角方体：桌面、显示器边框、笔记本机身、键盘底座、机箱、书本、收纳盒）；
-     - `cylinder`（圆柱/圆台：桌腿、支架柱、水杯、笔筒、耳机支架）；
-     - `lathe`（旋转体：花盆、马克杯、台灯罩、瓶身）；
-     - `tube`（样条管：电源线、台灯鹅颈臂、杯柄、植物茎干）；
-     - `sphere` / `cone` / `torus` / `plane` / `leaf` / `chair_back` / `chair_seat` / `custom_mesh`。
-   - 善用 PBR 材质与内置程序化 WGSL 纹理：`wood_oak`（原木纹）、`brushed_metal`（拉丝金属）、`office_carpet`（颗粒地毯）、`mesh_fabric`（透气网布）、`terracotta`（红陶土）、`leaf_vein`（植物叶脉）、`frosted_window`（磨砂窗）、`checkerboard`，屏幕/指示灯可设 `emissive` 自发光。
-3. **精修与构图打光**：
-   - 用 `studio3d__get_scene` 查节点坐标、包围盒与三角面统计；
-   - 用 `studio3d__update_objects` 精准微调位置、旋转、缩放、材质或删除多余部件；
-   - 用 `studio3d__set_scene` 调整相机（`target`、`yaw_deg`、`pitch_deg`、`distance` 或 `preset`）、着色模式（`rendered`/`material`/`clay`/`wireframe`）与灯光。
-4. **导入与导出资产**：
-   - 已有外部 `.glb`/`.obj` 模型可用 `studio3d__import_asset` 直接载入场景；
-   - 完成后可用 `studio3d__export({ format: "glb", path: "models/desk_scene.glb" })` 或 `format: "obj"` 导出标准三维文件。
+To edit a group together, use `select` for its first ID and `toggle_select` for each additional ID, or use `select_all` (visible and pickable only). `select_box` uses projected object centers, `from`/`to` normalized XY image coordinates, `aspect` and optional `extend`. `selected_ids` is ordered; `selected_id` is the active object. Check membership before toggling or deleting. Transform, material, duplicate and delete apply to the entire selection, including explicitly selected hidden objects. To work on one object only, use `select` first.
+
+`{op:"set_axis",channel:"position",axis:"x",value:0.25}` moves the active object to X=0.25 m and shifts the rest by the same delta. `rotation` (degrees) and `scale` (0.05 to 20) set that component on each object. `scale_axis` takes `axis` and a positive `factor`.  A live gizmo preview is not committed; if busy, let the user finish and read again.
+
+`parent_id` defines the hierarchy, not the legacy category string `group`. Nodes are returned in tree order. `is_group` marks an empty transform container. `visible` is local; `effective_visible` includes ancestors. Transforms are world-space, bounds include descendants. Select a parent to transform, duplicate, delete or apply a material to its entire subtree, including hidden children. Check descendants before destructive edits. Selecting an ancestor and child never applies a transform twice.
+
+`group` creates and selects a container at the selected bounds center. Follow with `{op:"rename",name:"Desk"}` to name the active object. `ungroup` dissolves selected containers only, keeping their children in place. `{op:"set_parent",parent_id:42}` attaches the selection (except 42) under 42 and selects 42. `clear_parent` moves selected nodes to the scene root. Neither command changes world transforms.
+
+`{op:"set_pivot",pivot:"common"}` rotates and scales multiple selected roots around `common_center`, using the axes and delta of `transform_target_id`. `individual` (default) uses each root's own origin. The setting persists; inspect `pivot` before transforming. Nonuniform scale requiring shear is rejected; use uniform scale instead.
+
+Inspect the rendered result with `studio3d.capture_viewport({mode:"current",expected_revision:scene.revision})`. `mode:"multiview"` returns a 2×2 PNG in reading order: current camera, front, right, top. `selection_only:true` isolates and frames visible selection on a copy. The current view uses the viewport aspect, shading and camera, not the editor HUD or mouse handles. Inspect the returned artifact directly. Never claim pixel inspection from `get_scene` alone.
+
+`studio3d.measure({})` measures the selection, or pass `ids:[a,b]` for a pair without changing selection. World XYZ size and bounds in meters include hidden descendants. Pair `center_delta` is B minus A. `axis_gap` is positive for separation and negative for interval overlap. `box_clearance` is the distance between world AABBs, not a mesh collision test.
+
+`align` with `axis:"x"|"y"|"z"` and `anchor:"min"|"center"|"max"` aligns selected subtrees to the active root. `ground` drops each selected root to Y=0. `snap_grid` with `step` in meters (0.001–100) and optional axis snaps the active origin, preserving the arrangement. `set_snap` sets persistent snapping for `translate` and mouse moves on moving axes only; `step:0` disables it. Inspect `snap_step` first; `set_axis` is always precise. After edits verify with measure and/or capture using the returned revision.
+
+Use studio3d.save_project({path:"name.q3d",expected_revision:scene.revision}) for an editable project, not GLB. Paths are filenames in this task's workspace root only. Use studio3d.open_project with the same arguments to replace the live document and clear undo/redo. Check get_scene().project.unsaved first. Never set overwrite or discard_unsaved unless explicitly authorized. Re-read the scene after opening. Recovery files are private to the desktop.
+
+Modifiers operate only on the active non-group mesh. `get_scene().nodes` exposes `modifiers:[{enabled,modifier}]`, `base_triangles` and evaluated `triangles`. Read the existing stack first. `add_modifier` appends an enabled item. `update_modifier` takes `index` and the complete `modifier` object, retaining enabled state. `set_modifier_enabled` takes `index,enabled`; `move_modifier` takes `index,to_index`; `remove_modifier` takes `index`. Indices are zero-based in the current stack. `apply_modifiers` bakes all enabled items and clears the stack (all must be enabled); only bake on request. Q3D preserves source and stack, GLB/OBJ export the evaluated surface.
+
+Example: `{op:"add_modifier",modifier:{kind:"bevel",width:0.003,segments:6}}`. Use local meters before object scale. Bevel only accepts the original box topology; edit the existing bevel on the default cube/desk, do not bevel it twice. Other definitions: `weighted_normal` weight 0–100, `subdivision` Loop levels 1–3, `solidify` thickness >0 along inward normals, `mirror` axis and local plane offset, `array` axis and count 2–64 including the original, nonzero offset between copies. Mirror/array do not weld or union. Prefer small stacks (max 16; each result limited to 500k vertices and 500k triangles). Verify dimensions and rendered appearance after any change.
+
+In single-object selection use `{op:"mesh_mode",mode:"vertex"|"edge"|"face"}` to edit the base cage. Omit mode to exit. `get_scene({mesh_offset:0,mesh_limit:64})` pages `mesh_edit.elements` (max 256, next_offset or null): zero-based IDs, welded vertex IDs, base-local positions, selected flags, and face normals/neighbors. `mesh_edit.selected` lists at most 256; check selected_count. Refresh IDs after geometry changes. `select_elements` takes ids (replace, empty clears), extend:true toggles. `expand_elements` grows one face to a coplanar patch, or one edge to an unbranched section loop perpendicular to local axis (default y). `move_elements` uses world delta in meters; `scale_elements` takes positive factor about selected vertices' centroid; `extrude_faces` uses signed distance in local meters on one connected coplanar region. Object selection or object edits exit mesh mode. The original box bevel rejects non-box edits; do not remove, disable or bake modifiers without permission. Element picks are transient; geometric edits persist in Q3D.
+
+Mesh construction (refresh element IDs after each topology change):
+- Face mode: `inset_faces` with positive `distance` in local meters offsets one convex, connected, planar patch without holes; the inner faces stay selected for `extrude_faces`. `delete_faces` removes only selected triangles and selects the exposed edges (never use object `delete` to make a hole).
+- Edge mode: `subdivide_edges` bisects all selected edges and selects their halves. `loop_cut` takes one seed edge; `axis` is the local section normal (default: largest span of that edge), `ratio` is 0.001–0.999 from its lower coordinate (default 0.5). It follows a closed plane section through triangles, not a quad loop. Avoid planes through existing vertices. The cut edges remain selected.
+- `fill_hole` takes a single boundary edge or the whole simple planar opening (up to 512 edges) and selects the new faces. Page edge rows and check `boundary` first. `merge_vertices` in vertex mode collapses connected selected vertices to their mean. Non-manifold or invalid edits are rejected, not silently repaired.
+
+### Q3D v3 modeling
+- `polygonize` converts the active base mesh (or curve) to real polygon rings, merging coplanar, UV-continuous triangles; the legacy box fillet converts to an angle bevel. Existing meshes stay triangular until converted. `mesh_mode` and `select_elements` now address the actual polygon faces/edges. Read `get_scene` after topology changes; never reuse stale IDs. Polygon mode supports point/edge/face moves and scale, single face extrusion, `select_strip` or `loop_cut` from one edge across opposite quad edges (omit axis), and `set_crease {enabled}` on edges. Other triangle tools require explicit `bake_geometry` (destructive conversion to evaluated triangles, undoable). Ask before baking.
+- `bevel_edges {width,segments,profile,clamp}` binds selected polygon edges to stack slot 0, replacing any initial edge bevel. Use 0.5 profile and clamp true. Needs closed meshes and convex valence-three endpoints. `add_modifier` with `edge_bevel` requires angle degrees; `catmull_clark` takes levels 1–3, optional render_levels 1–3 and simple (linear split). `subdivision` is still Loop.
+- `add_curve {curve:{}}` creates a cable. For `update_curve`, copy selected node's curve then modify; this replaces the entire path. Use local absolute handles and profile circle, rectangle with aspect, or custom with 2D points in radius units. Use `polygonize` to detach the path.
+- `set_boolean {operation:'difference'|'union'|'intersection',operand:id}` links active target to a closed operand after its modifier stack. Select and hide the cutter with set_visible if desired; visibility does not affect evaluation. No cycles, empty results, or open surfaces. `clear_boolean` unlinks; `bake_geometry` freezes final triangles. Verify via measure/capture_viewport. Native parameters require .q3d; geometry exports use render_levels.

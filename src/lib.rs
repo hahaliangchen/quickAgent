@@ -17,5 +17,6 @@ mod runtime;
 mod server;
 
 pub use cli::run_cli;
+pub use server::builtin_plugins::studio3d;
 pub use embedded::{EmbeddedKernel, EmbeddedKernelOptions, TaskEventStream};
 pub use server::agent_service::{HttpEvent as TaskEvent, TaskEventsPage};

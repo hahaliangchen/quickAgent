@@ -8,10 +8,10 @@ pub mod git;
 pub(crate) mod headless_ui;
 pub(crate) mod medical;
 pub(crate) mod nes;
+pub mod studio3d;
 #[cfg(feature = "experimental-smart-search")]
 pub mod smart_search;
 pub(crate) mod ssh;
-pub(crate) mod studio3d;
 pub mod web;
 mod services;
 pub use services::*;
@@ -35,6 +35,7 @@ pub(crate) fn daily_report_requires_approval(name: &str, args: &serde_json::Valu
 /// Plugin tools that need the calling task inside their handler scope (the
 /// daily report uses it to bring its page forward). Plain tools just run.
 pub(crate) async fn scoped_plugin<F: Future>(task: String, approved: bool, action: F) -> F::Output {
+    let action = studio3d::TASK.scope(task.clone(), action);
     #[cfg(feature = "internal-daily-report")]
     return daily_report::scoped(task, approved, action).await;
     #[cfg(not(feature = "internal-daily-report"))]
@@ -46,7 +47,10 @@ pub(crate) async fn scoped_plugin<F: Future>(task: String, approved: bool, actio
 
 #[allow(unused_mut)]
 pub fn packages() -> anyhow::Result<Vec<crate::server::skill_packages::Package>> {
-    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?, medical::package()?, nes::package()?, studio3d::package()?];
+    let mut roster = vec![blueprint::package()?, git::package()?, code_index::package()?, web::package()?, desktop::package()?, headless_ui::package()?, ssh::package()?, medical::package()?, nes::package()?];
+    if let Some(package) = studio3d::package()? {
+        roster.push(package);
+    }
     if let Some(hooks) = crate::plugin_host::design_plugin_hooks() {
         roster.push((hooks.package)()?);
     }

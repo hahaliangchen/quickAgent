@@ -155,7 +155,7 @@ fn collect_inline_visual_preview(
     // multimodal model never needs an extra round-trip just to see its own screenshot.
     if matches!(
         tool,
-        "desktop__capture" | "headless_ui__screenshot" | "browser_screenshot" | "medical__capture_viewport"
+        "desktop__capture" | "headless_ui__screenshot" | "browser_screenshot" | "medical__capture_viewport" | "studio3d__capture_viewport"
     ) && let Some(id) = result["artifact_id"].as_str()
     {
         let w = result["width"].as_u64().or_else(|| result["image_width"].as_u64());

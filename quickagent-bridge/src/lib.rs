@@ -11,7 +11,7 @@ use std::{path::PathBuf, pin::Pin, sync::{Arc, OnceLock}, time::Duration};
 use tokio::{io::AsyncBufReadExt, runtime::Handle};
 use tokio_util::io::StreamReader;
 
-pub use codex_workspace_mcp::{TaskEvent, TaskEventsPage, memory_trim, platform, session_metrics};
+pub use codex_workspace_mcp::{TaskEvent, TaskEventsPage, memory_trim, platform, session_metrics, studio3d};
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<TaskEvent>> + Send>>;
 
 #[derive(Clone)]
@@ -47,6 +47,7 @@ impl Bridge {
 
     pub async fn embedded(options: EmbeddedKernelOptions) -> Result<Self> {
         qa_plugin_design::register();
+        studio3d::enable();
         let kernel = EmbeddedKernel::start(options).await?;
         // Reserve a URL for legacy interfaces, without waiting for a route or
         // making any HTTP request. Building/serving the router is a background task.
