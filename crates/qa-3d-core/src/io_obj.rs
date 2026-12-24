@@ -26,8 +26,8 @@ pub fn export_scene_obj_mtl(scene: &Scene3D, obj_path: &Path) -> Result<(String,
     let _ = writeln!(mtl, "# QuickAgent 3D Studio Material Library");
 
     let mut v_offset = 1usize;
-    for (idx, node) in scene.nodes.iter().enumerate() {
-        if !node.visible || node.mesh.indices.is_empty() {
+    for (idx, node) in scene.visible_meshes().enumerate() {
+        if node.mesh.indices.is_empty() {
             continue;
         }
         let mat_id = format!("mat_{idx}");

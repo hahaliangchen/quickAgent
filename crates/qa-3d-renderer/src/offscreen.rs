@@ -2,9 +2,11 @@
 //! verification, software-mode fallback, and PNG export without opening any OS window).
 
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use qa_3d_core::Scene3D;
@@ -12,23 +14,84 @@ use qa_3d_core::Scene3D;
 use crate::pipeline::Studio3DPipeline;
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
 
 /// Minimal zero-dependency single-thread `block_on` for synchronous WGPU adapter/device init.
-fn block_on_simple<F: Future>(mut fut: F) -> F::Output {
-    fn raw_waker() -> RawWaker {
-        fn clone(_: *const ()) -> RawWaker { raw_waker() }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    let waker = unsafe { Waker::from_raw(raw_waker()) };
+fn block_on_simple<F: Future>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+    let mut fut = pin!(fut);
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::yield_now(),
+            Poll::Pending => std::thread::park(),
         }
+    }
+}
+
+struct SharedOffscreenDevice {
+    _instance: wgpu::Instance,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn create_offscreen_device() -> Result<SharedOffscreenDevice> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .or_else(|_| {
+        block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+    })
+    .map_err(|e| anyhow!("未找到可用的 WGPU 渲染适配器：{e}"))?;
+
+    let (device, queue) = block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("qa_3d_offscreen_device"),
+        required_features: wgpu::Features::empty(),
+        // Match Iced's two-group device even on adapters allowing more.
+        required_limits: wgpu::Limits {
+            max_bind_groups: 2,
+            ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+        },
+        ..Default::default()
+    }))
+    .context("创建 WGPU 离屏设备失败")?;
+
+    Ok(SharedOffscreenDevice {
+        _instance: instance,
+        device,
+        queue,
+    })
+}
+
+/// Share one WGPU instance/device/queue across all offscreen renderers in this process.
+/// Creating and dropping multiple DX12/Vulkan instances/devices concurrently across threads
+/// races Windows driver handles (`STATUS_INVALID_HANDLE`) and stalls GPU readback fences,
+/// while each `Offscreen3DRenderer` still owns an isolated `Studio3DPipeline`.
+fn shared_offscreen_device() -> Result<(wgpu::Device, wgpu::Queue)> {
+    static DEVICE: OnceLock<Result<SharedOffscreenDevice, String>> = OnceLock::new();
+    let shared = DEVICE.get_or_init(|| create_offscreen_device().map_err(|e| format!("{e:#}")));
+    match shared {
+        Ok(d) => Ok((d.device.clone(), d.queue.clone())),
+        Err(msg) => Err(anyhow!("{msg}")),
     }
 }
 
@@ -40,33 +103,7 @@ pub struct Offscreen3DRenderer {
 
 impl Offscreen3DRenderer {
     pub fn new() -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .or_else(|_| {
-            block_on_simple(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .map_err(|e| anyhow!("未找到可用的 WGPU 渲染适配器：{e}"))?;
-
-        let (device, queue) = block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("qa_3d_offscreen_device"),
-            required_features: wgpu::Features::empty(),
-            // Match Iced's two-group device even on adapters allowing more.
-            required_limits: wgpu::Limits {
-                max_bind_groups: 2,
-                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
-            },
-            ..Default::default()
-        }))
-        .context("创建 WGPU 离屏设备失败")?;
-
+        let (device, queue) = shared_offscreen_device()?;
         let pipeline = Studio3DPipeline::new(&device, OFFSCREEN_FORMAT);
         Ok(Self {
             device,
@@ -172,17 +209,46 @@ impl Offscreen3DRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submission = self.queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|e| anyhow!("WGPU readback channel closed: {e}"))?
-            .map_err(|e| anyhow!("WGPU buffer map failed: {e}"))?;
+        // A stalled adapter must not block indefinitely, and another thread sharing
+        // the device may retire `submission` before `map_async` registers its callback.
+        let deadline = Instant::now() + READBACK_TIMEOUT;
+        let mut target_submission = Some(submission);
+        let map_result = loop {
+            match rx.try_recv() {
+                Ok(res) => break res,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(anyhow!("WGPU readback channel closed before buffer map completed"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(anyhow!(
+                    "WGPU readback timed out after {}s",
+                    READBACK_TIMEOUT.as_secs()
+                ));
+            };
+            let poll_type = match target_submission.take() {
+                Some(idx) => wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: Some(remaining),
+                },
+                None => wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(remaining.min(Duration::from_millis(250))),
+                },
+            };
+            self.device
+                .poll(poll_type)
+                .map_err(|e| anyhow!("WGPU readback poll failed: {e:?}"))?;
+        };
+        map_result.map_err(|e| anyhow!("WGPU buffer map failed: {e}"))?;
 
         let mapped = slice.get_mapped_range();
         let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
@@ -529,5 +595,34 @@ mod tests {
         assert!(bright > 5000, "expected sunlit walls/window, got only {bright} bright px");
         assert!(dark > 2000, "expected dark carpet/chair/monitor, got only {dark} dark px");
         assert!(green > 1000, "expected green potted plant/forest screen, got only {green} green px");
+    }
+
+    #[test]
+    fn concurrent_offscreen_renderers_produce_identical_frames() {
+        let scene = Arc::new(workstation_lab_scene());
+        let expected = Offscreen3DRenderer::new()
+            .unwrap()
+            .render_samples(&scene, 256, 144, 2)
+            .unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let scene = Arc::clone(&scene);
+                std::thread::spawn(move || {
+                    let mut r = Offscreen3DRenderer::new().unwrap();
+                    let a = r.render_samples(&scene, 256, 144, 2).unwrap();
+                    let b = if i % 2 == 0 {
+                        render_scene_offscreen_rgba(&scene, 160, 90).unwrap()
+                    } else {
+                        r.render_interactive(&scene, 160, 90, (i as u64) + 1).unwrap()
+                    };
+                    (a, b)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (frame, aux) = handle.join().expect("worker render thread panicked");
+            assert_eq!(frame, expected);
+            assert_eq!(aux.len(), 160 * 90 * 4);
+        }
     }
 }

@@ -274,17 +274,20 @@ fn eval_procedural_surface(
         return out;
     }
     if tex_id == 3u {
-        // Terracotta: warm wheel-thrown matte clay pot with soft mineral mottling & subtle rim relief
-        let ribs = sin(uv_in.y * 42.0) * 0.5 + 0.5;
-        let clay_mottle = fbm(uv_in * 7.5);
-        let micro_sand = noise2(uv_in * 24.0);
+        // Keep the rim fixed on the vessel; only the grain follows material scale.
+        // Fade unresolved ridges and sand in both color and bump, not just albedo.
+        let phase = uv_in.y * 42.0;
+        let ribs = 0.5 + 0.5 * sin(phase) * (1.0 - smoothstep(1.5, 3.5, fwidth(phase)));
+        let clay_mottle = fbm(uv * 3.0);
+        let micro_sand = filtered_noise(uv * 12.0);
         let dusty_rim = smoothstep(0.72, 0.94, uv_in.y) * 0.10;
-        let belly_warm = smoothstep(0.0, 0.20, uv_in.y) * smoothstep(1.0, 0.85, uv_in.y);
-        let shade = mix(0.86, 1.10, clay_mottle * 0.70 + micro_sand * 0.18 + ribs * 0.12) * mix(0.88, 1.04, belly_warm);
+        let belly_warm = smoothstep(0.0, 0.20, uv_in.y) * (1.0 - smoothstep(0.85, 1.0, uv_in.y));
+        let shade = mix(0.92, 1.06, clay_mottle * 0.72 + micro_sand * 0.12 + ribs * 0.16)
+            * mix(0.90, 1.04, belly_warm);
         out.albedo_srgb = clamp(mix(base_col * shade, vec3<f32>(0.80, 0.65, 0.52), dusty_rim), vec3<f32>(0.0), vec3<f32>(1.0));
-        out.height = clay_mottle * 0.65 + ribs * 0.25 + micro_sand * 0.10;
-        out.bump_strength = 0.008;
-        out.roughness_delta = (1.0 - clay_mottle) * 0.10;
+        out.height = clay_mottle * 0.50 + ribs * 0.45 + micro_sand * 0.05;
+        out.bump_strength = 0.002;
+        out.roughness_delta = (0.5 - clay_mottle) * 0.06;
         out.sheen = 0.08;
         return out;
     }

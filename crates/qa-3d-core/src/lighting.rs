@@ -49,6 +49,12 @@ fn direction(u: f32, v: f32) -> Vec3 {
 }
 
 impl Environment {
+    /// A restored environment must never reuse another open scene's GPU cache key.
+    pub fn next_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut reader = image::ImageReader::open(path)?;
         ensure!(
@@ -81,7 +87,7 @@ impl Environment {
             rgb.len() == width as usize * height as usize * 3,
             "环境像素不完整"
         );
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+
         let w = width.next_power_of_two().min(1024);
         let h = w / 2;
         let mut base = vec![Vec3::ZERO; (w * h) as usize];
@@ -175,7 +181,7 @@ impl Environment {
         }
         Ok(Self {
             name,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: Self::next_id(),
             width: w,
             levels,
             rgba16,

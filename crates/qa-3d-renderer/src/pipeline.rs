@@ -1181,7 +1181,17 @@ impl Studio3DPipeline {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
         size: (u32, u32), aspect: f32, signature: u64,
     ) -> u32 {
-        self.prepare_sample(device, queue, scene, size.0, size.1, aspect, signature, crate::PREVIEW_SAMPLES);
+        self.prepare_preview(device, queue, scene, size, aspect, signature, crate::PREVIEW_SAMPLES)
+    }
+
+    /// Like `prepare_progressive`, with a configurable stationary preview budget.
+    /// The caller includes the budget in its signature so a quality change resets history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_preview(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene3D,
+        size: (u32, u32), aspect: f32, signature: u64, samples: u32,
+    ) -> u32 {
+        self.prepare_sample(device, queue, scene, size.0, size.1, aspect, signature, samples);
         self.sample.index
     }
 
@@ -1345,14 +1355,15 @@ impl Studio3DPipeline {
         let reuse_maps = self.motion.as_mut().zip(motion_key)
             .is_some_and(|(motion, key)| motion.matches(key));
         self.materials.begin(!reuse_maps && self.sample.index <= 1);
-        for node in &scene.nodes {
-            if !node.visible || !self.meshes.contains_key(&node.id) {
+        for row in scene.tree_rows() {
+            let node = row.node;
+            if !row.visible || node.is_group || !self.meshes.contains_key(&node.id) {
                 continue;
             }
             let model = node.transform.matrix();
             let normal_mat = model.inverse().transpose();
             let obj_index = obj_uniforms.len() as u32;
-            let selected = if scene.selected_id == Some(node.id) { 1.0 } else { 0.0 };
+            let selected = if row.selected_root.is_some() { 1.0 } else { 0.0 };
             let (material, map_params) = self.materials.bind(
                 device, queue, &self.tex_bind_group_layout, &self.albedo_sampler,
                 &scene.textures, &node.material,
@@ -1852,12 +1863,13 @@ fn build_overlay_lines(scene: &Scene3D) -> Vec<LineVertex> {
     }
 
     if scene.shading == ShadingMode::Wireframe {
-        for node in &scene.nodes {
-            if !node.visible {
+        for row in scene.tree_rows() {
+            let node = row.node;
+            if !row.visible || node.is_group {
                 continue;
             }
             let model = node.transform.matrix();
-            let col = if scene.selected_id == Some(node.id) {
+            let col = if row.selected_root.is_some() {
                 [1.0, 0.62, 0.14, 0.95]
             } else {
                 [0.45, 0.82, 0.95, 0.55]

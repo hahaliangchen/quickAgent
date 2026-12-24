@@ -19,7 +19,7 @@ pub(super) fn projection(
     let view = Mat4::look_to_rh(Vec3::ZERO, -toward, up);
     let mut casters = Aabb3::empty();
     let mut receivers = Aabb3::empty();
-    for node in scene.nodes.iter().filter(|n| n.visible && !n.mesh.indices.is_empty()) {
+    for node in scene.visible_meshes().filter(|n| !n.mesh.indices.is_empty()) {
         let bounds = node.mesh.aabb.transformed(view * node.transform.matrix());
         receivers.merge(&bounds);
         if node.cast_shadow {

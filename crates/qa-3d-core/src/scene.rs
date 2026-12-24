@@ -153,10 +153,14 @@ impl PbrMaterial {
     /// Move asset-local texture indices into the destination scene's texture table.
     pub fn relocate_textures(&mut self, base: usize, count: usize) {
         for slot in [
-            &mut self.base_color_tex, &mut self.normal_tex, &mut self.metallic_roughness_tex,
-            &mut self.occlusion_tex, &mut self.emissive_tex,
+            &mut self.base_color_tex,
+            &mut self.normal_tex,
+            &mut self.metallic_roughness_tex,
+            &mut self.occlusion_tex,
+            &mut self.emissive_tex,
         ] {
-            *slot = slot.filter(|&i| (i as usize) < count)
+            *slot = slot
+                .filter(|&i| (i as usize) < count)
                 .and_then(|i| u32::try_from(base.checked_add(i as usize)?).ok());
         }
     }
@@ -225,6 +229,9 @@ impl Default for Camera3D {
 
 impl Camera3D {
     pub fn eye(&self) -> Vec3 {
+        if self.pitch_deg == 90.0 {
+            return Vec3::from_array(self.target) + Vec3::Y * self.distance;
+        }
         let yaw = self.yaw_deg.to_radians();
         let pitch = self.pitch_deg.clamp(-85.0, 85.0).to_radians();
         let cp = pitch.cos();
@@ -237,13 +244,18 @@ impl Camera3D {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), Vec3::from_array(self.target), Vec3::Y)
+        let up = if self.pitch_deg == 90.0 {
+            -Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        Mat4::look_at_rh(self.eye(), Vec3::from_array(self.target), up)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
         let aspect = aspect.max(0.1);
         if self.orthographic {
-            let half_h = (self.distance * 0.42).max(0.2);
+            let half_h = self.target_half_height();
             let half_w = half_h * aspect;
             Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.05, 80.0)
         } else {
@@ -257,7 +269,7 @@ impl Camera3D {
 
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
         self.yaw_deg = (self.yaw_deg - dx_px * 0.42) % 360.0;
-        self.pitch_deg = (self.pitch_deg + dy_px * 0.35).clamp(-82.0, 85.0);
+        self.pitch_deg = (self.pitch_deg + dy_px * 0.35).clamp(-85.0, 85.0);
     }
 
     pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
@@ -269,6 +281,51 @@ impl Camera3D {
         let scale = self.distance * 0.0016;
         let next = tgt - right * (dx_px * scale) + up * (dy_px * scale);
         self.target = next.to_array();
+    }
+
+    /// Visible half-height on the plane through the orbit target, in world units.
+    fn target_half_height(&self) -> f32 {
+        if self.orthographic {
+            (self.distance * 0.42).max(0.2)
+        } else {
+            self.distance * (0.5 * self.fov_y_deg.to_radians()).tan()
+        }
+    }
+
+    /// Move the target plane by the actual pointer displacement in logical pixels.
+    pub fn pan_viewport(&mut self, dx: f32, dy: f32, height: f32) {
+        let scale = 2.0 * self.target_half_height() / height.max(1.0);
+        let delta = self
+            .view_matrix()
+            .transpose()
+            .transform_vector3(Vec3::new(-dx, dy, 0.0));
+        self.target = (Vec3::from_array(self.target) + delta * scale).to_array();
+    }
+
+    /// Keep the point under the cursor on the target plane fixed, including at zoom limits.
+    pub fn zoom_at(&mut self, lines: f32, nx: f32, ny: f32, aspect: f32) {
+        let before = self.target_half_height();
+        self.zoom(lines);
+        let shift = before - self.target_half_height();
+        let ndc = Vec3::new((2.0 * nx - 1.0) * aspect.max(0.1), 1.0 - 2.0 * ny, 0.0);
+        let offset = self.view_matrix().transpose().transform_vector3(ndc);
+        self.target = (Vec3::from_array(self.target) + offset * shift).to_array();
+    }
+
+    pub fn frame_bounds(&mut self, bounds: Aabb3, aspect: f32) {
+        if !bounds.is_valid() || !bounds.min.is_finite() || !bounds.max.is_finite() {
+            return;
+        }
+        let radius = (bounds.max - bounds.min).length() * 0.55;
+        let narrow = aspect.clamp(0.1, 1.0);
+        let fit = if self.orthographic {
+            0.42 * narrow
+        } else {
+            let half_angle = (self.fov_y_deg.to_radians() * 0.5).tan() * narrow;
+            half_angle.atan().sin()
+        };
+        self.target = bounds.center().to_array();
+        self.distance = (radius / fit).clamp(0.45, 30.0);
     }
 
     pub fn zoom(&mut self, wheel_delta: f32) {
@@ -306,9 +363,22 @@ pub struct SceneNode {
     pub id: u64,
     pub name: String,
     pub group: String,
+    #[serde(default)]
+    pub parent_id: Option<u64>,
+    #[serde(default)]
+    pub is_group: bool,
     pub transform: Transform3D,
     pub material: PbrMaterial,
+    /// Evaluated mesh for every renderer, exporter and spatial query.
     pub mesh: MeshData,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<crate::StackItem>,
+    #[serde(default, skip_serializing_if = "crate::model::Model::empty")]
+    pub model: crate::model::Model,
+    #[serde(skip)]
+    pub(crate) uncut: Option<std::sync::Arc<MeshData>>,
+    #[serde(skip)]
+    pub(crate) source_mesh: Option<std::sync::Arc<MeshData>>,
     pub visible: bool,
     pub selectable: bool,
     pub cast_shadow: bool,
@@ -318,6 +388,10 @@ pub struct SceneNode {
 pub struct Scene3D {
     pub title: String,
     pub nodes: Vec<SceneNode>,
+    #[serde(default)]
+    pub pivot: crate::Pivot,
+    #[serde(default)]
+    pub snap_step: f32,
     pub lights: Vec<Light3D>,
     #[serde(default)]
     pub textures: Vec<TextureImage>,
@@ -343,7 +417,11 @@ pub struct Scene3D {
     /// Screen-space specular reflections, 0 disables the ray march.
     #[serde(default)]
     pub reflection_strength: f32,
+    #[serde(skip)]
+    pub mesh_edit: Option<crate::MeshSelection>,
     pub selected_id: Option<u64>,
+    #[serde(default)]
+    pub secondary_ids: Vec<u64>,
     pub next_id: u64,
     pub revision: u64,
 }
@@ -357,6 +435,8 @@ impl Scene3D {
         Self {
             title: title.into(),
             nodes: Vec::new(),
+            pivot: Default::default(),
+            snap_step: 0.0,
             textures: Vec::new(),
             lights: vec![
                 Light3D {
@@ -389,7 +469,9 @@ impl Scene3D {
             rect_light: None,
             bounce_strength: 0.0,
             reflection_strength: 0.8,
+            mesh_edit: None,
             selected_id: None,
+            secondary_ids: Vec::new(),
             next_id: 1,
             revision: 1,
         }
@@ -413,9 +495,15 @@ impl Scene3D {
             id,
             name: name.into(),
             group: group.into(),
+            is_group: false,
+            parent_id: None,
             transform,
             material,
             mesh,
+            modifiers: Vec::new(),
+            model: Default::default(),
+            uncut: None,
+            source_mesh: None,
             visible: true,
             selectable: true,
             cast_shadow: true,
@@ -472,39 +560,61 @@ impl Scene3D {
             mat,
             mesh,
         );
-        self.selected_id = Some(id);
+        self.select_one(Some(id));
         id
     }
 
-    pub fn duplicate_selected(&mut self) -> Option<u64> {
-        let sel = self.selected_id?;
-        let orig = self.nodes.iter().find(|n| n.id == sel)?.clone();
-        let mut t = orig.transform;
-        t.position[0] += 0.35;
-        let id = self.add_node(
-            format!("{} 副本", orig.name),
-            orig.group,
-            t,
-            orig.material,
-            orig.mesh,
-        );
-        self.selected_id = Some(id);
-        Some(id)
+    /// Selection order is stable; the last item is the active inspector target.
+    pub fn selected_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.secondary_ids.iter().copied().chain(self.selected_id)
     }
 
-    pub fn delete_selected(&mut self) -> bool {
-        let Some(sel) = self.selected_id else {
-            return false;
-        };
-        let before = self.nodes.len();
-        self.nodes.retain(|n| n.id != sel);
-        if self.nodes.len() != before {
-            self.selected_id = None;
-            self.bump_revision();
-            true
-        } else {
-            false
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected_id == Some(id) || self.secondary_ids.contains(&id)
+    }
+
+    pub fn select_one(&mut self, id: Option<u64>) {
+        self.mesh_edit = None;
+        self.secondary_ids.clear();
+        self.selected_id = id;
+    }
+
+    pub fn toggle_selection(&mut self, id: u64) {
+        self.mesh_edit = None;
+        if self.selected_id == Some(id) {
+            self.selected_id = self.secondary_ids.pop();
+        } else if let Some(i) = self.secondary_ids.iter().position(|&other| other == id) {
+            self.secondary_ids.remove(i);
+        } else if let Some(old) = self.selected_id.replace(id) {
+            self.secondary_ids.push(old);
         }
+    }
+
+    pub fn select_matching(&mut self, extend: bool, test: impl Fn(&SceneNode) -> bool) {
+        self.mesh_edit = None;
+        let mut ids = if extend {
+            self.selected_ids().collect()
+        } else {
+            Vec::new()
+        };
+        for n in self.visible_meshes().filter(|n| n.selectable && test(n)) {
+            if !extend || !self.is_selected(n.id) {
+                ids.push(n.id);
+            }
+        }
+        self.selected_id = ids.pop();
+        self.secondary_ids = ids;
+    }
+
+    pub fn selection_bounds(&self) -> Option<Aabb3> {
+        let mut bounds = Aabb3::empty();
+        for row in self.tree_rows() {
+            let n = row.node;
+            if row.visible && row.selected_root.is_some() && !n.is_group {
+                bounds.merge(&n.mesh.aabb.transformed(n.transform.matrix()));
+            }
+        }
+        bounds.is_valid().then_some(bounds)
     }
 
     pub fn selected_node(&self) -> Option<&SceneNode> {
@@ -520,8 +630,8 @@ impl Scene3D {
     pub fn pick_node(&self, nx: f32, ny: f32, aspect: f32) -> Option<u64> {
         let ray = self.camera.screen_ray(nx, ny, aspect);
         let mut best: Option<(f32, u64)> = None;
-        for node in &self.nodes {
-            if !node.visible || !node.selectable {
+        for node in self.visible_meshes() {
+            if !node.selectable {
                 continue;
             }
             let model = node.transform.matrix();
@@ -538,23 +648,68 @@ impl Scene3D {
         let mut verts = 0usize;
         let mut tris = 0usize;
         let mut vis = 0usize;
-        for n in &self.nodes {
-            if n.visible {
-                vis += 1;
-                verts += n.mesh.vertices.len();
-                tris += n.mesh.triangle_count();
-            }
+        for n in self.visible_meshes() {
+            vis += 1;
+            verts += n.mesh.vertices.len();
+            tris += n.mesh.triangle_count();
         }
         (vis, verts, tris)
     }
 
     pub fn scene_aabb(&self) -> Aabb3 {
         let mut out = Aabb3::empty();
-        for n in &self.nodes {
-            if n.visible {
-                out.merge(&n.mesh.aabb.transformed(n.transform.matrix()));
-            }
+        for n in self.visible_meshes() {
+            out.merge(&n.mesh.aabb.transformed(n.transform.matrix()));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn pan_tracks_pixels_and_zoom_preserves_cursor_anchor() {
+        for orthographic in [false, true] {
+            let mut cam = Camera3D {
+                orthographic,
+                ..Default::default()
+            };
+            let aspect = 1.6;
+            let world = Vec3::from_array(cam.target);
+            cam.pan_viewport(160.0, -50.0, 500.0);
+            let projected = cam.view_proj(aspect).project_point3(world);
+            assert!((projected.x - 0.4).abs() < 1e-5);
+            assert!((projected.y - 0.2).abs() < 1e-5);
+            for lines in [1.0, -2.0, 2.0, 1.0] {
+                cam.zoom_at(lines, 0.7, 0.4, aspect);
+                let after = cam.view_proj(aspect).project_point3(world);
+                assert!((after.x - projected.x).abs() < 1e-5);
+                assert!((after.y - projected.y).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_selected_keeps_orientation_and_fits_portrait_views() {
+        let bounds = Aabb3 {
+            min: Vec3::new(1.0, -0.2, 0.0),
+            max: Vec3::new(2.0, 1.0, 1.0),
+        };
+        for orthographic in [false, true] {
+            let mut cam = Camera3D {
+                orthographic,
+                ..Default::default()
+            };
+            let pose = (cam.yaw_deg, cam.pitch_deg);
+            cam.frame_bounds(bounds, 0.5);
+            assert_eq!(cam.target, bounds.center().to_array());
+            assert_eq!(pose, (cam.yaw_deg, cam.pitch_deg));
+            for p in [bounds.min, bounds.max] {
+                let clip = cam.view_proj(0.5).project_point3(p);
+                assert!(clip.x.abs() < 1.0 && clip.y.abs() < 1.0);
+            }
+        }
     }
 }

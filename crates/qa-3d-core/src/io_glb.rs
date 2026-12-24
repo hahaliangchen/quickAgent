@@ -50,8 +50,8 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
         (off, bytes.len())
     };
 
-    for node in &scene.nodes {
-        if !node.visible || node.mesh.indices.is_empty() || node.mesh.vertices.is_empty() {
+    for node in scene.visible_meshes() {
+        if node.mesh.indices.is_empty() || node.mesh.vertices.is_empty() {
             continue;
         }
         let model = node.transform.matrix();

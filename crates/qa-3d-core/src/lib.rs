@@ -1,9 +1,25 @@
 //! Pure-Rust 3D core for QuickAgent 3D Studio & Lightweight Game Engine.
 
+pub mod model;
+pub mod polygon;
+pub mod catmull;
+pub mod boolean;
+pub mod curve;
+pub mod bevel;
+pub mod edit;
+pub mod topology;
+pub use topology::{Element, MeshSelection, Topology};
+pub mod hierarchy;
+pub mod spatial;
+pub use spatial::{Anchor, Measurement};
+pub use hierarchy::Pivot;
+pub use edit::{Axis, Channel, Edit};
 pub mod io_glb;
 pub mod io_obj;
 pub mod math;
 pub mod mesh;
+pub mod modifier;
+pub use modifier::{Modifier, StackItem};
 pub mod lighting;
 pub use lighting::{Environment, RectLight};
 pub mod presets;

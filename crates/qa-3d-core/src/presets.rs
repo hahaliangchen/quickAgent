@@ -32,8 +32,12 @@ pub fn default_cube_scene() -> Scene3D {
         "基础几何",
         Transform3D::from_pos(0.0, 0.5, 0.0),
         PbrMaterial::solid(0.76, 0.78, 0.82, 0.05, 0.36),
-        beveled_box_mesh(1.0, 1.0, 1.0, 0.045, 4),
+        box_mesh(1.0, 1.0, 1.0),
     );
+    s.nodes.last_mut().unwrap().set_modifiers(vec![crate::StackItem {
+        enabled: true,
+        modifier: crate::Modifier::Bevel { width: 0.045, segments: 4 },
+    }]).expect("valid preset box bevel");
     s.selected_id = Some(id);
     s
 }
@@ -204,8 +208,12 @@ pub fn workstation_lab_scene() -> Scene3D {
         "升降办公桌",
         Transform3D::from_pos(0.0, desk_y, desk_z),
         mat_oak,
-        beveled_box_mesh(desk_w, 0.042, desk_d, 0.007, 3),
+        box_mesh(desk_w, 0.042, desk_d),
     );
+    s.nodes.last_mut().unwrap().set_modifiers(vec![crate::StackItem {
+        enabled: true,
+        modifier: crate::Modifier::Bevel { width: 0.007, segments: 3 },
+    }]).expect("valid preset box bevel");
 
     let mut legs_mesh = MeshData::from_parts(Vec::new(), Vec::new());
     let mut collars_mesh = MeshData::from_parts(Vec::new(), Vec::new());
@@ -577,14 +585,14 @@ pub fn workstation_lab_scene() -> Scene3D {
         "绿植盆栽",
         Transform3D::from_pos(pot_x, 0.0, pot_z),
         mat_terracotta,
-        lathe_mesh(&pot_profile, 36),
+        lathe_mesh(&pot_profile, 128),
     );
     s.add_node(
         "花盆培养土",
         "绿植盆栽",
         Transform3D::from_pos(pot_x, 0.415, pot_z),
         mat_soil,
-        cylinder_mesh(0.236, 0.232, 0.04, 28),
+        cylinder_mesh(0.236, 0.232, 0.04, 96),
     );
 
     // Curved stems + 20 heart/arrowhead botanical leaves fanning out naturally
