@@ -422,6 +422,517 @@
       "source_port": "",
       "target_entity": "js:decision.blueprint_observer.ObserverDraftAndGoalProposal",
       "target_port": ""
+    },
+    {
+      "id": "rel-3e1e2717",
+      "invariant": null,
+      "label": "环境预过滤纹理、9 项球谐辐照度、矩形面板 uniform 与 1536 面积光深度图由主渲染管线绑定到帧与阴影通道",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 5962,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 7,
+          "updated_at": "2026-12-23T16:52:26.228415+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_lighting.EnvironmentLighting",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_renderer.StudioRenderPipeline",
+      "target_port": ""
+    },
+    {
+      "id": "rel-5edd52e5",
+      "invariant": null,
+      "label": "画质升级方案中的 HDR/EXR 环境贴图、球谐辐照度、GGX 预过滤与单盏矩形面积光已在该实现落地",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 5962,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 7,
+          "updated_at": "2026-12-23T16:52:26.228416+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.qa_3d_renderer.RenderQualityUpgrade",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_lighting.EnvironmentLighting",
+      "target_port": ""
+    },
+    {
+      "id": "rel-49e655f1",
+      "invariant": null,
+      "label": "画质升级方案针对该渲染管线的抗锯齿、光照与色彩管理短板；静止渐进累积、日光角径、运动重投影时间抗锯齿、HDR 环境光、矩形面积光、屏幕空间反弹光与反射、五类 PBR 贴图与 mip/各向异性过滤已落地",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 1135,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 1,
+          "updated_at": "2026-12-23T15:53:43.276496100+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 4302,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 6,
+          "updated_at": "2026-12-23T16:35:34.215897900+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5962,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 7,
+          "updated_at": "2026-12-23T16:52:26.228411900+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 8265,
+          "task_id": "task_a6a943e20a25805031f52347c17a0382",
+          "turn": 8,
+          "updated_at": "2026-12-23T17:29:21.572854100+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.qa_3d_renderer.RenderQualityUpgrade",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_renderer.StudioRenderPipeline",
+      "target_port": ""
+    },
+    {
+      "id": "rel-5dd78dfa",
+      "invariant": null,
+      "label": "视口按画质档位把采样预算异或进签名后调用渲染器的 prepare_preview，交互帧调用 prepare_interactive",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 900,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 1,
+          "updated_at": "2026-12-24T11:44:35.757416200+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_renderer.StudioRenderPipeline",
+      "target_port": ""
+    },
+    {
+      "id": "rel-0cfefbc3",
+      "invariant": null,
+      "label": "输入层的像素增量、归一化缩放锚点与视口高度交给相机的 orbit/pan_viewport/zoom_at/frame_bounds 换算",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 900,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 1,
+          "updated_at": "2026-12-24T11:44:35.757419100+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.Studio3DCameraNavigation",
+      "target_port": ""
+    },
+    {
+      "id": "rel-91690896",
+      "invariant": null,
+      "label": "定位与阶段顺序承接渲染优先级：现有实时渲染继续服务交互，最终出图另立路径追踪引擎",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 3060,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 3,
+          "updated_at": "2026-12-24T11:58:50.365298700+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
+      "source_port": "",
+      "target_entity": "js:decision.qa_3d_renderer.RenderQualityUpgrade",
+      "target_port": ""
+    },
+    {
+      "id": "rel-2a8fbc1e",
+      "invariant": null,
+      "label": "把 AI Blender 的人机共用场景与共享撤销历史原则落成统一编辑事务和 studio3d 读写接口",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4369,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 4,
+          "updated_at": "2026-12-24T12:18:25.390844900+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "source_port": "",
+      "target_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
+      "target_port": ""
+    },
+    {
+      "id": "rel-20eebc57",
+      "invariant": null,
+      "label": "第一阶段规划的对象级变换能力已落地为屏幕空间三轴手柄、框选与精确数值输入，网格编辑入口仍未实现",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 3060,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 3,
+          "updated_at": "2026-12-24T11:58:50.365302300+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5460,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 5,
+          "updated_at": "2026-12-24T12:31:59.511425500+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "target_port": ""
+    },
+    {
+      "id": "rel-3cc80b5c",
+      "invariant": null,
+      "label": "界面操作与 AI 命令共用同一份 Studio3DState 场景、撤销栈与 edit_revision；拖动手柄的预览存于 preview，期间 AI 写入被拒绝",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4369,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 4,
+          "updated_at": "2026-12-24T12:18:25.390850+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5460,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 5,
+          "updated_at": "2026-12-24T12:31:59.511428700+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "target_port": ""
+    },
+    {
+      "id": "rel-c87f31f1",
+      "invariant": null,
+      "label": "事务层在克隆草案上逐条执行 qa-3d-core 的统一 Edit 命令词汇，拖动预览同样复用 Edit::transformed",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4369,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 4,
+          "updated_at": "2026-12-24T12:18:25.390848500+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5460,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 5,
+          "updated_at": "2026-12-24T12:31:59.511429900+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
+      "target_port": ""
+    },
+    {
+      "id": "rel-f9903a9a",
+      "invariant": null,
+      "label": "视口手柄与框选把像素位移和归一化矩形转成 Edit::Translate / Rotate / ScaleAxis / SelectBox 命令，经 PreviewDrag 与 Edit 消息提交",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 5460,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 5,
+          "updated_at": "2026-12-24T12:31:59.511431100+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
+      "target_port": ""
+    },
+    {
+      "id": "rel-e0992605",
+      "invariant": null,
+      "label": "工程保存导出的是同一 Studio3DState 持有的 Scene3D 文档快照，恢复工程时在同一状态上替换场景并清空撤销与重做栈，不绕过统一编辑事务层。",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 8805,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 8,
+          "updated_at": "2026-12-24T13:19:05.982553400+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.project.Q3DProjectStorage",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "target_port": ""
+    },
+    {
+      "id": "rel-2b06d9b7",
+      "invariant": null,
+      "label": "Q3D 环境块只保存 name/width/diffuse 与 RGBA16F 数据，加载时重建 Environment 并调用 Environment::next_id() 取得新的 GPU 缓存键。",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 8805,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 8,
+          "updated_at": "2026-12-24T13:19:05.982557600+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.project.Q3DProjectStorage",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_lighting.EnvironmentLighting",
+      "target_port": ""
+    },
+    {
+      "id": "rel-85474eac",
+      "invariant": null,
+      "label": "拖动预览未提交时 needs_backup 与 replace_document 都会拒绝读写工程，临时变换不会写入正式工程或恢复草稿。",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 8805,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 8,
+          "updated_at": "2026-12-24T13:19:05.982559500+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.project.Q3DProjectStorage",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "target_port": ""
+    },
+    {
+      "id": "rel-c11d11d4",
+      "invariant": null,
+      "label": "六条修改器 Edit 命令经当前选中对象的 SceneNode::change_stack 驱动修改器栈，校验与求值留在修改器模块",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 9834,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 9,
+          "updated_at": "2026-12-24T13:30:12.299900500+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.modifier.ModifierStack",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
+      "target_port": ""
+    },
+    {
+      "id": "rel-9daab1e9",
+      "invariant": null,
+      "label": "属性面板与 AI 通过共享 Edit 命令操作同一份节点修改器栈，并在同一条撤销历史里回滚",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 9834,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 9,
+          "updated_at": "2026-12-24T13:30:12.299904900+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.modifier.ModifierStack",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "target_port": ""
+    },
+    {
+      "id": "rel-5993213a",
+      "invariant": null,
+      "label": "Q3D v2 保存原始网格与修改器栈，重新打开后从原始网格重建求值网格",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 9834,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 9,
+          "updated_at": "2026-12-24T13:30:12.299919300+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.project.Q3DProjectStorage",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.modifier.ModifierStack",
+      "target_port": ""
+    },
+    {
+      "id": "rel-c347e890",
+      "invariant": null,
+      "label": "拓扑构建复用 Weld 的几何顶点归并规则，元素变形写在基础网格上并随后重算修改器栈，失败时原网格与修改器保持不变",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623705+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.modifier.ModifierStack",
+      "target_port": ""
+    },
+    {
+      "id": "rel-24f3763d",
+      "invariant": null,
+      "label": "鼠标与 AI 共用同一份元素编号：视口选择、AI 扩选与元素变形都作为共享 Edit 批次提交，status 与 get_scene 分页读取同一份元素选区",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623706+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "target_port": ""
+    },
+    {
+      "id": "rel-2ca22531",
+      "invariant": null,
+      "label": "Cage 的元素投影、拾取与框选直接读取 MeshSelection 的基础拓扑几何顶点，网格编辑模式下手柄位移改写成元素移动命令",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623706700+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "target_port": ""
+    },
+    {
+      "id": "rel-be08383a",
+      "invariant": null,
+      "label": "元素选区与编辑模式不进工程文件，编辑后的基础网格按普通节点网格保存，重新打开后仍可继续编辑几何",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623707500+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.project.Q3DProjectStorage",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "target_port": ""
+    },
+    {
+      "id": "rel-d82542cf",
+      "invariant": null,
+      "label": "元素编辑命令经 Edit::apply_to_draft 分发：模式/选区命令调 set_mesh_mode 与 elements_mut，变形命令调 deform，六条拓扑重塑命令调 reshape，模式校验与几何修改都落在拓扑引擎",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623701900+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 12018,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 11,
+          "updated_at": "2026-12-24T13:58:22.523589900+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
+      "target_port": ""
     }
   ]
 }

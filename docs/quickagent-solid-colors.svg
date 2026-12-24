@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1100" viewBox="0 0 1024 1100">
+<g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1024" height="1100" rx="0" fill="#FCFBF8"/>
+<text x="32" y="52" fill="#152023" font-size="26" font-weight="700">十一、现在这套绘画系统已经具备哪些能力？</text>
+<rect x="32" y="78" width="960" height="547" rx="15" fill="#BDD6CD"/>
+<rect x="33" y="79" width="958" height="545" rx="14" fill="#FFFFFF"/>
+<rect x="32" y="78" width="960" height="54" rx="15" fill="#007556"/>
+<rect x="32" y="106" width="960" height="26" rx="0" fill="#007556"/>
+<text x="56" y="112" fill="#FFFFFF" font-size="19" font-weight="700">能力</text>
+<text x="508" y="112" fill="#FFFFFF" font-size="19" font-weight="700">实现情况</text>
+<text x="56" y="159" fill="#19293D" font-size="18" font-weight="500">虚拟数位笔与逐点压感</text>
+<rect x="508" y="143" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 152 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="159" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<rect x="33" y="173" width="958" height="41" rx="0" fill="#F2F9F6"/>
+<path d="M33 173 L991 173" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="200" fill="#19293D" font-size="18" font-weight="500">多维画面差异分析</text>
+<rect x="508" y="184" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 193 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="200" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<path d="M33 214 L991 214" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="241" fill="#19293D" font-size="18" font-weight="500">完整绘画工程回滚</text>
+<rect x="508" y="225" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 234 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="241" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<rect x="33" y="255" width="958" height="41" rx="0" fill="#F2F9F6"/>
+<path d="M33 255 L991 255" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="282" fill="#19293D" font-size="18" font-weight="500">自主阶段验收与局部返工</text>
+<rect x="508" y="266" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 275 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="282" fill="#19293D" font-size="18" font-weight="400">Skill 与蓝图已实现</text>
+<path d="M33 296 L991 296" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="323" fill="#19293D" font-size="18" font-weight="500">几何关键点与轮廓测量</text>
+<rect x="508" y="307" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 316 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="323" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<rect x="33" y="337" width="958" height="41" rx="0" fill="#F2F9F6"/>
+<path d="M33 337 L991 337" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="364" fill="#19293D" font-size="18" font-weight="500">曲率分析与曲线拟合</text>
+<rect x="508" y="348" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 357 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="364" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<path d="M33 378 L991 378" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="405" fill="#19293D" font-size="18" font-weight="500">多层级比例分析</text>
+<rect x="508" y="389" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 398 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="405" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<rect x="33" y="419" width="958" height="41" rx="0" fill="#F2F9F6"/>
+<path d="M33 419 L991 419" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="446" fill="#19293D" font-size="18" font-weight="500">局部比例坐标系</text>
+<rect x="508" y="430" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 439 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="446" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<path d="M33 460 L991 460" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="487" fill="#19293D" font-size="18" font-weight="500">负形面积分析</text>
+<rect x="508" y="471" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 480 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="487" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<rect x="33" y="501" width="958" height="41" rx="0" fill="#F2F9F6"/>
+<path d="M33 501 L991 501" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="528" fill="#19293D" font-size="18" font-weight="500">绘画经验持久化与相似检索</text>
+<rect x="508" y="512" width="19" height="19" rx="5" fill="#00784F"/>
+<path d="M512 521 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="528" fill="#19293D" font-size="18" font-weight="400">已实现</text>
+<path d="M33 542 L991 542" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="569" fill="#19293D" font-size="18" font-weight="500">人像与单眼比例知识</text>
+<rect x="508" y="553" width="19" height="19" rx="5" fill="#1651C7"/>
+<path d="M512 562 l4 4 7 -8" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="538" y="569" fill="#1651C7" font-size="18" font-weight="400">已实现第一版</text>
+<path d="M33 583 L991 583" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="56" y="610" fill="#19293D" font-size="18" font-weight="500">自动识别人脸解剖关键点</text>
+<rect x="508" y="594" width="19" height="19" rx="5" fill="#AB4600"/>
+<path d="M512 603.5 L523 603.5" fill="none" stroke="#FFFFFF" stroke-width="2.5"/>
+<text x="538" y="610" fill="#AB4600" font-size="18" font-weight="600">尚未实现</text>
+<text x="617" y="610" fill="#475569" font-size="17" font-weight="400">依赖视觉观察与辅助测量</text>
+<path d="M482 132 L482 624" fill="none" stroke="#DCE9E4" stroke-width="1"/>
+<text x="32" y="683" fill="#152023" font-size="26" font-weight="700">八、Skill 绘画流程已经调整</text>
+<rect x="32" y="709" width="960" height="359" rx="15" fill="#C5D6F3"/>
+<rect x="33" y="710" width="958" height="357" rx="14" fill="#F1F6FF"/>
+<rect x="32" y="709" width="960" height="54" rx="15" fill="#1651C7"/>
+<rect x="32" y="737" width="960" height="26" rx="0" fill="#1651C7"/>
+<rect x="51" y="720" width="72" height="32" rx="7" fill="#073597"/>
+<text x="65" y="742" fill="#FFFFFF" font-size="16" font-weight="700">TEXT</text>
+<text x="139" y="742" fill="#FFFFFF" font-size="17" font-weight="400">21 行</text>
+<g stroke="#FFFFFF" stroke-width="1.9" fill="none"><rect x="872" y="730" width="14" height="16" rx="2"/><path d="M868 741 V726 H882"/></g>
+<text x="896" y="742" fill="#FFFFFF" font-size="17" font-weight="600">复制代码</text>
+<text x="57" y="804" fill="#19293D" font-size="19" font-weight="500">观察参考图</text><path d="M98 814 v17 m-6 -6 6 6 6 -6" fill="none" stroke="#1651C7" stroke-width="2.2" stroke-linecap="round"/>
+<text x="57" y="862" fill="#19293D" font-size="19" font-weight="500">明确关键形体与测量基准</text><path d="M98 872 v17 m-6 -6 6 6 6 -6" fill="none" stroke="#1651C7" stroke-width="2.2" stroke-linecap="round"/>
+<text x="57" y="920" fill="#19293D" font-size="19" font-weight="500">建立整体比例关系</text><path d="M98 930 v17 m-6 -6 6 6 6 -6" fill="none" stroke="#1651C7" stroke-width="2.2" stroke-linecap="round"/>
+<text x="57" y="978" fill="#19293D" font-size="19" font-weight="500">检查各个部位之间的比例</text><path d="M98 988 v17 m-6 -6 6 6 6 -6" fill="none" stroke="#1651C7" stroke-width="2.2" stroke-linecap="round"/>
+<text x="57" y="1036" fill="#19293D" font-size="19" font-weight="500">分析局部内部比例与负形</text>
+</g></svg>
