@@ -15,9 +15,14 @@ on:
         description: "Include internal daily_report plugin (--internal-daily-report)"
         type: boolean
         default: true
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v0.2.4) to attach macOS assets & refresh latest.json"
+        type: string
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-macos-${{ github.ref }}
@@ -27,7 +32,7 @@ jobs:
   build-macos-arm64:
     name: Build macOS (Apple Silicon arm64)
     if: ${{ inputs.arch == 'arm64' || inputs.arch == 'both' }}
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 45
 
     steps:
@@ -48,8 +53,15 @@ jobs:
 
       - name: Build QuickAgent macOS DMG (arm64)
         env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
           MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
         run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            VER="${RELEASE_TAG#v}"
+            VER="${VER#V}"
+            python3 scripts/sync-release-version.py "$VER"
+            export VERSION="$VER"
+          fi
           args=()
           if [[ "${{ inputs.internal_daily_report }}" == "true" ]]; then
             args+=(--internal-daily-report)
@@ -91,8 +103,15 @@ jobs:
 
       - name: Build QuickAgent macOS DMG (x86_64)
         env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
           MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
         run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            VER="${RELEASE_TAG#v}"
+            VER="${VER#V}"
+            python3 scripts/sync-release-version.py "$VER"
+            export VERSION="$VER"
+          fi
           args=()
           if [[ "${{ inputs.internal_daily_report }}" == "true" ]]; then
             args+=(--internal-daily-report)
@@ -109,3 +128,39 @@ jobs:
             dist/QuickAgent-*-portable.tar.gz
           if-no-files-found: error
           retention-days: 30
+
+  attach-to-release:
+    name: Attach macOS Artifacts to Existing Release
+    needs:
+      - build-macos-arm64
+      - build-macos-x86_64
+    if: ${{ always() && inputs.release_tag != '' && (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped') && (needs.build-macos-x86_64.result == 'success' || needs.build-macos-x86_64.result == 'skipped') && (needs.build-macos-arm64.result == 'success' || needs.build-macos-x86_64.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download newly built macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: macos-assets
+          merge-multiple: true
+
+      - name: Upload macOS assets & refresh SHA256SUMS.txt / latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          gh release upload "$TAG" macos-assets/* --clobber
+          mkdir -p all-assets
+          gh release download "$TAG" --dir all-assets --clobber
+          rm -f all-assets/SHA256SUMS.txt all-assets/latest.json
+          python3 scripts/generate-release-manifest.py \
+            --version "$VER" \
+            --dir all-assets \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --release-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          gh release upload "$TAG" all-assets/SHA256SUMS.txt all-assets/latest.json --clobber
