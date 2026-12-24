@@ -19,9 +19,9 @@ description: 「动态美术书」AI 原生块面绘画、美院结构拆解、S
 
 ## 核心工具分工
 
-### 0. 「Blender 式过程式 3D 建模 → 2D 笔触铺调」王牌工作流（人像/雕像/建筑/树木/游戏资产首选！）
-- 凡涉及**几何人像/石膏雕像、水彩树木/森林、复杂建筑透视、游戏道具或《奥日》式景深发光场景**，**严禁靠纯 2D 盲猜坐标把人脸画成毕加索、把树画成棉花棒**！
-- **首选过程式分步建模（让用户像看 Blender 直播一样看见每一步生长与雕刻，且每步都可修改、最终可导出 `.obj` 进 Godot/Unity/Unreal/Blender）**：
+### 0. 「2D 动态美术书专用」3D 辅助起稿 → 2D 笔触铺调（仅用于 2D 素描/水彩/插画！）
+- **⚠️ 重要路由区分**：如果用户的目标是 **3D 建模、根据照片生成三维模型/桌面/物体/建筑资产，或明确要求使用「建模工厂」**，**严禁调用 `design.model3d_*`（那会打开 2D 设计软件！）**，必须直接使用 **`studio3d__*`（建模工厂）** 工具！
+- 仅在创作 **2D 动态美术书（炭笔素描、水彩风景、人像石膏或《奥日》式 2D 插画）** 需要 3D 透视/明暗底稿转绘到 `.qdesign` 画布时，才使用下方 `design.model3d_*`：
   1. `design.model3d_init` + `design.focus_view`：先以 `clay_wireframe` 白模拓扑打开画布；
   2. `design.model3d_add`：逐个放入命名几何部件（`box`/`sphere`/`cylinder`/`cone`/`torus`/`lathe`/`extrude`/`mesh`/`asaro_head`/`tree`/`obj`，支持 `mirror_x: true` 左右对称），配合 `step_title` 记录起大形步骤；
   3. `design.model3d_modify`：像 Blender / ZBrush 一样施加过程式修改器与雕刻——`sculpt`（`push`/`inflate`/`indent`/`flatten`/`smooth`/`pinch`，支持 `mirror_x` 对称雕刻）、`slice_plane`（泥塑切面刀削出硬朗分面）、`bevel`（倒角切棱）、`subdivide`（Catmull-Clark 曲面细分：一键把切面低模平滑过渡到写实高模！）；

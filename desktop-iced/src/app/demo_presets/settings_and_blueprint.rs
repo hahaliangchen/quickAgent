@@ -362,6 +362,57 @@ impl QuickAgentApp {
                         self.state.active_modal = Some(ModalKind::Settings);
                         self.state.settings_tab = SettingsTab::General;
                     }
+                    Some("dock_update_available") => {
+                        self.state.app_update.install_target = Some(crate::kernel::InstallTargetInfo {
+                            install_root: std::path::PathBuf::from("/opt/QuickAgent-portable"),
+                            executable_path: std::path::PathBuf::from("/opt/QuickAgent-portable/quickagent-iced"),
+                            can_self_replace: true,
+                            reason: None,
+                        });
+                        self.state.app_update.status = UpdateStatus::Available(
+                            crate::kernel::UpdateReleaseInfo {
+                                version: "0.2.3".into(),
+                                current_version: crate::kernel::CURRENT_APP_VERSION.into(),
+                                notes: "左侧 Dock 一键下载更新与圆环进度展示".into(),
+                                published_at: "2026-12-24T03:00:00Z".into(),
+                                release_page_url: "https://github.com/hahaliangchen/quickAgent/releases/tag/v0.2.3".into(),
+                                asset_name: "QuickAgent-0.2.3-Linux-x86_64-portable.tar.gz".into(),
+                                download_url: "https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.3/QuickAgent-0.2.3-Linux-x86_64-portable.tar.gz".into(),
+                                expected_sha256: Some("a".repeat(64)),
+                                asset_size: Some(117 * 1024 * 1024),
+                                archive_kind: crate::kernel::UpdateArchiveKind::TarGz,
+                                source_url: crate::kernel::DEFAULT_GITHUB_RELEASE_API.into(),
+                            },
+                        );
+                    }
+                    Some("dock_update_downloading") => {
+                        self.state.app_update.install_target = Some(crate::kernel::InstallTargetInfo {
+                            install_root: std::path::PathBuf::from("/opt/QuickAgent-portable"),
+                            executable_path: std::path::PathBuf::from("/opt/QuickAgent-portable/quickagent-iced"),
+                            can_self_replace: true,
+                            reason: None,
+                        });
+                        self.state.app_update.status = UpdateStatus::Installing {
+                            release: crate::kernel::UpdateReleaseInfo {
+                                version: "0.2.3".into(),
+                                current_version: crate::kernel::CURRENT_APP_VERSION.into(),
+                                notes: "左侧 Dock 一键下载更新与圆环进度展示".into(),
+                                published_at: "2026-12-24T03:00:00Z".into(),
+                                release_page_url: "https://github.com/hahaliangchen/quickAgent/releases/tag/v0.2.3".into(),
+                                asset_name: "QuickAgent-0.2.3-Linux-x86_64-portable.tar.gz".into(),
+                                download_url: "https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.3/QuickAgent-0.2.3-Linux-x86_64-portable.tar.gz".into(),
+                                expected_sha256: Some("a".repeat(64)),
+                                asset_size: Some(117 * 1024 * 1024),
+                                archive_kind: crate::kernel::UpdateArchiveKind::TarGz,
+                                source_url: crate::kernel::DEFAULT_GITHUB_RELEASE_API.into(),
+                            },
+                            progress: crate::kernel::UpdateDownloadProgress {
+                                phase: crate::kernel::UpdateDownloadPhase::Downloading,
+                                downloaded_bytes: 75 * 1024 * 1024,
+                                total_bytes: Some(117 * 1024 * 1024),
+                            },
+                        };
+                    }
                     Some("settings_special") => {
                         if let Some(first) = self.state.tasks.iter().find(|t| !t.archived) {
                             let id = first.task_id.clone();

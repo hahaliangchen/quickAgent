@@ -2,6 +2,7 @@
 
 mod demo_presets;
 mod local_files;
+mod update_app_update;
 mod update_blueprint;
 mod update_chat;
 mod update_chat_actions;
@@ -329,15 +330,6 @@ impl QuickAgentApp {
                 | Message::OpenDataDir
                 | Message::RelaunchApp
                 | Message::OpenDirInOs(..)
-                | Message::CheckForUpdates { .. }
-                | Message::UpdatesChecked { .. }
-                | Message::StartAppUpdate
-                | Message::AppUpdateApplied(..)
-                | Message::SkipAvailableUpdate
-                | Message::OpenReleasePage(..)
-                | Message::SettingsUpdateSourceChanged(..)
-                | Message::SettingsToggleAutoCheckUpdates
-                | Message::SettingsResetUpdateSource
                 | Message::ImageMenuAnchor(..)
                 | Message::ImageMenu(..)
                 | Message::ImageMenuAction(..)
@@ -345,6 +337,18 @@ impl QuickAgentApp {
                 | Message::DownloadAsset(..)
                 | Message::AssetDownloadFinished(..)
             ) => self.update_shell(msg),
+            msg @ (
+                Message::CheckForUpdates { .. }
+                | Message::UpdatesChecked { .. }
+                | Message::StartAppUpdate
+                | Message::AppUpdateProgress(..)
+                | Message::AppUpdateApplied(..)
+                | Message::SkipAvailableUpdate
+                | Message::OpenReleasePage(..)
+                | Message::SettingsUpdateSourceChanged(..)
+                | Message::SettingsToggleAutoCheckUpdates
+                | Message::SettingsResetUpdateSource
+            ) => self.update_app_update(msg),
             msg @ (
                 Message::SelectTask(..)
                 | Message::TaskEventsLoaded { .. }

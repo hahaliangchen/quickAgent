@@ -22,12 +22,19 @@ use std::{collections::HashMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 async fn clear_active_task(state: &AgentServiceState, task_id: &str, run_id: &str) {
-    let mut active = state.cancellations.lock().await;
-    if active
-        .get(task_id)
-        .is_some_and(|entry| entry.run_id == run_id)
-    {
-        active.remove(task_id);
+    let removed = {
+        let mut active = state.cancellations.lock().await;
+        if active
+            .get(task_id)
+            .is_some_and(|entry| entry.run_id == run_id)
+        {
+            active.remove(task_id)
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = removed {
+        entry.finished.cancel();
     }
 }
 
@@ -239,22 +246,20 @@ pub async fn create_task(
     }
     let cancel = state.plugin_cancel.child_token();
     let run_id = uuid_like();
-    state.cancellations.lock().await.insert(
-        task_id.clone(),
-        ActiveTask {
-            run_id: run_id.clone(),
-            token: cancel.clone(),
-        },
-    );
+    let active = ActiveTask::new(run_id.clone(), cancel.clone());
+    state
+        .cancellations
+        .lock()
+        .await
+        .insert(task_id.clone(), active.clone());
     let runner_state = state.clone();
     let runner_id = task_id.clone();
     spawn_supervised_task(
         runner_state,
         runner_id,
-        run_id,
+        active,
         model,
         prompt,
-        cancel,
         1,
         false,
         None,
@@ -533,22 +538,20 @@ pub(crate) async fn send_message(
     state.permission_mode = permission_mode;
     let cancel = state.plugin_cancel.child_token();
     let run_id = uuid_like();
-    state.cancellations.lock().await.insert(
-        task_id.clone(),
-        ActiveTask {
-            run_id: run_id.clone(),
-            token: cancel.clone(),
-        },
-    );
+    let active = ActiveTask::new(run_id.clone(), cancel.clone());
+    state
+        .cancellations
+        .lock()
+        .await
+        .insert(task_id.clone(), active.clone());
     let runner_state = state.clone();
     let runner_id = task_id.clone();
     spawn_supervised_task(
         runner_state,
         runner_id,
-        run_id,
+        active,
         model,
         prompt,
-        cancel,
         turn,
         false,
         program_resource,
@@ -1571,6 +1574,66 @@ pub(crate) async fn cancel_message_task(
     )
 }
 
+/// Stop an in-flight (or orphaned) task so a runtime rewind can safely unwind
+/// workspace changes and conversation state without racing the active runner.
+pub(crate) async fn stop_task_for_rewind(
+    state: &AgentServiceState,
+    task_id: &str,
+    timeout: Duration,
+) -> anyhow::Result<bool> {
+    let mut stopped_any = false;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let active = state.cancellations.lock().await.get(task_id).cloned();
+        let Some(active) = active else {
+            break;
+        };
+        stopped_any = true;
+        active
+            .skip_post_hooks
+            .store(true, std::sync::atomic::Ordering::Release);
+        active.token.cancel();
+        let root = state.workspace.root().to_path_buf();
+        let id = task_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let conn = open_db(&root)?;
+            conn.execute(
+                "UPDATE agent_tasks SET status='cancelling', updated_at=?1 WHERE id=?2 AND status='running'",
+                params![now(), id],
+            )?;
+            Ok(())
+        })
+        .await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero()
+            || tokio::time::timeout(remaining, active.finished.cancelled())
+                .await
+                .is_err()
+        {
+            anyhow::bail!("conflict: 停止正在进行的任务超时，请稍后再试");
+        }
+    }
+    let root = state.workspace.root().to_path_buf();
+    let id = task_id.to_owned();
+    let is_still_running = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let conn = open_db(&root)?;
+        let status: Option<String> = conn
+            .query_row("SELECT status FROM agent_tasks WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(matches!(status.as_deref(), Some("running" | "cancelling")))
+    })
+    .await??;
+    if is_still_running {
+        let (code, _) = cancel_message_task(state.clone(), task_id.to_owned()).await;
+        if code.is_success() {
+            stopped_any = true;
+        }
+    }
+    Ok(stopped_any)
+}
+
 pub(crate) async fn dispatch_internal_turn(
     state: AgentServiceState,
     task_id: String,
@@ -1720,8 +1783,9 @@ pub(crate) async fn run_blueprint_archivist_child(
     }).await??;
     let cancel=child_state.plugin_cancel.child_token();
     let run_id=uuid_like();
-    child_state.cancellations.lock().await.insert(child_task.clone(),ActiveTask{run_id:run_id.clone(),token:cancel.clone()});
-    spawn_supervised_task(child_state.clone(),child_task.clone(),run_id,model,prompt,cancel.clone(),1,true,None);
+    let active=ActiveTask::new(run_id,cancel.clone());
+    child_state.cancellations.lock().await.insert(child_task.clone(),active.clone());
+    spawn_supervised_task(child_state.clone(),child_task.clone(),active,model,prompt,1,true,None);
     for _ in 0..900 {
         if child_state.plugin_cancel.is_cancelled() { cancel.cancel(); anyhow::bail!("archivist cancelled"); }
         let root=root.clone(); let id=child_task.clone();
@@ -1742,19 +1806,27 @@ pub(crate) async fn run_blueprint_archivist_child(
     anyhow::bail!("archivist child timed out")
 }
 
+struct FinishOnDrop(CancellationToken);
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_supervised_task(
     state: AgentServiceState,
     task_id: String,
-    run_id: String,
+    active: ActiveTask,
     model: String,
     prompt: String,
-    cancel: CancellationToken,
     turn: usize,
     ban_run_command: bool,
     program_resource: Option<String>,
 ) {
     tokio::spawn(async move {
-        let cancel_check = cancel.clone();
+        let _finish_guard = FinishOnDrop(active.finished.clone());
+        let cancel_check = active.token.clone();
         let worker = tokio::spawn(crate::runtime::single_agent::run_task_with_resource(
             state.clone(),
             task_id.clone(),
@@ -1762,7 +1834,7 @@ fn spawn_supervised_task(
             prompt,
             // A turn runs until the AI answers or the user stops it.
             crate::runtime::single_agent::NO_ROUND_LIMIT,
-            cancel,
+            active.token.clone(),
             turn,
             ban_run_command,
             program_resource,
@@ -1816,14 +1888,20 @@ fn spawn_supervised_task(
         if let Err(error) = cleanup_finished_task_data(state.workspace.root(), &task_id).await {
             tracing::warn!(task_id = %task_id, error = %error, "could not clean terminal task execution data");
         }
-        clear_active_task(&state, &task_id, &run_id).await;
-        crate::server::builtin_plugins::blueprint::archivist::on_main_turn_finished(
-            state.clone(), task_id.clone(),
-        );
-        crate::server::builtin_plugins::blueprint::observer_daemon::on_task_turn_finished(
-            state.clone(),
-            task_id.clone(),
-        );
+        clear_active_task(&state, &task_id, &active.run_id).await;
+        if !active
+            .skip_post_hooks
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            crate::server::builtin_plugins::blueprint::archivist::on_main_turn_finished(
+                state.clone(),
+                task_id.clone(),
+            );
+            crate::server::builtin_plugins::blueprint::observer_daemon::on_task_turn_finished(
+                state.clone(),
+                task_id.clone(),
+            );
+        }
     });
 }
 

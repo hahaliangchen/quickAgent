@@ -129,37 +129,15 @@ pub fn view_dock<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         top_group = top_group.push(paper_tooltip(btn, tip, p));
     }
 
-    let has_update_badge = app.app_update.has_pending_badge();
-    let settings_tip = if has_update_badge {
-        "设置与首选项 · 发现新版本"
-    } else {
-        "设置与首选项"
-    };
-    let settings_icon_view: Element<'_, Message> = if has_update_badge {
-        iced::widget::stack![
+    let dock_update_slot = crate::views::extra_views::view_dock_update_control(app, p);
+    let settings_btn = paper_tooltip(
+        button(
             container(dock_icon(DockIcon::Settings, 19.0, ink3))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
-            container(leaf_dot(6.5, rgba(p.brand)))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(Padding { top: 4.0, right: 4.0, bottom: 0.0, left: 0.0 })
-                .align_x(Alignment::End)
-                .align_y(Alignment::Start),
-        ]
-        .into()
-    } else {
-        container(dock_icon(DockIcon::Settings, 19.0, ink3))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
-    };
-    let settings_btn = paper_tooltip(
-        button(settings_icon_view)
+        )
         .width(Length::Fixed(34.0))
         .height(Length::Fixed(34.0))
         .padding(0)
@@ -170,7 +148,7 @@ pub fn view_dock<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
             leaf_stamp_radius(),
         ))
         .on_press(Message::OpenModal(ModalKind::Settings)),
-        settings_tip,
+        "设置与首选项",
         p,
     );
 
@@ -243,10 +221,18 @@ pub fn view_dock<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
         p,
     );
 
-    let bottom_group = column![pin_btn, weather_btn, settings_btn, theme_btn]
+    let mut bottom_group = column![]
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
+    if let Some((update_ctrl, update_tip)) = dock_update_slot {
+        bottom_group = bottom_group.push(paper_tooltip(update_ctrl, update_tip, p));
+    }
+    bottom_group = bottom_group
+        .push(pin_btn)
+        .push(weather_btn)
+        .push(settings_btn)
+        .push(theme_btn);
 
     container(
         column![top_group, space::vertical(), bottom_group]

@@ -1,6 +1,6 @@
 [package]
 name = "codex-workspace-mcp"
-version = "0.2.1"
+version = "0.2.3"
 edition = "2024"
 authors = ["hahaliangchen"]
 license = "AGPL-3.0-only"
@@ -89,6 +89,7 @@ image = { version = "0.25.9", default-features = false, features = ["png", "jpeg
 jsonschema = { version = "0.60.2", default-features = false }
 htmd = "0.5.6"
 tempfile = "3"
+qa-3d-core = { path = "crates/qa-3d-core" }
 qa-agent-vm = { path = "crates/qa-agent-vm" }
 qa-code-index = { path = "crates/qa-code-index" }
 qa-plugin-medical = { path = "crates/qa-plugin-medical" }

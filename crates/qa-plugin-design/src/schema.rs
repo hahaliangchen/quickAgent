@@ -836,7 +836,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "design__render_3d_scene",
-            "description": "纯 Rust 跨平台「3D 建模搭台 → 2D 笔触铺调（动态美术书）」引擎：先通过真 3D 几何体（内置雕塑级阿萨罗分面石膏头 asaro_head、程序化分枝与体积叶群树 tree、box/sphere/cylinder/cone/torus、lathe 旋转体、extrude 拉伸建筑、custom 网格或外部 .obj 导入）+ 3D 相机与三点布光（含真实阴影贴图与 AO 闭塞）锁死 100% 精准的透视、解剖与光影，再自动转译成可编辑的 .qdesign 绘画图层与可翻阅步骤书（charcoal_planar 美院炭笔分面排线 / watercolor_painterly 冷压水彩破碎叶群与枯笔飞白 / ori_glow 景深雾与菲涅尔边缘光 / clay_wireframe 3D 白模拓扑），成稿后可继续在画布上用 Krita 笔刷手绘精修！",
+            "description": "【仅用于 2D 动态美术书（.qdesign）画布的 3D 辅助转绘；纯 3D 建模、根据照片生成三维模型或使用「建模工厂」请改用 studio3d__init_scene + studio3d__add_objects！】将 3D 辅助起稿转译成 2D 炭笔素描/水彩/发光插画图层。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -895,7 +895,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "design__model3d_init",
-            "description": "Blender 式过程式 3D 建模第 1 步：初始化持久化 3D 建模工作台（生成 <stem>.q3d.json 场景树与实时同步的 .qdesign 画布，默认 clay_wireframe 白模拓扑视图），后续通过 model3d_add / model3d_modify / model3d_scene 一步步搭建、雕刻、细分、打光并转绘为炭笔/水彩/发光画稿或导出标准 .obj 游戏资产。",
+            "description": "【仅用于 2D 设计画布的 3D 辅助转绘；纯 3D 建模/生成三维模型/使用「建模工厂」请改用 studio3d__init_scene + studio3d__add_objects！】在 2D 设计软件（.qdesign）内初始化 3D 辅助起稿场景，供后续转绘为炭笔素描/水彩/发光 2D 插画。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -918,7 +918,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "design__model3d_add",
-            "description": "Blender 式过程式 3D 建模：向持久化 3D 场景添加一个或多个命名几何部件（支持 box/sphere/cylinder/cone/torus/lathe/extrude/mesh/asaro_head/tree/obj 及 mirror_x 左右对称镜像），实时刷新桌面画布，可选记录动态美术书步骤快照。",
+            "description": "【仅用于 2D 设计画布（.qdesign）的 3D 辅助起稿；在「建模工厂」做 3D 建模请用 studio3d__add_objects】向 .qdesign 关联的 3D 辅助起稿场景添加一个或多个命名几何部件。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

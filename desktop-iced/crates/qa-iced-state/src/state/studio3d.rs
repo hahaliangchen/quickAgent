@@ -21,6 +21,8 @@ pub struct Studio3DState {
     pub offscreen_frame: Option<iced::widget::image::Handle>,
     pub offscreen_sig: u64,
     pub exporting_png: bool,
+    pub action_seq: u64,
+    pub action_polling: bool,
 }
 
 impl Default for Studio3DState {
@@ -39,6 +41,8 @@ impl Default for Studio3DState {
             offscreen_frame: None,
             offscreen_sig: 0,
             exporting_png: false,
+            action_seq: 0,
+            action_polling: false,
         }
     }
 }
@@ -216,6 +220,9 @@ pub enum Studio3DMessage {
     ExportPng,
     PngFinished(Result<std::path::PathBuf, String>),
     RefreshOffscreen,
+    ActionPoll(Result<serde_json::Value, String>),
+    RefreshFromKernel,
+    KernelSceneLoaded(Result<serde_json::Value, String>),
 }
 
 #[cfg(test)]

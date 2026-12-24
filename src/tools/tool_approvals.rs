@@ -450,7 +450,10 @@ async fn wait_with(
             if now_granted {
                 return Ok("granted".to_owned());
             }
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep(POLL) => {},
+            }
         }
     }
     .await;

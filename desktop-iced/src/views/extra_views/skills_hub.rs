@@ -860,6 +860,7 @@ pub(super) fn view_plugins_and_mcp_tab<'a>(
                 | "design"
                 | "medical"
                 | "nes"
+                | "studio3d"
         )
     };
 

@@ -39,7 +39,7 @@ pub use workspace_editor::{patch_workspace_doc, read_workspace_doc};
 pub use routes::{HttpEvent, TaskEventsPage};
 pub(crate) use routes::{
     cancel_message_task, create_draft_session, dispatch_internal_turn,
-    read_task_events_page, read_tasks, send_message, task_event_stream,
+    read_task_events_page, read_tasks, send_message, stop_task_for_rewind, task_event_stream,
 };
 pub(crate) use streaming::consume_model_stream_observed;
 pub(crate) use tools::{execute_tool, inject_mcp_workspace_root, local_tools};
@@ -212,8 +212,21 @@ impl AgentServiceState {
 
 #[derive(Clone)]
 pub struct ActiveTask {
-    run_id: String,
-    token: CancellationToken,
+    pub(crate) run_id: String,
+    pub(crate) token: CancellationToken,
+    pub(crate) finished: CancellationToken,
+    pub(crate) skip_post_hooks: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ActiveTask {
+    pub(crate) fn new(run_id: String, token: CancellationToken) -> Self {
+        Self {
+            run_id,
+            token,
+            finished: CancellationToken::new(),
+            skip_post_hooks: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

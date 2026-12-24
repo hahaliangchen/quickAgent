@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "studio3d",
+  "library": "studio3d",
+  "title": "建模工厂",
+  "enabled_by_default": true,
+  "skill": "SKILL.md",
+  "tools": [
+    "studio3d__init_scene",
+    "studio3d__get_scene",
+    "studio3d__add_objects",
+    "studio3d__update_objects",
+    "studio3d__set_scene",
+    "studio3d__import_asset",
+    "studio3d__export"
+  ]
+}

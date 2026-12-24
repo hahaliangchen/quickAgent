@@ -145,17 +145,38 @@ impl QuickAgentApp {
                 }
                 Err(e) => self.notify_toast(e, true),
             },
-            Message::RewindDone(Ok(prefill)) => {
-                if !prefill.is_empty() {
+            Message::RewindDone(tid, Ok(prefill)) => {
+                self.state
+                    .prompt_queues
+                    .retain(|(_, session), _| session != &tid);
+                if let Some(task) = self.state.tasks.iter_mut().find(|t| t.task_id == tid)
+                    && matches!(
+                        task.status.as_str(),
+                        "running" | "queued" | "in_progress" | "cancelling"
+                    )
+                {
+                    task.status = "completed".into();
+                }
+                let mut batch = vec![
+                    self.notify_toast("已回退至该轮次", false),
+                    self.update(Message::RefreshTick),
+                ];
+                if self.state.active_task_id.as_deref() == Some(tid.as_str()) {
+                    if !prefill.is_empty() {
+                        self.state.set_draft(prefill);
+                    }
+                    batch.push(self.update(Message::SelectTask(tid)));
+                } else if self.state.code_chat.task_id.as_deref() == Some(tid.as_str()) {
+                    if !prefill.is_empty() {
+                        self.state.set_code_chat_draft(prefill);
+                    }
+                    batch.push(self.update(Message::CodeChatSelectTask(tid)));
+                } else if !prefill.is_empty() {
                     self.state.set_draft(prefill);
                 }
-                let t = self.notify_toast("已回退至该轮次", false);
-                if let Some(tid) = self.state.active_task_id.clone() {
-                    return Task::batch([t, self.update(Message::SelectTask(tid))]);
-                }
-                t
+                Task::batch(batch)
             }
-            Message::RewindDone(Err(e)) => self.notify_toast(e, true),
+            Message::RewindDone(_tid, Err(e)) => self.notify_toast(e, true),
             Message::AcceptNoteProposal(call_id, note) => {
                 self.state.dismissed_notes.insert(call_id);
                 let Some(client) = self.state.client.clone() else {
@@ -538,4 +559,63 @@ fn search_composer_files(root: &str, query: &str) -> Vec<String> {
     }).collect();
     files.sort_unstable();
     files.into_iter().take(20).map(|(_, path)| path).collect()
+}
+
+#[cfg(test)]
+mod rewind_runtime_tests {
+    use super::*;
+    use crate::kernel::TaskItem;
+    use crate::state::QueuedPrompt;
+    use iced::Size;
+
+    #[test]
+    fn runtime_rewind_done_clears_running_status_queues_and_restores_matching_composer() {
+        let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
+        app.state.active_task_id = Some("main-task".into());
+        app.state.code_chat.task_id = Some("side-task".into());
+        app.state.tasks = vec![
+            TaskItem {
+                task_id: "main-task".into(),
+                status: "running".into(),
+                ..Default::default()
+            },
+            TaskItem {
+                task_id: "side-task".into(),
+                status: "running".into(),
+                ..Default::default()
+            },
+        ];
+        app.state
+            .prompt_queue_mut(PermissionTarget::Main, Some("main-task"))
+            .items
+            .push(QueuedPrompt {
+                text: "queued follow-up".into(),
+                attachments: Vec::new(),
+                context: None,
+            });
+        app.state
+            .prompt_queue_mut(PermissionTarget::CodeChat, Some("side-task"))
+            .items
+            .push(QueuedPrompt {
+                text: "side queued".into(),
+                attachments: Vec::new(),
+                context: None,
+            });
+
+        let _ = app.update(Message::RewindDone(
+            "main-task".into(),
+            Ok("restored main prompt".into()),
+        ));
+        assert_eq!(app.state.draft, "restored main prompt");
+        assert_eq!(app.state.tasks[0].status, "completed");
+        assert!(app.state.prompt_queue(PermissionTarget::Main).is_none());
+
+        let _ = app.update(Message::RewindDone(
+            "side-task".into(),
+            Ok("restored side prompt".into()),
+        ));
+        assert_eq!(app.state.code_chat.draft, "restored side prompt");
+        assert_eq!(app.state.tasks[1].status, "completed");
+        assert!(app.state.prompt_queue(PermissionTarget::CodeChat).is_none());
+    }
 }

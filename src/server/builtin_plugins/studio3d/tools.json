@@ -1,0 +1,253 @@
+[
+  {
+    "name": "studio3d__init_scene",
+    "description": "Initialize or reset QuickAgent's 3D Modeling Factory (建模工厂 / 3D Studio) scene and immediately focus/open the live WGPU 3D viewport on desktop. Always use this first for 3D modeling or photo-to-3D reconstruction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Scene title (e.g. '办公桌面 3D 重建')."
+        },
+        "preset": {
+          "type": "string",
+          "enum": ["empty", "default_cube", "workstation"],
+          "description": "Base scene preset. Use 'empty' when building a custom 3D scene from scratch or a reference photo."
+        },
+        "shading": {
+          "type": "string",
+          "enum": ["wireframe", "clay", "material", "rendered"]
+        },
+        "show_grid": { "type": "boolean" },
+        "show_gizmo": { "type": "boolean" },
+        "ambient_intensity": { "type": "number" },
+        "sky_top": { "type": "array", "items": { "type": "number" } },
+        "sky_horizon": { "type": "array", "items": { "type": "number" } },
+        "camera": {
+          "type": "object",
+          "properties": {
+            "target": { "type": "array", "items": { "type": "number" } },
+            "yaw_deg": { "type": "number" },
+            "pitch_deg": { "type": "number" },
+            "distance": { "type": "number" },
+            "fov_y_deg": { "type": "number" },
+            "orthographic": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "studio3d__get_scene",
+    "description": "Inspect the live scene inside 建模工厂 (3D Studio): title, revision, camera, shading, lights, total vertices/triangles, scene bounding box, and every node's id, name, group, transform, and PBR material.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "studio3d__add_objects",
+    "description": "Add one or a batch of named 3D objects into 建模工厂 (3D Studio) and live-sync the WGPU 3D viewport. Coordinates are in meters (Y-up; floor at y=0). Prefer beveled_box, cylinder, lathe, tube, sphere, etc. with PBR materials and procedural textures.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["objects"],
+      "properties": {
+        "focus": {
+          "type": "boolean",
+          "description": "Bring 建模工厂 viewport to front on desktop (default true)."
+        },
+        "notice": {
+          "type": "string",
+          "description": "Short Chinese progress caption shown in 建模工厂."
+        },
+        "objects": {
+          "type": "array",
+          "description": "List of 3D objects to create.",
+          "items": {
+            "type": "object",
+            "required": ["name", "kind"],
+            "properties": {
+              "name": { "type": "string", "description": "Object name (e.g. '主显示器屏幕', '白色桌面')." },
+              "group": { "type": "string", "description": "Logical group name (e.g. '书桌', '电脑', '桌面小物')." },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "box", "beveled_box", "sphere", "cylinder", "cone", "torus",
+                  "plane", "lathe", "tube", "leaf", "chair_back", "chair_seat", "custom_mesh"
+                ]
+              },
+              "position": { "type": "array", "items": { "type": "number" }, "description": "[x, y, z] world center in meters." },
+              "rotation_deg": { "type": "array", "items": { "type": "number" }, "description": "[rx, ry, rz] Euler angles in degrees." },
+              "scale": { "description": "Uniform number or [sx, sy, sz] array." },
+              "size": { "type": "array", "items": { "type": "number" }, "description": "[sx, sy, sz] dimensions for box/beveled_box." },
+              "sx": { "type": "number" },
+              "sy": { "type": "number" },
+              "sz": { "type": "number" },
+              "bevel": { "type": "number", "description": "Bevel radius for beveled_box." },
+              "radius": { "type": "number" },
+              "r_bottom": { "type": "number" },
+              "r_top": { "type": "number" },
+              "height": { "type": "number" },
+              "width": { "type": "number" },
+              "depth": { "type": "number" },
+              "thickness": { "type": "number" },
+              "length": { "type": "number" },
+              "arch": { "type": "number" },
+              "major_r": { "type": "number" },
+              "minor_r": { "type": "number" },
+              "r_start": { "type": "number" },
+              "r_end": { "type": "number" },
+              "segs": { "type": "integer" },
+              "rings": { "type": "integer" },
+              "uv_tile": { "type": "number" },
+              "profile": {
+                "type": "array",
+                "description": "For lathe: array of [radius, y] control points.",
+                "items": { "type": "array", "items": { "type": "number" } }
+              },
+              "points": {
+                "type": "array",
+                "description": "For tube: array of [x, y, z] centerline points.",
+                "items": { "type": "array", "items": { "type": "number" } }
+              },
+              "vertices": {
+                "type": "array",
+                "description": "For custom_mesh: array of [x, y, z] positions.",
+                "items": { "type": "array", "items": { "type": "number" } }
+              },
+              "indices": {
+                "type": "array",
+                "description": "For custom_mesh: triangle vertex indices (length multiple of 3).",
+                "items": { "type": "integer" }
+              },
+              "visible": { "type": "boolean" },
+              "cast_shadow": { "type": "boolean" },
+              "material": {
+                "type": "object",
+                "properties": {
+                  "color": { "description": "Hex '#RRGGBB' or [r,g,b] / [r,g,b,a] in 0..1 or 0..255." },
+                  "base_color": { "description": "Alias for color." },
+                  "metallic": { "type": "number" },
+                  "roughness": { "type": "number" },
+                  "emissive": { "type": "array", "items": { "type": "number" } },
+                  "tex": {
+                    "type": "string",
+                    "enum": [
+                      "none", "wood_oak", "office_carpet", "terracotta", "leaf_vein",
+                      "forest_wallpaper", "frosted_window", "brushed_metal", "checkerboard", "mesh_fabric"
+                    ]
+                  },
+                  "uv_scale": { "type": "number" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "studio3d__update_objects",
+    "description": "Modify transforms, PBR materials, visibility, names, groups, or delete existing 3D objects in 建模工厂 (3D Studio) by node `id` or `name`.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["updates"],
+      "properties": {
+        "focus": { "type": "boolean" },
+        "updates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "integer" },
+              "name": { "type": "string" },
+              "new_name": { "type": "string" },
+              "group": { "type": "string" },
+              "position": { "type": "array", "items": { "type": "number" } },
+              "rotation_deg": { "type": "array", "items": { "type": "number" } },
+              "scale": {},
+              "visible": { "type": "boolean" },
+              "cast_shadow": { "type": "boolean" },
+              "delete": { "type": "boolean" },
+              "material": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "studio3d__set_scene",
+    "description": "Configure camera framing, shading mode, grid/gizmo, lighting, sky, reflections, or bounce light in 建模工厂 (3D Studio) and live-sync the viewport.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "focus": { "type": "boolean" },
+        "title": { "type": "string" },
+        "shading": { "type": "string", "enum": ["wireframe", "clay", "material", "rendered"] },
+        "show_grid": { "type": "boolean" },
+        "show_gizmo": { "type": "boolean" },
+        "ambient_intensity": { "type": "number" },
+        "sun_diameter_deg": { "type": "number" },
+        "reflection_strength": { "type": "number" },
+        "bounce_strength": { "type": "number" },
+        "sky_top": { "type": "array", "items": { "type": "number" } },
+        "sky_horizon": { "type": "array", "items": { "type": "number" } },
+        "camera_preset": { "type": "string", "enum": ["front", "right", "top", "iso", "reset"] },
+        "camera": {
+          "type": "object",
+          "properties": {
+            "target": { "type": "array", "items": { "type": "number" } },
+            "yaw_deg": { "type": "number" },
+            "pitch_deg": { "type": "number" },
+            "distance": { "type": "number" },
+            "fov_y_deg": { "type": "number" },
+            "orthographic": { "type": "boolean" }
+          }
+        },
+        "lights": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "kind": { "type": "string", "enum": ["directional", "point"] },
+              "position_or_dir": { "type": "array", "items": { "type": "number" } },
+              "color": { "type": "array", "items": { "type": "number" } },
+              "intensity": { "type": "number" },
+              "cast_shadows": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "studio3d__import_asset",
+    "description": "Import a local .glb or .obj 3D model file into 建模工厂 (3D Studio) and live-sync the viewport.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "description": "Workspace-relative or absolute path to a .glb or .obj file." },
+        "clear_existing": { "type": "boolean", "description": "Clear current scene nodes before importing (default false)." },
+        "group": { "type": "string" },
+        "position": { "type": "array", "items": { "type": "number" } },
+        "rotation_deg": { "type": "array", "items": { "type": "number" } },
+        "scale": {}
+      }
+    }
+  },
+  {
+    "name": "studio3d__export",
+    "description": "Export the current 建模工厂 (3D Studio) scene to a standard .glb (glTF binary) or .obj/.mtl file in the workspace.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "description": "Output file path (e.g. 'models/desk.glb' or 'models/desk.obj')." },
+        "format": { "type": "string", "enum": ["glb", "obj"], "description": "Optional format override; inferred from file extension when omitted." }
+      }
+    }
+  }
+]

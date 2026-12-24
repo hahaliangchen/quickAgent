@@ -841,6 +841,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "mime_guess",
+ "qa-3d-core",
  "qa-agent-vm",
  "qa-code-index",
  "qa-plugin-medical",

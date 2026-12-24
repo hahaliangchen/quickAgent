@@ -177,4 +177,14 @@ impl KernelClient {
     pub fn db_studio_actions(&self, after_seq: u64) -> Result<Value> {
         self.plugin_studio_actions("db", after_seq)
     }
+    pub fn studio3d_get_scene(&self) -> Result<Value> {
+        let url = format!("{}/api/studio3d/scene", self.base_url);
+        let response = self.http()?.get(url).send()?;
+        let status = response.status();
+        let text = response.text()?;
+        if !status.is_success() {
+            bail!("studio3d scene HTTP {status}: {text}");
+        }
+        serde_json::from_str(&text).context("invalid studio3d scene response")
+    }
 }

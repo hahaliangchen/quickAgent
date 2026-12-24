@@ -1281,6 +1281,45 @@ pub fn plan_progress_ring<'a, M: 'a>(
     stack![ring, center].into()
 }
 
+/// Crisp 4x-supersampled circular download progress ring (used in left Dock & Settings updater).
+pub fn download_progress_ring<'a, M: 'a>(
+    size_px: u16,
+    ratio: f32,
+    label: String,
+    track: Color,
+    accent: Color,
+    label_color: Color,
+) -> Element<'a, M> {
+    let stroke_w = if size_px >= 32 { 3.0 } else { 2.7 };
+    let ring: Element<'a, M> = crisp_ring_widget(
+        size_px,
+        stroke_w,
+        ratio.clamp(0.0, 1.0),
+        track,
+        accent,
+    );
+    let font_sz = if size_px >= 32 {
+        9.5
+    } else if label.len() >= 3 {
+        7.5
+    } else {
+        8.5
+    };
+    let center: Element<'a, M> = container(
+        text(label)
+            .size(font_sz)
+            .shaping(text::Shaping::Advanced)
+            .color(label_color),
+    )
+    .width(Length::Fixed(size_px as f32))
+    .height(Length::Fixed(size_px as f32))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .into();
+
+    stack![ring, center].into()
+}
+
 // =========================================================================
 // TRUE SLANTED ROUNDED-PARALLELOGRAM LEAF BUTTON (4x SUPERSAMPLED TINY-SKIA)
 // =========================================================================

@@ -100,6 +100,56 @@ pub struct InstallTargetInfo {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadPhase {
+    Downloading,
+    Verifying,
+    Extracting,
+    Applying,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateDownloadProgress {
+    pub phase: UpdateDownloadPhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+impl UpdateDownloadProgress {
+    pub fn initial(total_bytes: Option<u64>) -> Self {
+        Self {
+            phase: UpdateDownloadPhase::Downloading,
+            downloaded_bytes: 0,
+            total_bytes,
+        }
+    }
+
+    pub fn ratio(&self) -> f32 {
+        match self.phase {
+            UpdateDownloadPhase::Downloading => match self.total_bytes {
+                Some(total) if total > 0 => {
+                    (self.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                }
+                _ => 0.0,
+            },
+            UpdateDownloadPhase::Verifying
+            | UpdateDownloadPhase::Extracting
+            | UpdateDownloadPhase::Applying => 1.0,
+        }
+    }
+
+    pub fn percent(&self) -> Option<u8> {
+        match self.phase {
+            UpdateDownloadPhase::Downloading => self.total_bytes.filter(|&t| t > 0).map(|t| {
+                ((self.downloaded_bytes as f64 / t as f64).clamp(0.0, 1.0) * 100.0).round() as u8
+            }),
+            UpdateDownloadPhase::Verifying
+            | UpdateDownloadPhase::Extracting
+            | UpdateDownloadPhase::Applying => Some(100),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StagedUpdate {
     pub version: String,
@@ -639,14 +689,36 @@ fn is_dir_writable(dir: &Path) -> bool {
 /// Download the release asset, verify its SHA-256 hash (when available), and extract it
 /// into a clean staging directory under `desktop_data_dir()/updates/`.
 pub fn download_and_stage_update(release: &UpdateReleaseInfo) -> Result<StagedUpdate> {
+    download_and_stage_update_with_progress(release, |_| {})
+}
+
+/// Download and stage the release asset while reporting throttled streaming progress callbacks.
+pub fn download_and_stage_update_with_progress<F>(
+    release: &UpdateReleaseInfo,
+    on_progress: F,
+) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
     let updates_root = desktop_data_dir().join("updates");
-    download_and_stage_update_into(release, &updates_root)
+    download_and_stage_update_into_with_progress(release, &updates_root, on_progress)
 }
 
 pub fn download_and_stage_update_into(
     release: &UpdateReleaseInfo,
     updates_root: &Path,
 ) -> Result<StagedUpdate> {
+    download_and_stage_update_into_with_progress(release, updates_root, |_| {})
+}
+
+pub fn download_and_stage_update_into_with_progress<F>(
+    release: &UpdateReleaseInfo,
+    updates_root: &Path,
+    mut on_progress: F,
+) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
     fs::create_dir_all(updates_root).with_context(|| {
         format!("创建更新暂存根目录失败：{}", updates_root.display())
     })?;
@@ -668,7 +740,9 @@ pub fn download_and_stage_update_into(
         .unwrap_or("update-archive");
     let archive_path = staging_dir.join(safe_asset);
 
-    let client = build_http_client(300)?;
+    on_progress(UpdateDownloadProgress::initial(release.asset_size));
+
+    let client = build_http_client(600)?;
     let mut resp = client
         .get(&release.download_url)
         .send()
@@ -679,10 +753,19 @@ pub fn download_and_stage_update_into(
         resp.status()
     );
 
+    let total_bytes = resp.content_length().or(release.asset_size);
     let mut out = File::create(&archive_path)
         .with_context(|| format!("创建临时下载文件失败：{}", archive_path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut downloaded_bytes = 0u64;
+    let mut last_reported_bytes = 0u64;
+    let mut last_reported_pct: Option<u8> = None;
+    on_progress(UpdateDownloadProgress {
+        phase: UpdateDownloadPhase::Downloading,
+        downloaded_bytes: 0,
+        total_bytes,
+    });
     loop {
         let n = resp.read(&mut buf).context("读取更新包数据流失败")?;
         if n == 0 {
@@ -690,9 +773,32 @@ pub fn download_and_stage_update_into(
         }
         out.write_all(&buf[..n]).context("写入临时下载文件失败")?;
         hasher.update(&buf[..n]);
+        downloaded_bytes += n as u64;
+        let current_pct = total_bytes.filter(|&t| t > 0).map(|t| {
+            ((downloaded_bytes as f64 / t as f64).clamp(0.0, 1.0) * 100.0).round() as u8
+        });
+        let should_emit = downloaded_bytes.saturating_sub(last_reported_bytes) >= 128 * 1024
+            || current_pct != last_reported_pct
+            || total_bytes.is_some_and(|t| downloaded_bytes >= t);
+        if should_emit {
+            last_reported_bytes = downloaded_bytes;
+            last_reported_pct = current_pct;
+            on_progress(UpdateDownloadProgress {
+                phase: UpdateDownloadPhase::Downloading,
+                downloaded_bytes,
+                total_bytes,
+            });
+        }
     }
     out.flush()?;
     drop(out);
+
+    let final_total = total_bytes.or(Some(downloaded_bytes));
+    on_progress(UpdateDownloadProgress {
+        phase: UpdateDownloadPhase::Verifying,
+        downloaded_bytes,
+        total_bytes: final_total,
+    });
 
     let computed_sha256 = hex_lower(&hasher.finalize());
     if let Some(expected) = &release.expected_sha256 {
@@ -706,6 +812,11 @@ pub fn download_and_stage_update_into(
 
     let payload_dir = staging_dir.join("payload");
     if release.archive_kind.supports_in_place_replace() {
+        on_progress(UpdateDownloadProgress {
+            phase: UpdateDownloadPhase::Extracting,
+            downloaded_bytes,
+            total_bytes: final_total,
+        });
         fs::create_dir_all(&payload_dir)?;
         match release.archive_kind {
             UpdateArchiveKind::TarGz => extract_tar_gz(&archive_path, &payload_dir)?,
@@ -714,6 +825,11 @@ pub fn download_and_stage_update_into(
         }
         let resolved_payload = unwrap_single_root_dir(&payload_dir)?;
         verify_staged_payload(&resolved_payload)?;
+        on_progress(UpdateDownloadProgress {
+            phase: UpdateDownloadPhase::Applying,
+            downloaded_bytes,
+            total_bytes: final_total,
+        });
         return Ok(StagedUpdate {
             version: release.version.clone(),
             archive_kind: release.archive_kind,
@@ -725,6 +841,11 @@ pub fn download_and_stage_update_into(
         });
     }
 
+    on_progress(UpdateDownloadProgress {
+        phase: UpdateDownloadPhase::Applying,
+        downloaded_bytes,
+        total_bytes: final_total,
+    });
     Ok(StagedUpdate {
         version: release.version.clone(),
         archive_kind: release.archive_kind,
@@ -1497,5 +1618,42 @@ mod tests {
         let out = tmp.path().join("out");
         extract_zip(&archive, &out).unwrap();
         assert_eq!(fs::read(out.join("quickagent-iced.exe")).unwrap(), b"MZ-dummy");
+    }
+
+    #[test]
+    fn download_progress_ratio_and_percent_cover_all_phases() {
+        let p0 = UpdateDownloadProgress::initial(Some(1000));
+        assert_eq!(p0.ratio(), 0.0);
+        assert_eq!(p0.percent(), Some(0));
+
+        let p_mid = UpdateDownloadProgress {
+            phase: UpdateDownloadPhase::Downloading,
+            downloaded_bytes: 420,
+            total_bytes: Some(1000),
+        };
+        assert!((p_mid.ratio() - 0.42).abs() < 0.001);
+        assert_eq!(p_mid.percent(), Some(42));
+
+        let p_unknown = UpdateDownloadProgress {
+            phase: UpdateDownloadPhase::Downloading,
+            downloaded_bytes: 512,
+            total_bytes: None,
+        };
+        assert_eq!(p_unknown.ratio(), 0.0);
+        assert_eq!(p_unknown.percent(), None);
+
+        for phase in [
+            UpdateDownloadPhase::Verifying,
+            UpdateDownloadPhase::Extracting,
+            UpdateDownloadPhase::Applying,
+        ] {
+            let done = UpdateDownloadProgress {
+                phase,
+                downloaded_bytes: 1000,
+                total_bytes: Some(1000),
+            };
+            assert_eq!(done.ratio(), 1.0);
+            assert_eq!(done.percent(), Some(100));
+        }
     }
 }

@@ -530,6 +530,29 @@ pub(super) fn view_conversation_user<'a>(
             .or(app.active_task_id.as_deref())
             .unwrap_or_default()
             .to_owned();
+        let rewind_running = app
+            .tasks
+            .iter()
+            .find(|t| t.task_id == rewind_tid)
+            .is_some_and(|t| {
+                matches!(
+                    t.status.as_str(),
+                    "running" | "queued" | "in_progress" | "cancelling"
+                )
+            });
+        let (confirm_body, confirm_label) = if rewind_running {
+            (
+                format!(
+                    "当前任务正在运行。确认后将先停止正在进行的任务，再撤销第 {turn} 轮及之后所有轮次的工作区文件改动与对话记录，并把本条消息填回输入框。此操作不可撤销。"
+                ),
+                "停止并回退",
+            )
+        } else {
+            (
+                "将撤销该轮及之后所有轮次的工作区文件改动与对话记录，并把本条消息填回输入框。此操作不可撤销。".into(),
+                "确认回退",
+            )
+        };
         user_actions = user_actions.push(
             button(
                 row![
@@ -551,8 +574,8 @@ pub(super) fn view_conversation_user<'a>(
             ))
             .on_press(Message::RequestConfirm(ConfirmDialogState {
                 title: format!("确认回退到第 {turn} 轮之前？"),
-                body: "将撤销该轮及之后所有轮次的工作区文件改动与对话记录，并把本条消息填回输入框。此操作不可撤销。".into(),
-                confirm_label: "确认回退".into(),
+                body: confirm_body,
+                confirm_label: confirm_label.into(),
                 action: ConfirmAction::RewindToTurn(rewind_tid, turn),
             })),
         );

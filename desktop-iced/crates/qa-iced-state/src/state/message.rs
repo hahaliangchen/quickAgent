@@ -200,7 +200,7 @@ pub enum Message {
     ApprovalSubmitted(ApprovalKey, Result<String, String>),
     DismissApproval(ApprovalKey),
     ApprovalDecided(Result<String, String>),
-    RewindDone(Result<String, String>),
+    RewindDone(String, Result<String, String>),
     AcceptNoteProposal(String, String),
     DismissNoteProposal(String),
 
@@ -670,6 +670,7 @@ pub enum Message {
         result: Result<crate::kernel::UpdateCheckResult, String>,
     },
     StartAppUpdate,
+    AppUpdateProgress(crate::kernel::UpdateDownloadProgress),
     AppUpdateApplied(Result<bool, String>),
     SkipAvailableUpdate,
     OpenReleasePage(String),

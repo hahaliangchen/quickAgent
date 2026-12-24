@@ -418,6 +418,7 @@ impl QuickAgentApp {
                 skipped_version: prefs.skipped_update_version,
                 status: UpdateStatus::Idle,
                 install_target: current_install_target().ok(),
+                last_error: None,
             },
             skill_market: SkillMarketUiState::default(),
         };

@@ -509,6 +509,68 @@ impl QuickAgentApp {
                 };
             }
             Studio3DMessage::RefreshOffscreen => {}
+            Studio3DMessage::ActionPoll(res) => {
+                self.state.studio3d.action_polling = false;
+                if let Ok(val) = res {
+                    if let Some(seq) = val["latest_seq"].as_u64() {
+                        self.state.studio3d.action_seq = seq;
+                    }
+                    if let Some(actions) = val["actions"].as_array()
+                        && !actions.is_empty()
+                    {
+                        let should_focus = actions.iter().any(|a| {
+                            a["params"]["focus"].as_bool().unwrap_or(false)
+                        });
+                        if should_focus {
+                            self.state.active_dock = ActiveDock::Studio3D;
+                            self.state.last_office_dock = Some(ActiveDock::Studio3D);
+                        }
+                        return self.update_studio3d(Studio3DMessage::RefreshFromKernel);
+                    }
+                }
+                return Task::none();
+            }
+            Studio3DMessage::RefreshFromKernel => {
+                let Some(client) = self.state.client.clone() else {
+                    return Task::none();
+                };
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            client.studio3d_get_scene().map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    |r| Message::Studio3D(Studio3DMessage::KernelSceneLoaded(r)),
+                );
+            }
+            Studio3DMessage::KernelSceneLoaded(res) => match res {
+                Ok(val) => match serde_json::from_value::<qa_3d_core::Scene3D>(val["scene"].clone())
+                {
+                    Ok(mut scene) => {
+                        scene.environment = self.state.studio3d.scene.environment.clone();
+                        self.state.studio3d.scene = scene;
+                        if let Some(preset) = val["active_preset"].as_str() {
+                            self.state.studio3d.active_preset = preset.to_owned();
+                        }
+                        if let Some(fp) = val["current_file_path"].as_str() {
+                            self.state.studio3d.current_file_path = Some(fp.to_owned());
+                        }
+                        if let Some(notice) = val["notice"].as_str() {
+                            self.state.studio3d.notice = Some(notice.to_owned());
+                        }
+                        self.state.studio3d.error = None;
+                    }
+                    Err(err) => {
+                        self.state.studio3d.error =
+                            Some(format!("同步建模工厂场景失败：{err}"));
+                    }
+                },
+                Err(err) => {
+                    self.state.studio3d.error = Some(format!("拉取建模工厂场景失败：{err}"));
+                }
+            },
         }
 
         self.refresh_studio3d_offscreen_if_needed();
@@ -579,5 +641,39 @@ mod tests {
                 .iter()
                 .any(|(d, ..)| *d == ActiveDock::Studio3D)
         );
+    }
+
+    #[test]
+    fn studio3d_action_poll_focuses_modeling_factory_and_syncs_scene() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        assert_eq!(app.state.active_dock, ActiveDock::Home);
+
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ActionPoll(Ok(
+            serde_json::json!({
+                "latest_seq": 3,
+                "actions": [{
+                    "seq": 3,
+                    "action": "sync_scene",
+                    "params": { "focus": true, "revision": 5, "source": "studio3d__init_scene" }
+                }]
+            }),
+        ))));
+        assert_eq!(app.state.active_dock, ActiveDock::Studio3D);
+        assert_eq!(app.state.last_office_dock, Some(ActiveDock::Studio3D));
+        assert_eq!(app.state.studio3d.action_seq, 3);
+
+        let mut custom = qa_3d_core::Scene3D::new("办公桌重建");
+        custom.add_primitive(PrimitiveKind::Cube);
+        let payload = serde_json::json!({
+            "revision": custom.revision,
+            "active_preset": "custom",
+            "notice": "建模工厂已添加 1 个 3D 部件",
+            "scene": custom,
+        });
+        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded(Ok(payload))));
+        assert_eq!(app.state.studio3d.scene.title, "办公桌重建");
+        assert_eq!(app.state.studio3d.scene.nodes.len(), 1);
+        assert_eq!(app.state.studio3d.active_preset, "custom");
     }
 }

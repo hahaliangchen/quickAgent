@@ -22,3 +22,4 @@ mod usage_view;
 pub use modal_dialogs::view_modal_overlay;
 pub use office_and_plugins::{view_skills, view_ssh_server_modal_overlay};
 pub use overlays::{view_confirm_overlay, view_image_lightbox_overlay, view_toasts};
+pub use settings_update::view_dock_update_control;

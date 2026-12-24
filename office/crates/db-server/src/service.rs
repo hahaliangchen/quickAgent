@@ -546,9 +546,8 @@ impl Service {
             let table = args.table.as_deref().unwrap_or_default();
             let result = crate::studio::run(&p, &driver, schema, table, &input, rpc).await
                 .map_err(|e| p.clean_error(e))?;
-            let safe = redact(result.clone(), p.password.as_deref());
-            ensure!(safe == result, "预览包含凭据，已阻止返回");
-            let mut response = safe;
+            ensure_studio_preview_safe(&p, schema, table, &result, rpc)?;
+            let mut response = result;
             if rpc {
                 response["workspace_root"] = json!(w.root.to_string_lossy().replace('\\', "/"));
             }
@@ -996,6 +995,60 @@ fn redact(mut value: Value, secret: Option<&str>) -> Value {
     }
     value
 }
+/// Guard AI RPC studio previews against accidentally echoing a real connection password
+/// inside data-bearing fields (`before`, `steps`, `results`) without false-positiving on
+/// non-secret connection metadata (`source.driver = "postgres"`, `source.user = "postgres"`,
+/// `schema = "public"`, `status = "query"`, etc.) or blocking the local desktop user's own SQL.
+fn ensure_studio_preview_safe(
+    p: &Profile,
+    schema: &str,
+    table: &str,
+    result: &Value,
+    rpc: bool,
+) -> Result<()> {
+    if !rpc {
+        return Ok(());
+    }
+    let Some(secret) = p.password.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let driver = match p.driver {
+        Kind::Sqlite => "sqlite",
+        Kind::Mysql => "mysql",
+        Kind::Postgres => "postgres",
+    };
+    let env = match p.env {
+        crate::config::Environment::Dev => "dev",
+        crate::config::Environment::Staging => "staging",
+        crate::config::Environment::Prod => "prod",
+    };
+    // If a dev DB reuses a public identifier as its password (e.g. user=postgres, pass=postgres),
+    // substring checks on table/column DDL metadata would permanently false-positive.
+    let same_as_public_ident = [
+        Some(driver),
+        Some(env),
+        Some(schema),
+        Some(table),
+        p.username.as_deref(),
+        p.database.as_deref(),
+        p.host.as_deref(),
+        Some(p.name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|ident| !ident.is_empty() && ident == secret);
+    if same_as_public_ident {
+        return Ok(());
+    }
+    for key in ["before", "steps", "results"] {
+        if let Some(field) = result.get(key) {
+            let safe = redact(field.clone(), Some(secret));
+            ensure!(safe == *field, "预览包含凭据，已阻止返回");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn binary_grid_snapshot_does_not_bypass_secret_redaction() {
@@ -1003,6 +1056,55 @@ fn binary_grid_snapshot_does_not_bypass_secret_redaction() {
     let result = redact(json!({"$pg_binary_snapshot": snapshot, "value": ["fixture secret"]}), Some("fixture secret"));
     assert!(result["$pg_binary_snapshot"].is_null());
     assert_eq!(result["value"][0], "[redacted]");
+}
+
+#[cfg(test)]
+#[test]
+fn studio_preview_guard_allows_common_dev_passwords_and_blocks_real_rpc_leaks() {
+    let pg = Profile {
+        id: "conn-1".into(),
+        name: "云网本地数据库".into(),
+        driver: Kind::Postgres,
+        env: crate::config::Environment::Dev,
+        host: Some("127.0.0.1".into()),
+        port: Some(5432),
+        database: Some("cloud_db".into()),
+        username: Some("postgres".into()),
+        password: Some("postgres".into()),
+        ..Profile::default()
+    };
+    let plan = json!({
+        "source": {"driver": "postgres", "env": "dev", "user": "postgres", "database": "cloud_db"},
+        "schema": "public",
+        "table": "airag_app",
+        "steps": [{"write": false, "sql": "select * from airag_app"}],
+        "status": "query",
+    });
+    // Desktop SQL editor & AI RPC must not false-positive when local password == "postgres"
+    ensure_studio_preview_safe(&pg, "public", "airag_app", &plan, false).unwrap();
+    ensure_studio_preview_safe(&pg, "public", "airag_app", &plan, true).unwrap();
+
+    // Desktop human SQL editor also allows passwords that happen to be substrings of user SQL (e.g. "app")
+    let short_pw = Profile {
+        password: Some("app".into()),
+        ..pg.clone()
+    };
+    ensure_studio_preview_safe(&short_pw, "public", "airag_app", &plan, false).unwrap();
+
+    // AI RPC MUST still block if a real non-identifier password leaks into table metadata/steps
+    let real_secret = Profile {
+        password: Some("SuperSecretProdPass#99".into()),
+        ..pg
+    };
+    let leaked = json!({
+        "source": {"driver": "postgres", "user": "postgres"},
+        "before": {"columns": [{"name": "token", "default": "'SuperSecretProdPass#99'"}]},
+        "steps": [],
+    });
+    let err = ensure_studio_preview_safe(&real_secret, "public", "airag_app", &leaked, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("预览包含凭据"), "unexpected error: {err}");
 }
 
 fn write_preview(commands: &[Command]) -> Value {

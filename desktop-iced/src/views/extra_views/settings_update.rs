@@ -1,12 +1,19 @@
 //! Application self-update section rendered inside Settings -> General.
 
-use crate::kernel::{CURRENT_APP_VERSION, DEFAULT_GITHUB_REPO, current_platform_key};
+use crate::icons::{UiIcon, ui_icon};
+use crate::kernel::{
+    CURRENT_APP_VERSION, DEFAULT_GITHUB_REPO, UpdateDownloadPhase, UpdateDownloadProgress,
+    current_platform_key,
+};
 use crate::state::{AppRuntime, Message, UpdateStatus};
-use crate::theme::{Palette, borderless_input, capsule_cut_radius, flat_button, flat_surface, rgba};
+use crate::theme::{
+    Palette, borderless_input, capsule_cut_radius, flat_button, flat_surface, leaf_stamp_radius,
+    rgba,
+};
 use crate::views::typography::{self as typo, TextTone, TitleLevel};
 use crate::views::{leaf_primary_btn, mono_font, semibold_font, ui_font};
-use crate::widgets::leaf_dot;
-use iced::widget::{button, column, container, row, space, text, text_input};
+use crate::widgets::{download_progress_ring, leaf_dot};
+use iced::widget::{button, column, container, row, space, stack, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 
 fn format_bytes(bytes: u64) -> String {
@@ -16,6 +23,128 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn ring_visual(progress: &UpdateDownloadProgress) -> (f32, String) {
+    match progress.phase {
+        UpdateDownloadPhase::Downloading => match progress.percent() {
+            Some(pct) => (progress.ratio().max(0.04), format!("{pct}")),
+            None => (0.25, "…".to_owned()),
+        },
+        UpdateDownloadPhase::Verifying | UpdateDownloadPhase::Extracting => {
+            (1.0, "100".to_owned())
+        }
+        UpdateDownloadPhase::Applying => (1.0, "✓".to_owned()),
+    }
+}
+
+fn progress_summary_text(version: &str, progress: &UpdateDownloadProgress) -> String {
+    match progress.phase {
+        UpdateDownloadPhase::Downloading => match (progress.percent(), progress.total_bytes) {
+            (Some(pct), Some(total)) if total > 0 => format!(
+                "正在下载 QuickAgent v{version} · {pct}%（{} / {}）",
+                format_bytes(progress.downloaded_bytes),
+                format_bytes(total)
+            ),
+            _ if progress.downloaded_bytes > 0 => format!(
+                "正在下载 QuickAgent v{version} · 已下载 {}",
+                format_bytes(progress.downloaded_bytes)
+            ),
+            _ => format!("正在连接下载 QuickAgent v{version}…"),
+        },
+        UpdateDownloadPhase::Verifying => format!("正在校验 QuickAgent v{version} SHA-256…"),
+        UpdateDownloadPhase::Extracting => format!("正在解压 QuickAgent v{version} 更新包…"),
+        UpdateDownloadPhase::Applying => {
+            format!("下载完成，正在自动替换并重启 QuickAgent v{version}…")
+        }
+    }
+}
+
+/// Compact update control mounted on the left Dock rail (just above Pin / Weather / Settings).
+/// - Hidden when no update is available (or user skipped the version).
+/// - Shows a crisp Download button when an update is available.
+/// - Morphs into a 4x-supersampled circular progress ring while downloading/verifying/relaunching.
+pub fn view_dock_update_control<'a>(
+    app: &'a AppRuntime,
+    p: Palette,
+) -> Option<(Element<'a, Message>, String)> {
+    let upd = &app.app_update;
+    let brand = rgba(p.brand);
+    let brand_deep = rgba(p.brand_deep);
+    let ink1 = rgba(p.ink_1);
+    let track = app.tone.ring_track();
+    let can_replace = upd
+        .install_target
+        .as_ref()
+        .is_none_or(|t| t.can_self_replace);
+
+    match &upd.status {
+        UpdateStatus::Available(info)
+            if upd.skipped_version.as_deref() != Some(info.version.as_str()) =>
+        {
+            let size_text = info
+                .asset_size
+                .map(|s| format!(" · {}", format_bytes(s)))
+                .unwrap_or_default();
+            let tip = if info.archive_kind.supports_in_place_replace() && can_replace {
+                format!("发现新版本 v{}{size_text} · 点击下载并自动替换重启", info.version)
+            } else if !info.archive_kind.supports_in_place_replace() {
+                format!("发现新版本 v{}{size_text} · 点击下载安装包", info.version)
+            } else {
+                format!("发现新版本 v{}{size_text} · 点击查看更新方式", info.version)
+            };
+            let icon_stack: Element<'a, Message> = stack![
+                container(ui_icon(UiIcon::Download, 17.5, brand))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                container(leaf_dot(5.5, brand))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: 4.5,
+                        right: 4.5,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Start),
+            ]
+            .into();
+            let btn = button(icon_stack)
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0))
+                .padding(0)
+                .style(flat_button(
+                    p.brand_soft,
+                    p.bg_tint_hover,
+                    ink1,
+                    leaf_stamp_radius(),
+                ))
+                .on_press(Message::StartAppUpdate);
+            Some((btn.into(), tip))
+        }
+        UpdateStatus::Installing { release, progress } => {
+            let (ratio, label) = ring_visual(progress);
+            let tip = progress_summary_text(&release.version, progress);
+            let ring_box = container(download_progress_ring(
+                28,
+                ratio,
+                label,
+                track,
+                brand,
+                brand_deep,
+            ))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| flat_surface(p.brand_soft, leaf_stamp_radius()));
+            Some((ring_box.into(), tip))
+        }
+        _ => None,
     }
 }
 
@@ -30,7 +159,7 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
     let upd = &app.app_update;
     let busy = matches!(
         upd.status,
-        UpdateStatus::Checking | UpdateStatus::Installing(_)
+        UpdateStatus::Checking | UpdateStatus::Installing { .. }
     );
     let can_replace = upd
         .install_target
@@ -72,7 +201,7 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
             button(
                 text(match upd.status {
                     UpdateStatus::Checking => "检查中…",
-                    UpdateStatus::Installing(_) => "更新中…",
+                    UpdateStatus::Installing { .. } => "更新中…",
                     _ => "检查更新",
                 })
                 .size(11.5)
@@ -122,18 +251,35 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
                 .align_y(Alignment::Center),
             );
         }
-        UpdateStatus::Installing(info) => {
+        UpdateStatus::Installing { release, progress } => {
+            let (ratio, label) = ring_visual(progress);
+            let track = app.tone.ring_track();
+            let headline = progress_summary_text(&release.version, progress);
+            let subtitle = match progress.phase {
+                UpdateDownloadPhase::Downloading => {
+                    "下载完成并通过 SHA-256 校验后将自动替换程序并重启，请稍候。"
+                }
+                UpdateDownloadPhase::Verifying => {
+                    "正在核对安装包 SHA-256 签名以确保文件完整可信…"
+                }
+                UpdateDownloadPhase::Extracting => {
+                    "校验通过，正在解压更新内容到独立暂存目录…"
+                }
+                UpdateDownloadPhase::Applying => {
+                    "即将退出当前进程、原子替换程序文件并自动重新打开 QuickAgent。"
+                }
+            };
             card = card.push(
                 container(
                     row![
-                        leaf_dot(7.0, brand),
+                        download_progress_ring(32, ratio, label, track, brand, brand_deep),
                         column![
-                            text(format!("正在下载并安装 QuickAgent v{}…", info.version))
+                            text(headline)
                                 .size(12.0)
                                 .font(semibold_font())
                                 .shaping(text::Shaping::Advanced)
                                 .color(brand_deep),
-                            text("下载完成并通过 SHA-256 校验后将自动替换程序并重启，请稍候。")
+                            text(subtitle)
                                 .size(11.0)
                                 .font(ui_font())
                                 .shaping(text::Shaping::Advanced)
@@ -141,7 +287,7 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
                         ]
                         .spacing(2),
                     ]
-                    .spacing(9)
+                    .spacing(10)
                     .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
@@ -256,6 +402,16 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
                         .font(ui_font())
                         .shaping(text::Shaping::Advanced)
                         .color(ink3),
+                );
+            }
+
+            if let Some(err) = upd.last_error.as_deref() {
+                banner = banner.push(
+                    text(format!("上次更新失败：{err}"))
+                        .size(10.5)
+                        .font(ui_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(coral),
                 );
             }
 

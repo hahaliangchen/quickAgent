@@ -247,37 +247,77 @@ pub fn rewind(root: &std::path::Path, task: &str, turn: usize) -> Result<Value> 
         "DELETE FROM agent_window_snapshots WHERE task_id=?1 AND turn>=?2",
         params![task, turn as i64],
     )?;
-    tx.execute("UPDATE agent_tasks SET status=CASE WHEN ?2=1 THEN 'draft' ELSE status END,updated_at=?3 WHERE id=?1",
-        params![task, turn as i64, agent_service::now()])?;
+    let next_status = if turn == 1 {
+        "draft"
+    } else {
+        let last_reason: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(data,'$.reason.kind') FROM agent_task_events WHERE task_id=?1 AND kind='turn/end' ORDER BY seq DESC LIMIT 1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        match last_reason.as_deref() {
+            Some("aborted") => "cancelled",
+            Some("error") => "failed",
+            Some("interrupted") => "interrupted",
+            _ => "completed",
+        }
+    };
+    tx.execute(
+        "UPDATE agent_tasks SET status=?2,updated_at=?3 WHERE id=?1",
+        params![task, next_status, agent_service::now()],
+    )?;
     tx.commit()?;
     // Modules written or fixed in the dropped turns went with their rows; the
     // chat folder goes back to the versions that remain.
     crate::runtime::single_agent::modules::rebuild(root, task)?;
-    Ok(json!({"turn":turn,"prompt":prompt,"undone_turns":undone}))
+    Ok(json!({"turn":turn,"prompt":prompt,"undone_turns":undone,"status":next_status}))
 }
 
 #[derive(Deserialize)]
 pub struct RewindInput {
     turn: usize,
 }
+
+const RUNTIME_REWIND_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Rewind a task to before `turn`, gracefully stopping any currently running
+/// (or orphaned) turn first so users can rewind mid-run without manually stopping.
+pub async fn rewind_task(state: &AgentServiceState, task: &str, turn: usize) -> Result<Value> {
+    rewind_task_with_timeout(state, task, turn, RUNTIME_REWIND_STOP_TIMEOUT).await
+}
+
+async fn rewind_task_with_timeout(
+    state: &AgentServiceState,
+    task: &str,
+    turn: usize,
+    stop_timeout: std::time::Duration,
+) -> Result<Value> {
+    // Stop and await any in-flight runner BEFORE taking the global rewind lock,
+    // so the runner can cleanly unwind tools/shells and release locks without deadlock.
+    let stopped_running = agent_service::stop_task_for_rewind(state, task, stop_timeout).await?;
+    let _guard = crate::tools::workspace_changes::MUTATIONS.write().await;
+    let root = state.workspace.root().to_path_buf();
+    let files = crate::context::session_browser::task_workspace(&root, task)?;
+    crate::tools::shell_process::wait_for_own_writers(&files, &root, task).await?;
+    let task_owned = task.to_owned();
+    let mut value = tokio::task::spawn_blocking(move || rewind(&root, &task_owned, turn)).await??;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("stopped_running".into(), json!(stopped_running));
+    }
+    Ok(value)
+}
+
 pub async fn post(
     State(state): State<AgentServiceState>,
     Path(task): Path<String>,
     Json(input): Json<RewindInput>,
 ) -> Response {
-    let _guard = crate::tools::workspace_changes::MUTATIONS.write().await;
-    let root = state.workspace.root().to_path_buf();
-    let ready = async {
-        let files = crate::context::session_browser::task_workspace(&root, &task)?;
-        crate::tools::shell_process::wait_for_own_writers(&files, &root, &task).await
-    }.await;
-    let result = match ready {
-        Ok(()) => tokio::task::spawn_blocking(move || rewind(&root, &task, input.turn)).await,
-        Err(error) => Ok(Err(error)),
-    };
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => {
+    match rewind_task(&state, &task, input.turn).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => {
             let message = error.to_string();
             let status = if message.starts_with("conflict:") {
                 StatusCode::CONFLICT
@@ -290,11 +330,6 @@ pub async fn post(
             )
                 .into_response()
         }
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":error.to_string()})),
-        )
-            .into_response(),
     }
 }
 
@@ -585,6 +620,165 @@ mod tests {
         tx.commit().unwrap();
         let err = rewind(&root, "imp", 2).unwrap_err().to_string();
         assert!(err.contains("已过期"), "unexpected error: {err}");
+
+        drop(conn);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn test_service_state(root: &std::path::Path) -> AgentServiceState {
+        AgentServiceState {
+            workspace: std::sync::Arc::new(crate::tools::Workspace::new(root.to_path_buf()).unwrap()),
+            model_client: crate::model::model_transport::client().unwrap(),
+            model_request_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            provider_url: "http://127.0.0.1:1/v1".into(),
+            api_key: "fake".into(),
+            provider_name: String::new(),
+            provider_routes: std::collections::HashMap::new(),
+            default_model: "fake-model".into(),
+            model_map: std::collections::HashMap::new(),
+            reasoning_effort: None,
+            fast_mode: false,
+            permission_mode: agent_service::PermissionMode::FullAccess,
+            visual: Default::default(),
+            visual_tool_settings: Default::default(),
+            image_generation_settings: Default::default(),
+            delegate_agent_settings: Default::default(),
+            blueprint_archivist_settings: Default::default(),
+            blueprint_archivist_mode: crate::server::ai_proxy::default_blueprint_archivist_mode(),
+            config: None,
+            config_path: None,
+            tool_catalog: None,
+            plugin_cancel: tokio_util::sync::CancellationToken::new(),
+            cancellations: std::sync::Arc::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_rewind_stops_active_task_restores_completed_status_and_handles_orphans() {
+        let root = std::env::temp_dir().join(format!("rewind-runtime-{}", agent_service::uuid_like()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = test_service_state(&root);
+        let mut conn = agent_service::open_db(&root).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('rt','turn1','fake','running',0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_runtime_windows(task_id TEXT NOT NULL,scope TEXT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(task_id,scope));",
+        )
+        .unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        agent_service::append_event_tx(&tx, "rt", "turn/start", &json!({"turn": 1}), None).unwrap();
+        agent_service::append_event_tx(
+            &tx,
+            "rt",
+            "user/message",
+            &json!({"turn": 1, "message": {"role": "user", "content": "turn1"}}),
+            None,
+        )
+        .unwrap();
+        agent_service::append_event_tx(&tx, "rt", "assistant/message", &json!({"turn": 1}), None)
+            .unwrap();
+        agent_service::append_event_tx(
+            &tx,
+            "rt",
+            "turn/end",
+            &json!({"turn": 1, "reason": {"kind": "completed"}}),
+            None,
+        )
+        .unwrap();
+        agent_service::append_event_tx(&tx, "rt", "turn/start", &json!({"turn": 2}), None).unwrap();
+        agent_service::append_event_tx(
+            &tx,
+            "rt",
+            "user/message",
+            &json!({"turn": 2, "message": {"role": "user", "content": "turn2 running"}}),
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        snapshot(&conn, "rt", 1, None).unwrap();
+        snapshot(&conn, "rt", 2, Some("window-after-turn-1")).unwrap();
+        conn.execute(
+            "INSERT INTO agent_runtime_windows VALUES ('rt','main','window-mid-turn-2')",
+            [],
+        )
+        .unwrap();
+
+        // Register a simulated active runner that listens to `active.token`, marks DB cancelled,
+        // removes itself from `cancellations`, and signals `active.finished`.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let active = agent_service::ActiveTask::new("run-1".into(), cancel.clone());
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert("rt".into(), active.clone());
+        let worker_state = state.clone();
+        let worker_root = root.clone();
+        let worker_active = active.clone();
+        let worker = tokio::spawn(async move {
+            worker_active.token.cancelled().await;
+            let conn = agent_service::open_db(&worker_root).unwrap();
+            conn.execute("UPDATE agent_tasks SET status='cancelled' WHERE id='rt'", [])
+                .unwrap();
+            drop(conn);
+            worker_state.cancellations.lock().await.remove("rt");
+            worker_active.finished.cancel();
+        });
+
+        let result = rewind_task(&state, "rt", 2).await.unwrap();
+        worker.await.unwrap();
+        assert_eq!(result["prompt"], "turn2 running");
+        assert_eq!(result["stopped_running"], true);
+        assert_eq!(result["status"], "completed");
+        assert!(active.skip_post_hooks.load(std::sync::atomic::Ordering::Acquire));
+
+        let status: String = conn
+            .query_row("SELECT status FROM agent_tasks WHERE id='rt'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            status, "completed",
+            "rewinding a running turn 2 must restore turn 1's completed status"
+        );
+        let window: String = conn
+            .query_row(
+                "SELECT state FROM agent_runtime_windows WHERE task_id='rt' AND scope='main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(window, "window-after-turn-1");
+
+        // Orphaned `running` status in SQLite with no live runner is also recovered cleanly.
+        conn.execute("UPDATE agent_tasks SET status='running' WHERE id='rt'", [])
+            .unwrap();
+        let orphan_rewind = rewind_task(&state, "rt", 1).await.unwrap();
+        assert_eq!(orphan_rewind["prompt"], "turn1");
+        assert_eq!(orphan_rewind["stopped_running"], true);
+        assert_eq!(orphan_rewind["status"], "draft");
+
+        // A stuck runner that never signals `finished` fails closed with conflict instead of corrupting state.
+        let stuck = agent_service::ActiveTask::new(
+            "run-stuck".into(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert("rt".into(), stuck.clone());
+        let err = rewind_task_with_timeout(&state, "rt", 1, std::time::Duration::from_millis(60))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("conflict:"), "unexpected error: {err}");
+        assert!(stuck.token.is_cancelled());
 
         drop(conn);
         std::fs::remove_dir_all(&root).unwrap();

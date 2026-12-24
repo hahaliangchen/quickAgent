@@ -540,6 +540,7 @@ impl AgentServices {
             app.merge(crate::server::builtin_plugins::ssh::routes::router())
                 .merge(crate::server::builtin_plugins::medical::routes::router())
                 .merge(crate::server::builtin_plugins::nes::routes::router())
+                .merge(crate::server::builtin_plugins::studio3d::routes::router())
                 .merge(crate::server::builtin_plugins::blueprint::routes::router())
                 .merge(crate::server::builtin_plugins::blueprint::routes::observer_router(
                     agent_state.clone(),

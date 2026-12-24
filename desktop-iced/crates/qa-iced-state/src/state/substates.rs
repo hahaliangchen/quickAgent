@@ -316,7 +316,10 @@ pub enum UpdateStatus {
         latest_version: String,
     },
     Available(crate::kernel::UpdateReleaseInfo),
-    Installing(crate::kernel::UpdateReleaseInfo),
+    Installing {
+        release: crate::kernel::UpdateReleaseInfo,
+        progress: crate::kernel::UpdateDownloadProgress,
+    },
     Error(String),
 }
 
@@ -327,6 +330,7 @@ pub struct AppUpdateState {
     pub skipped_version: Option<String>,
     pub status: UpdateStatus,
     pub install_target: Option<crate::kernel::InstallTargetInfo>,
+    pub last_error: Option<String>,
 }
 
 impl Default for AppUpdateState {
@@ -337,6 +341,7 @@ impl Default for AppUpdateState {
             skipped_version: None,
             status: UpdateStatus::Idle,
             install_target: None,
+            last_error: None,
         }
     }
 }
@@ -348,6 +353,10 @@ impl AppUpdateState {
             UpdateStatus::Available(info)
                 if self.skipped_version.as_deref() != Some(info.version.as_str())
         )
+    }
+
+    pub fn is_installing(&self) -> bool {
+        matches!(self.status, UpdateStatus::Installing { .. })
     }
 
     pub fn pending_version(&self) -> Option<&str> {
