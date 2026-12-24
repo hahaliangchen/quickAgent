@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "codex-workspace-mcp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -6217,7 +6217,7 @@ dependencies = [
 
 [[package]]
 name = "qa-iced-kernel"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6502,7 +6502,7 @@ dependencies = [
 
 [[package]]
 name = "quickagent-iced"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
