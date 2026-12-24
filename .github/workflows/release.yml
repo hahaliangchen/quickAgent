@@ -11,6 +11,10 @@ on:
         type: string
         required: false
         default: ""
+      include_macos_arm64:
+        description: "Also build macOS Apple Silicon (arm64) package"
+        type: boolean
+        default: false
       include_macos_x86_64:
         description: "Also build macOS Intel (x86_64) package"
         type: boolean
@@ -181,7 +185,8 @@ jobs:
   build-macos-arm64:
     name: Build macOS (Apple Silicon arm64)
     needs: prepare
-    runs-on: macos-15
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos_arm64 }}
+    runs-on: macos-14
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -275,7 +280,7 @@ jobs:
       - build-windows
       - build-macos-arm64
       - build-macos-x86_64
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos-arm64.result == 'success' && (needs.build-macos-x86_64.result == 'success' || needs.build-macos-x86_64.result == 'skipped') }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped') && (needs.build-macos-x86_64.result == 'success' || needs.build-macos-x86_64.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
