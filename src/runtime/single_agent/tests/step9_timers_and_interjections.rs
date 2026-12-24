@@ -158,6 +158,84 @@ async fn js_vm_excessive_timer_recovers_as_program_error_instead_of_hanging() {
 }
 
 #[tokio::test]
+async fn js_vm_stuck_shell_poll_recovers_with_idle_timeout_and_allows_kill() {
+    let ws = TestWorkspace::new("cac-v2-shell-idle-poll");
+    init_task_row(ws.path(), "shell-idle-task");
+    let sleep_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let step1_js = format!(
+        "var stuck = process.exec_command({{ cmd: {sleep_cmd:?}, yield_time_ms: 0 }});\n\
+         try {{\n\
+           while (stuck.running) {{\n\
+             stuck = process.write_stdin({{ session_id: stuck.session_id, yield_time_ms: 0 }});\n\
+           }}\n\
+         }} catch (e) {{\n\
+           'swallowed';\n\
+         }}"
+    );
+
+    let (state, captured, server) = spawn_mock_provider(ws.path(), move |idx, _body| match idx {
+        0 => run_js(&step1_js),
+        1 => run_js(
+            "const killed = process.kill_session({ session_id: stuck.session_id });\n\
+             ({ running: killed.running, reason: killed.termination_reason });",
+        ),
+        2 => completion("已中止卡死的命令"),
+        other => panic!("unexpected round {other}"),
+    })
+    .await;
+
+    run_task(
+        state,
+        "shell-idle-task".into(),
+        "fake".into(),
+        "测试轮询卡死兜底".into(),
+        6,
+        CancellationToken::new(),
+        1,
+        false,
+    )
+    .await
+    .unwrap();
+    server.abort();
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let step1_tool_output = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        step1_tool_output.contains("SHELL_POLL_IDLE_TIMEOUT"),
+        "expected SHELL_POLL_IDLE_TIMEOUT recovery error, got: {step1_tool_output}"
+    );
+    let step2_tool_output = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        step2_tool_output.contains("\"running\": false")
+            || step2_tool_output.contains("\"running\":false"),
+        "expected kill_session to terminate the stuck command, got: {step2_tool_output}"
+    );
+    assert_eq!(
+        assistant_messages(ws.path(), "shell-idle-task"),
+        vec!["已中止卡死的命令"]
+    );
+}
+
+#[tokio::test]
 async fn mid_turn_interjection_is_delivered_append_only_and_catches_final_reply() {
     let ws = TestWorkspace::new("cac-v2-interjection");
     init_task_row(ws.path(), "interject-task");

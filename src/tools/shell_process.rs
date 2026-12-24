@@ -20,6 +20,8 @@ pub const TOOLS: &[&str] = &["exec_command", "write_stdin", "kill_session"];
 pub const PROGRAM_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const DEFAULT_YIELD_MS: u64 = 25_000;
 const MAX_YIELD_MS: u64 = 60_000;
+const DEFAULT_IDLE_POLL_LIMIT_MS: u64 = 180_000;
+const DEFAULT_IDLE_POLL_LIMIT_COUNT: usize = 12;
 #[derive(Debug)]
 pub struct OutputCapacityError(pub Value);
 impl std::fmt::Display for OutputCapacityError {
@@ -43,6 +45,10 @@ struct Cursor {
     stderr: usize,
     out_decoder: Decoder,
     err_decoder: Decoder,
+    idle_polls: usize,
+    idle_elapsed_ms: u64,
+    last_out_bytes: u64,
+    last_err_bytes: u64,
 }
 struct Session {
     id: String,
@@ -269,7 +275,7 @@ async fn execute_with_delivery(
         let _ = s.stop.send("requested_stop".into());
     }
     let _operation = s.operation.lock().await;
-    if name == "write_stdin" {
+    let wrote_stdin = if name == "write_stdin" {
         if let Some(chars) = args["chars"].as_str().filter(|v| !v.is_empty()) {
             ensure!(!s.finished.load(Ordering::Acquire), "shell session has already exited");
             let mut input = s.stdin.lock().await;
@@ -278,16 +284,27 @@ async fn execute_with_delivery(
                 result = async { input.write_all(chars.as_bytes()).await?; input.flush().await } => result?,
                 _ = cancel.cancelled() => anyhow::bail!("shell task cancelled"),
             }
+            true
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     let duration = if name == "kill_session" { 10_000 } else {
         args["yield_time_ms"].as_u64().unwrap_or(DEFAULT_YIELD_MS).min(MAX_YIELD_MS)
     };
+    let wait_started = Instant::now();
     tokio::select! {
         _ = wait_finished(&s, Duration::from_millis(duration)) => {},
         _ = cancel.cancelled() => { let _ = s.stop.send("task_cancelled".into()); },
     }
-    let result = response(&s, args, program).await;
+    let wait_elapsed_ms = wait_started.elapsed().as_millis() as u64;
+    let is_idle_poll = program
+        && name == "write_stdin"
+        && !wrote_stdin
+        && args["stream"].as_str().is_none();
+    let result = response(&s, args, program, is_idle_poll, wait_elapsed_ms).await;
     if result.is_ok() { request_lease.0.take(); }
     result
 }
@@ -740,7 +757,13 @@ async fn archive_output(s:&Session,out_bytes:u64,err_bytes:u64,ended:bool) -> Re
     Ok(reference)
 }
 
-async fn response(s: &Session, args: &Value, program:bool) -> Result<Value> {
+async fn response(
+    s: &Session,
+    args: &Value,
+    program: bool,
+    is_idle_poll: bool,
+    wait_elapsed_ms: u64,
+) -> Result<Value> {
     let ended = s.finished.load(Ordering::Acquire);
     let max = args["max_output_tokens"].as_u64().unwrap_or(4000).clamp(128, 24_000) as usize;
     let mut cursor = s.cursor.lock().await;
@@ -776,8 +799,68 @@ async fn response(s: &Session, args: &Value, program:bool) -> Result<Value> {
         cursor.stderr = err_bytes;
         (stdout,out_cut,out_bytes as u64,stderr,err_cut,err_bytes as u64)
     };
+    let made_progress = ended
+        || !stdout.is_empty()
+        || !stderr.is_empty()
+        || out_bytes > cursor.last_out_bytes
+        || err_bytes > cursor.last_err_bytes;
+    let idle_trip = if is_idle_poll && !made_progress {
+        cursor.idle_polls = cursor.idle_polls.saturating_add(1);
+        cursor.idle_elapsed_ms = cursor.idle_elapsed_ms.saturating_add(wait_elapsed_ms);
+        if cursor.idle_polls >= DEFAULT_IDLE_POLL_LIMIT_COUNT
+            || cursor.idle_elapsed_ms >= DEFAULT_IDLE_POLL_LIMIT_MS
+        {
+            let tripped = (
+                cursor.idle_polls,
+                cursor.idle_elapsed_ms,
+                DEFAULT_IDLE_POLL_LIMIT_MS,
+                DEFAULT_IDLE_POLL_LIMIT_COUNT,
+            );
+            // Reset so an intentional follow-up poll in the next LLM step gets a fresh budget.
+            cursor.idle_polls = 0;
+            cursor.idle_elapsed_ms = 0;
+            Some(tripped)
+        } else {
+            None
+        }
+    } else {
+        if !paging {
+            cursor.idle_polls = 0;
+            cursor.idle_elapsed_ms = 0;
+            cursor.last_out_bytes = out_bytes;
+            cursor.last_err_bytes = err_bytes;
+        }
+        None
+    };
     let encodings = json!({"stdout":cursor.out_decoder.encoding(),"stderr":cursor.err_decoder.encoding()});
     drop(cursor);
+    if let Some((idle_polls, idle_ms, limit_ms, limit_count)) = idle_trip {
+        return Err(OutputCapacityError(json!({
+            "name": "ResourceLimitError",
+            "code": "SHELL_POLL_IDLE_TIMEOUT",
+            "boundary": "shell_poll_idle",
+            "session_id": s.id,
+            "running": true,
+            "idle_polls": idle_polls,
+            "idle_ms": idle_ms,
+            "limit_ms": limit_ms,
+            "limit_polls": limit_count,
+            "duration_ms": s.started.elapsed().as_millis() as u64,
+            "stdout_bytes": out_bytes,
+            "stderr_bytes": err_bytes,
+            "cmd": s.command,
+            "message": format!(
+                "Shell session {} remained running with no new stdout/stderr across {} consecutive write_stdin polls ({:.1}s idle, {} B stdout / {} B stderr total). Polling was stopped so you can inspect the stalled process or stop it with process.kill_session({{ session_id: {:?} }}) rather than polling indefinitely.",
+                s.id,
+                idle_polls,
+                idle_ms as f64 / 1000.0,
+                out_bytes,
+                err_bytes,
+                s.id,
+            ),
+        }))
+        .into());
+    }
     let completion = s.completion.lock().await;
     let mut result = json!({
         "session_id":s.id,"running":!ended,"exit_code":completion.exit_code,
@@ -1239,6 +1322,96 @@ mod tests {
         );
         assert!(run_src.contains("Join-Path $PSScriptRoot 'cmd.ps1'"));
         assert!(cmd_src.contains(r"D:\中文目录\behance项目"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_stdin_trips_idle_timeout_on_silent_polls_and_resets_budget() -> Result<()> {
+        let f = Fixture::new()?;
+        let started = execute_program(
+            &f.state,
+            &f.state.workspace,
+            "shell-test",
+            1,
+            None,
+            "exec_command",
+            &json!({
+                "cmd": if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" },
+                "yield_time_ms": 0
+            }),
+            &f.cancel,
+            false,
+        )
+        .await?;
+        let sid = started["session_id"].as_str().context("missing session_id")?.to_owned();
+        assert_eq!(started["running"], true);
+
+        for _ in 0..(DEFAULT_IDLE_POLL_LIMIT_COUNT - 1) {
+            let r = execute_program(
+                &f.state,
+                &f.state.workspace,
+                "shell-test",
+                1,
+                None,
+                "write_stdin",
+                &json!({"session_id": sid, "yield_time_ms": 0}),
+                &f.cancel,
+                false,
+            )
+            .await?;
+            assert_eq!(r["running"], true);
+        }
+
+        let err = execute_program(
+            &f.state,
+            &f.state.workspace,
+            "shell-test",
+            1,
+            None,
+            "write_stdin",
+            &json!({"session_id": sid, "yield_time_ms": 0}),
+            &f.cancel,
+            false,
+        )
+        .await
+        .unwrap_err();
+        let cap = &err
+            .downcast_ref::<OutputCapacityError>()
+            .context("expected structured SHELL_POLL_IDLE_TIMEOUT")?
+            .0;
+        assert_eq!(cap["code"], "SHELL_POLL_IDLE_TIMEOUT");
+        assert_eq!(cap["session_id"], sid);
+        assert_eq!(cap["running"], true);
+        assert_eq!(cap["idle_polls"], DEFAULT_IDLE_POLL_LIMIT_COUNT);
+
+        // Next LLM step gets a fresh idle budget if it intentionally chooses to poll again.
+        let follow = execute_program(
+            &f.state,
+            &f.state.workspace,
+            "shell-test",
+            1,
+            None,
+            "write_stdin",
+            &json!({"session_id": sid, "yield_time_ms": 0}),
+            &f.cancel,
+            false,
+        )
+        .await?;
+        assert_eq!(follow["running"], true);
+
+        let killed = execute_program(
+            &f.state,
+            &f.state.workspace,
+            "shell-test",
+            1,
+            None,
+            "kill_session",
+            &json!({"session_id": sid}),
+            &f.cancel,
+            false,
+        )
+        .await?;
+        assert_eq!(killed["running"], false);
         Ok(())
     }
 }

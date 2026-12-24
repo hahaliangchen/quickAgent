@@ -804,6 +804,7 @@ impl Runtime {
         self.root_result = None;
         self.rejected_console = None;
         self.refresh_instruction_segment();
+        self.loop_guard.clear();
         self.next_segment = self.next_segment.saturating_add(1);
         self.active_segment_rollback = rollback;
         self.frames.push(Frame {

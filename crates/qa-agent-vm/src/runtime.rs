@@ -78,6 +78,7 @@ pub fn is_resource_error(error: &Value) -> bool {
         Some(
             "OUTPUT_OVER_CAPACITY"
                 | "SHELL_OUTPUT_OVER_CAPACITY"
+                | "SHELL_POLL_IDLE_TIMEOUT"
                 | "INSTRUCTION_BUDGET_EXHAUSTED"
                 | "PROGRAM_TIME_BUDGET_EXHAUSTED"
                 | "INFINITE_LOOP_DETECTED"

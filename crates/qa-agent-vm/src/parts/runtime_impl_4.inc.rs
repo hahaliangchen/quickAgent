@@ -49,7 +49,8 @@ impl Runtime {
         self.fuel = self.segment_limit;
         self.line_instructions.clear();
         self.segment_started_at = Some(std::time::Instant::now());
-        self.loop_guard.clear();
+        // Preserve `loop_guard` across host tool suspensions so a loop calling
+        // a host tool repeatedly with identical state cannot bypass detection.
     }
 
 
@@ -84,27 +85,27 @@ impl Runtime {
                 }
                 VmValue::Promise(pid) => format!("{pid:?}").hash(h),
                 VmValue::Reference(id) => {
-                    id.hash(h);
-                    if depth == 0 {
-                        return;
-                    }
                     if let Ok(node) = heap.get(*id) {
                         std::mem::discriminant(node).hash(h);
                         match node {
                             HeapNode::Array(items) => {
                                 items.len().hash(h);
-                                if let Some(first) = items.first() {
-                                    hash_val(first, heap, depth - 1, h);
-                                }
-                                if let Some(last) = items.last() {
-                                    hash_val(last, heap, depth - 1, h);
+                                if depth > 0 {
+                                    if let Some(first) = items.first() {
+                                        hash_val(first, heap, depth - 1, h);
+                                    }
+                                    if let Some(last) = items.last() {
+                                        hash_val(last, heap, depth - 1, h);
+                                    }
                                 }
                             }
                             HeapNode::Object(props) => {
                                 props.len().hash(h);
-                                for (k, v) in props.iter().take(16) {
-                                    k.hash(h);
-                                    hash_val(v, heap, depth - 1, h);
+                                if depth > 0 {
+                                    for (k, v) in props.iter().take(16) {
+                                        k.hash(h);
+                                        hash_val(v, heap, depth - 1, h);
+                                    }
                                 }
                             }
                             HeapNode::Iterator(it) => {
@@ -114,8 +115,10 @@ impl Runtime {
                             HeapNode::Collection(col) => {
                                 format!("{col:?}").len().hash(h);
                             }
-                            _ => {}
+                            _ => id.hash(h),
                         }
+                    } else {
+                        id.hash(h);
                     }
                 }
             }

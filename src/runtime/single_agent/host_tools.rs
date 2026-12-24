@@ -798,7 +798,13 @@ pub(super) async fn business_tool_inner(
                                     args.clone(),
                                 ),
                             );
-                            if approved_db_reads.is_empty() {
+                            if name == crate::server::builtin_plugins::studio3d::CAPTURE {
+                                let mut visual = visual_context(s, node)?;
+                                visual.source_tool_call_id = call_id.to_owned();
+                                visual.source_event_id = format!("{}:tool:{call_id}", s.task);
+                                let scope = (s.state.workspace.root().to_path_buf(), visual);
+                                crate::server::builtin_plugins::studio3d::VISUAL.scope(scope, run_plugin).await
+                            } else if approved_db_reads.is_empty() {
                                 run_plugin.await
                             } else {
                                 crate::server::skill_packages::command::scope_command_context(

@@ -697,6 +697,64 @@ fn output_capacity_host_failure_cannot_be_caught_as_partial_success() {
 }
 
 #[test]
+fn shell_poll_idle_timeout_cannot_be_caught_by_program() {
+    let mut run = runtime(
+        "function main(){try{while(true){io.read({});}}catch(e){return 'swallowed';}}",
+    );
+    let State::Action(action) = run.next() else {
+        panic!("expected host call");
+    };
+    let error = json!({
+        "name": "ResourceLimitError",
+        "code": "SHELL_POLL_IDLE_TIMEOUT",
+        "session_id": "shell_stuck",
+        "running": true,
+        "idle_polls": 12
+    });
+    run.resume_action(&action.id, error, true).unwrap();
+    let State::Failed(err) = run.next() else {
+        panic!("SHELL_POLL_IDLE_TIMEOUT must stop the program");
+    };
+    assert_eq!(err["code"], "SHELL_POLL_IDLE_TIMEOUT");
+    assert_eq!(err["session_id"], "shell_stuck");
+}
+
+#[test]
+fn repl_loop_guard_survives_host_tool_calls_and_catches_stuck_poll_loop() {
+    let mut libs = BTreeMap::new();
+    let mut process_lib = BTreeMap::new();
+    process_lib.insert("write_stdin".to_owned(), "write_stdin".to_owned());
+    libs.insert("process".to_owned(), process_lib);
+
+    let mut run = Runtime::new_repl(libs.clone()).unwrap();
+    run.append_segment(
+        "let res = { running: true }; while (res.running) { res = process.write_stdin({ session_id: 's1' }); }",
+        libs,
+        false,
+    )
+    .unwrap();
+
+    let mut tool_calls = 0usize;
+    let err = loop {
+        match run.next() {
+            State::Action(action) => {
+                tool_calls += 1;
+                assert!(
+                    tool_calls <= 5_000,
+                    "loop_guard failed to stop repeated identical host tool loop"
+                );
+                run.resume_action(&action.id, json!({"running": true, "stdout": "", "stderr": ""}), false)
+                    .unwrap();
+            }
+            State::Failed(err) => break err,
+            other => panic!("expected INFINITE_LOOP_DETECTED, got {other:?}"),
+        }
+    };
+    assert_eq!(err["code"], "INFINITE_LOOP_DETECTED");
+    assert_eq!(err["reason"], "state_cycle");
+}
+
+#[test]
 fn compatibility_array_constructor_length_holes_fill_and_assignment() {
     assert_eq!(returned(runtime(r#"async function main(){
       const sparse=new Array(3); sparse[1]=7;

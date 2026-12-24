@@ -282,11 +282,15 @@ pub(super) async fn proxy_rust_tool(
             }
             Ok(val) => (val, false),
             Err(err) => {
-                let mut value = json!({"error": format!("{err:#}")});
-                if let Some(failure) = err.downcast_ref::<crate::tools::batch_edits::PreflightFailure>() {
-                    value["failed_files"] = json!(failure.failed_files);
+                if let Some(cap) = err.downcast_ref::<crate::tools::shell_process::OutputCapacityError>() {
+                    (cap.0.clone(), true)
+                } else {
+                    let mut value = json!({"error": format!("{err:#}")});
+                    if let Some(failure) = err.downcast_ref::<crate::tools::batch_edits::PreflightFailure>() {
+                        value["failed_files"] = json!(failure.failed_files);
+                    }
+                    (value, true)
                 }
-                (value, true)
             },
         },
     };
