@@ -1,5 +1,6 @@
 //! HTTP server assembly, runtime lifecycle, and re-exports for QuickAgent host services.
 
+pub(super) mod bundled_provider;
 mod config;
 mod plugin_routes;
 mod settings_api;

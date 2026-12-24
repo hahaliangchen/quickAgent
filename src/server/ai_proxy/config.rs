@@ -1101,6 +1101,7 @@ pub(crate) fn load_config(config_path: &Path) -> anyhow::Result<AiProxyConfig> {
             }
         }
     }
+    super::bundled_provider::inject_into_config(&mut config);
     Ok(config)
 }
 
@@ -1150,6 +1151,7 @@ pub(super) fn settings_view(config: &AiProxyConfig, revision: String) -> Value {
     let mut providers: Vec<_> = config
         .providers
         .iter()
+        .filter(|(id, provider)| !super::bundled_provider::is_bundled_provider(id, provider))
         .map(|(id, provider)| {
             let preset_vendor = provider.preset_vendor(id);
             let official_base_url = preset_vendor
@@ -1197,6 +1199,7 @@ pub(super) fn settings_view(config: &AiProxyConfig, revision: String) -> Value {
         "pwsh_path": config.pwsh_path,
         "shell_environment": crate::tools::shell_environment::cached_description(if cfg!(windows) { config.pwsh_path.as_deref() } else { config.bash_path.as_deref() }),
         "providers": providers,
+        "bundled_provider": super::bundled_provider::public_summary(),
         "orchestrator_provider": config.orchestrator_provider,
         "orchestrator_model": config.orchestrator_model,
         "reasoning_effort": config.reasoning_effort,

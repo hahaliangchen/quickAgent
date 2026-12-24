@@ -408,6 +408,9 @@ pub(super) fn save_settings(
             "provider ID must be lowercase words separated by single hyphens (up to 64 characters)"
         );
         anyhow::ensure!(!providers.contains_key(&id), "duplicate provider ID: {id}");
+        if super::bundled_provider::is_bundled_provider_id(&id) {
+            continue;
+        }
         let url = reqwest::Url::parse(draft.url.trim())?;
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
@@ -658,6 +661,8 @@ pub(super) fn save_settings(
         providers.insert(id, provider);
     }
     config.providers = providers;
+    config.model_capabilities = model_capabilities;
+    super::bundled_provider::inject_into_config(&mut config);
     if let Some(provider) = request.web_search_provider {
         config.web_search_provider = nonempty(Some(provider));
     }
@@ -666,9 +671,24 @@ pub(super) fn save_settings(
         // unrelated local model. Still reject an unsupported search endpoint.
         web_provider_route(&config)?;
     }
-    config.model_capabilities = model_capabilities;
-    config.orchestrator_provider = nonempty(request.orchestrator_provider);
-    config.orchestrator_model = nonempty(request.orchestrator_model);
+    if let Some(p) = nonempty(request.orchestrator_provider) {
+        config.orchestrator_provider = Some(p);
+    } else if !config
+        .orchestrator_provider
+        .as_deref()
+        .is_some_and(super::bundled_provider::is_bundled_provider_id)
+    {
+        config.orchestrator_provider = None;
+    }
+    if let Some(m) = nonempty(request.orchestrator_model) {
+        config.orchestrator_model = Some(m);
+    } else if !config
+        .orchestrator_provider
+        .as_deref()
+        .is_some_and(super::bundled_provider::is_bundled_provider_id)
+    {
+        config.orchestrator_model = None;
+    }
     for (name, edit, target) in [
         ("visual_tool", request.visual_tool, &mut config.visual_tool),
         (
@@ -884,6 +904,10 @@ pub(super) fn save_settings(
         dsh_providers.remove(id);
     }
     for (id, provider) in &config.providers {
+        if super::bundled_provider::is_bundled_provider(id, provider) {
+            dsh_providers.remove(id);
+            continue;
+        }
         let mut entry = old_providers.get(id).cloned().unwrap_or_else(|| json!({}));
         let item = entry
             .as_object_mut()
@@ -997,14 +1021,31 @@ pub(super) fn save_settings(
             super::config::effective_blueprint_archivist_mode(&config.blueprint_archivist_mode)
                 .to_owned();
     }
+    let persisted_provider_compat: HashMap<_, _> = config
+        .providers
+        .iter()
+        .filter(|(id, p)| !super::bundled_provider::is_bundled_provider(id, p))
+        .map(|(id, p)| {
+            (
+                id.clone(),
+                json!({"prefix_system_messages":p.extra.get("prefixSystemMessages").and_then(Value::as_bool).unwrap_or(false)}),
+            )
+        })
+        .collect();
+    let persisted_capabilities: HashMap<_, _> = config
+        .model_capabilities
+        .iter()
+        .filter(|(id, _)| !super::bundled_provider::is_bundled_provider_id(id))
+        .map(|(id, caps)| (id.clone(), caps.clone()))
+        .collect();
     let current_generation = json!({
         "web_search_provider": config.web_search_provider,
         "bash_path": config.bash_path,
         "pwsh_path": config.pwsh_path,
-        "provider_compatibility":config.providers.iter().map(|(id,p)|(id.clone(),json!({"prefix_system_messages":p.extra.get("prefixSystemMessages").and_then(Value::as_bool).unwrap_or(false)}))).collect::<HashMap<_,_>>(),
+        "provider_compatibility": persisted_provider_compat,
         "reasoning_effort": config.reasoning_effort,
         "fast_mode": config.fast_mode,
-        "model_capabilities": config.model_capabilities,
+        "model_capabilities": persisted_capabilities,
                 "visual_tool":config.visual_tool,"image_generation":config.image_generation,"delegate_agent":config.delegate_agent,
         "blueprint_archivist":config.blueprint_archivist,"blueprint_archivist_mode":config.blueprint_archivist_mode,
         "plugin_models":config.plugin_models,"plugin_generation":config.plugin_generation,

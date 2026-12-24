@@ -25,11 +25,12 @@ pub(super) fn apply_orchestrator_fallback(
     let cur_m = current_model.trim();
     let cur_valid = !cur_p.is_empty()
         && !cur_m.is_empty()
-        && providers.iter().any(|p| {
-            p.id.trim() == cur_p
-                && is_agent_api_type(&p.api_type)
-                && p.models.iter().any(|m| m.trim() == cur_m)
-        });
+        && (cur_p.starts_with("builtin-")
+            || providers.iter().any(|p| {
+                p.id.trim() == cur_p
+                    && is_agent_api_type(&p.api_type)
+                    && p.models.iter().any(|m| m.trim() == cur_m)
+            }));
     if cur_valid {
         return;
     }

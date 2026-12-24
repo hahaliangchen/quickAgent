@@ -50,3 +50,7 @@ __pycache__/
 !/cores/MAME-LICENSE.txt
 !/cores/README.md
 !/cores/.gitattributes
+
+# Local build-time bundled model credentials (never committed to open-source repo)
+.release-bundled-model.env
+.release-bundled-model.env.*
