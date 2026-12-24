@@ -194,6 +194,19 @@ pub(super) fn view_models_tab(app: &AppRuntime, p: Palette) -> Element<'_, Messa
     });
 
     if let Some(fs) = &app.full_settings {
+        let orch_provider_label = fs
+            .bundled_provider
+            .as_ref()
+            .filter(|bp| bp.id == fs.orchestrator_provider)
+            .map(|bp| bp.display_name.as_str())
+            .or_else(|| {
+                fs.providers
+                    .iter()
+                    .find(|pr| pr.id == fs.orchestrator_provider)
+                    .map(|pr| pr.display_name.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(fs.orchestrator_provider.as_str());
         // 1. Active orchestrator banner
         mcol = mcol.push(
             container(
@@ -202,7 +215,7 @@ pub(super) fn view_models_tab(app: &AppRuntime, p: Palette) -> Element<'_, Messa
                     column![
                         typo::eyebrow("当前默认编排模型", p),
                         typo::title(
-                            format!("{} · {}", fs.orchestrator_provider, fs.orchestrator_model),
+                            format!("{orch_provider_label} · {}", fs.orchestrator_model),
                             TitleLevel::H4,
                             p,
                         ),
@@ -229,6 +242,38 @@ pub(super) fn view_models_tab(app: &AppRuntime, p: Palette) -> Element<'_, Messa
             .width(Length::Fill)
             .style(move |_| super::modal_settings::settings_card(p, 14.0)),
         );
+        if let Some(bp) = &fs.bundled_provider {
+            let mut meta_parts = vec![bp.model.clone()];
+            if bp.context_window > 0 {
+                meta_parts.push(format!("上下文 {}", format_ctx_short(bp.context_window)));
+            }
+            if bp.max_output_tokens > 0 {
+                meta_parts.push(format!("最大输出 {}", format_ctx_short(bp.max_output_tokens)));
+            }
+            meta_parts.push("开箱即用 · 无需配置 API Key".to_owned());
+            mcol = mcol.push(
+                container(
+                    row![
+                        leaf_dot(7.5, brand),
+                        column![
+                            typo::title(bp.display_name.clone(), TitleLevel::H4, p),
+                            text(meta_parts.join(" · "))
+                                .size(11.5)
+                                .shaping(text::Shaping::Advanced)
+                                .color(ink3),
+                        ]
+                        .spacing(3),
+                        space::horizontal(),
+                        typo::status_pill("内置模型", TextTone::Success, p),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([10, 14]))
+                .width(Length::Fill)
+                .style(move |_| super::modal_settings::settings_card(p, 14.0)),
+            );
+        }
 
         // 2. Fixed official vendors: full 3x2 grid when browsing; sleek single-row bar when editing
         // so the expanded editor & model directory stay immediately visible without scrolling.

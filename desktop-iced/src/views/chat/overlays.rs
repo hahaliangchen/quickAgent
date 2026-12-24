@@ -128,7 +128,11 @@ pub fn view_model_picker_overlay<'a>(
         }
         let multi_provider = provider_order.len() > 1;
         for prov in provider_order {
-            if multi_provider {
+            let group_has_bundled = summary
+                .models
+                .iter()
+                .any(|m| m.provider_name == prov && m.provider_id.starts_with("builtin-"));
+            if multi_provider || group_has_bundled {
                 list_col = list_col.push(
                     container(
                         text(prov)

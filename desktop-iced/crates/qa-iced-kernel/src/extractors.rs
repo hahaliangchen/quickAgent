@@ -1075,9 +1075,23 @@ pub struct ProviderEntry {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
+pub struct BundledProviderInfo {
+    pub id: String,
+    pub display_name: String,
+    pub model: String,
+    pub preset_vendor: Option<String>,
+    pub default_effort: Option<String>,
+    pub reasoning_efforts: Vec<String>,
+    pub context_window: usize,
+    pub max_output_tokens: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
 pub struct FullSettingsData {
     pub revision: String,
     pub providers: Vec<ProviderEntry>,
+    pub bundled_provider: Option<BundledProviderInfo>,
     pub vendor_presets: Vec<VendorPresetInfo>,
     pub model_presets: HashMap<String, ModelPresetInfo>,
     pub orchestrator_provider: String,
@@ -1278,9 +1292,72 @@ pub fn parse_full_settings(raw: Value) -> FullSettingsData {
         }
     }
 
+    let bundled_provider = raw
+        .get("bundled_provider")
+        .and_then(|v| v.as_object())
+        .and_then(|bp| {
+            let id = bp
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let model = bp
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let display_name = bp
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            let reasoning_efforts = bp
+                .get("reasoning_efforts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(BundledProviderInfo {
+                id,
+                display_name,
+                model,
+                preset_vendor: bp
+                    .get("preset_vendor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                default_effort: bp
+                    .get("default_effort")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                reasoning_efforts,
+                context_window: bp
+                    .get("context_window")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+                max_output_tokens: bp
+                    .get("max_output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+            })
+        });
+
     FullSettingsData {
         revision: raw["revision"].as_str().unwrap_or("").to_owned(),
         providers,
+        bundled_provider,
         vendor_presets,
         model_presets,
         orchestrator_provider: raw["orchestrator_provider"].as_str().unwrap_or("").to_owned(),

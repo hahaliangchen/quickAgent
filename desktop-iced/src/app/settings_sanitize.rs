@@ -127,11 +127,12 @@ pub(super) fn sanitize_special_model_ref(
     let effective_m = if m.is_empty() { orch_model.trim() } else { m };
     let valid = !effective_p.is_empty()
         && !effective_m.is_empty()
-        && providers.iter().any(|prov| {
-            prov.id.trim() == effective_p
-                && is_agent_api_type(&prov.api_type)
-                && prov.models.iter().any(|item| item.trim() == effective_m)
-        });
+        && (effective_p.starts_with("builtin-")
+            || providers.iter().any(|prov| {
+                prov.id.trim() == effective_p
+                    && is_agent_api_type(&prov.api_type)
+                    && prov.models.iter().any(|item| item.trim() == effective_m)
+            }));
     if valid {
         (p.to_owned(), m.to_owned())
     } else {

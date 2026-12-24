@@ -121,6 +121,14 @@ pub(crate) fn supported_efforts_for_draft_model(
         return Vec::new();
     }
     if !pid.is_empty()
+        && let Some(bp) = fs.bundled_provider.as_ref()
+        && bp.id == pid
+        && bp.model == mid
+        && !bp.reasoning_efforts.is_empty()
+    {
+        return bp.reasoning_efforts.clone();
+    }
+    if !pid.is_empty()
         && let Some(prov) = fs.providers.iter().find(|p| p.id.trim() == pid)
         && let Some(cap) = prov.model_capabilities.get(mid)
         && !cap.reasoning_efforts.is_empty()

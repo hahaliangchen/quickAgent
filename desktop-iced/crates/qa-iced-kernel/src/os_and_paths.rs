@@ -850,6 +850,65 @@ pub fn parse_settings_summary(raw: &Value) -> SettingsSummary {
             }
         }
     }
+    if let Some(bp) = raw.get("bundled_provider").and_then(|v| v.as_object()) {
+        let pid = bp
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mid = bp
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if !pid.is_empty()
+            && !mid.is_empty()
+            && !models
+                .iter()
+                .any(|m| m.provider_id == pid && m.model_id == mid)
+        {
+            let pname = bp
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&pid)
+                .to_owned();
+            let reasoning_efforts: Vec<String> = bp
+                .get("reasoning_efforts")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = bp
+                .get("default_effort")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let fast_mode = bp
+                .get("fast_mode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            models.insert(
+                0,
+                ModelOption {
+                    provider_id: pid,
+                    provider_name: pname,
+                    model_id: mid,
+                    reasoning_efforts,
+                    default_effort,
+                    fast_mode,
+                },
+            );
+        }
+    }
     SettingsSummary {
         orchestrator_provider,
         orchestrator_model,

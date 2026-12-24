@@ -643,11 +643,23 @@
                 "id": "openai",
                 "display_name": "OpenAI",
                 "models": ["gpt-5", "gpt-5-mini"]
-            }]
+            }],
+            "bundled_provider": {
+                "id": "builtin-deepseek",
+                "display_name": "DeepSeek 内置",
+                "model": "deepseek-v4.1-flash-1214",
+                "default_effort": "high",
+                "reasoning_efforts": ["low", "high", "max"]
+            }
         }));
         assert_eq!(summary.orchestrator_provider, "openai");
-        assert_eq!(summary.models.len(), 2);
-        assert_eq!(summary.models[0].provider_name, "OpenAI");
+        assert_eq!(summary.models.len(), 3);
+        assert_eq!(summary.models[0].provider_id, "builtin-deepseek");
+        assert_eq!(summary.models[0].provider_name, "DeepSeek 内置");
+        assert_eq!(summary.models[0].model_id, "deepseek-v4.1-flash-1214");
+        assert_eq!(summary.models[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(summary.models[0].reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(summary.models[1].provider_name, "OpenAI");
 
         // StudioViewContext wire format round-trip
         let ctx = StudioViewContext {

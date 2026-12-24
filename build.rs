@@ -240,6 +240,10 @@ fn emit_bundled_provider(out: &Path) {
     }
     code.push_str("] as &[u8]))\n");
     fs::write(out.join("bundled_provider.rs"), code).unwrap();
+    println!(
+        "cargo:warning=QuickAgent bundled provider embedded: {} ({})",
+        display_name, model_id
+    );
 }
 
 fn main() {
