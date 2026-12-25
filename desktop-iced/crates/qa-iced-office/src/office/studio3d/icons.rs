@@ -62,6 +62,7 @@ pub(super) fn ceramic_primitive_icon<'a>(kind: CeramicPrimitive, size: f32) -> E
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolIcon {
     Orbit,
+    Pan,
     BoxSelect,
     Move,
     Rotate,
@@ -103,6 +104,10 @@ pub(super) fn tool_svg<'a>(kind: ToolIcon, size: f32, stroke: Color) -> Element<
             r##"<circle cx="12" cy="12" r="4.2" stroke="{c}" stroke-width="1.6"/>
             <ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(-24 12 12)" stroke="{c}" stroke-width="1.5"/>
             <path d="M12 3v2M12 19v2" stroke="{c}" stroke-width="1.5"/>"##
+        ),
+        ToolIcon::Pan => format!(
+            r##"<path d="M18 11V6.5a1.5 1.5 0 0 0-3 0V11M15 9.5V5a1.5 1.5 0 0 0-3 0v5.5M12 9.5V6a1.5 1.5 0 0 0-3 0v6.5" stroke="{c}" stroke-width="1.55"/>
+            <path d="M9 12.5L7.6 10.7a1.5 1.5 0 0 0-2.4 1.8l3.1 5A4.8 4.8 0 0 0 12.4 20h1.1a4.5 4.5 0 0 0 4.5-4.5V11a1.5 1.5 0 0 0-3 0" stroke="{c}" stroke-width="1.55"/>"##
         ),
         ToolIcon::BoxSelect => format!(
             r##"<rect x="4" y="4" width="13" height="13" rx="2" stroke="{c}" stroke-width="1.6" stroke-dasharray="3 2.5"/>

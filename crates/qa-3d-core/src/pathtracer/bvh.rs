@@ -382,8 +382,56 @@ impl TraceScene {
             let sample = sample_image_srgb(img, uv);
             albedo *= sample;
         }
-        (albedo, rough.clamp(0.04, 0.99), sheen.clamp(0.0, 1.0))
+        (albedo, rough.clamp(0.035, 0.99), sheen.clamp(0.0, 1.0))
     }
+
+    pub(super) fn eval_surface_maps(
+        &self,
+        mat: &PbrMaterial,
+        uv_in: Vec2,
+        world_pos: Vec3,
+    ) -> (Vec3, f32, f32, f32, Vec3, f32) {
+        let (albedo, mut rough, sheen) = self.eval_surface(mat, uv_in, world_pos);
+        let uv = Vec2::from_array(mat.transform_uv(uv_in.to_array()));
+        let mut metallic = mat.metallic;
+        if let Some(slot) = mat.metallic_roughness_tex
+            && let Some(img) = self.textures.get(slot as usize)
+        {
+            let mr = sample_image_linear(img, uv);
+            rough = (rough * mr.y).clamp(0.035, 0.99);
+            metallic = (metallic * mr.z).clamp(0.0, 1.0);
+        }
+        let mut ao = 1.0;
+        if let Some(slot) = mat.occlusion_tex
+            && let Some(img) = self.textures.get(slot as usize)
+        {
+            let occ = sample_image_linear(img, uv).x;
+            ao = (1.0 + mat.occlusion_strength.clamp(0.0, 1.0) * (occ - 1.0)).clamp(0.0, 1.0);
+        }
+        let mut emissive = Vec3::from_array(mat.emissive);
+        if let Some(slot) = mat.emissive_tex
+            && let Some(img) = self.textures.get(slot as usize)
+        {
+            emissive *= sample_image_srgb(img, uv);
+        }
+        (albedo, metallic, rough, sheen, emissive, ao)
+    }
+}
+
+fn sample_image_linear(img: &TextureImage, uv: Vec2) -> Vec3 {
+    if img.width == 0 || img.height == 0 || img.rgba.len() < (img.width * img.height * 4) as usize {
+        return Vec3::ONE;
+    }
+    let u = uv.x.rem_euclid(1.0);
+    let v = uv.y.rem_euclid(1.0);
+    let x = ((u * (img.width - 1) as f32).round() as u32).min(img.width - 1);
+    let y = ((v * (img.height - 1) as f32).round() as u32).min(img.height - 1);
+    let idx = ((y * img.width + x) * 4) as usize;
+    Vec3::new(
+        img.rgba[idx] as f32 / 255.0,
+        img.rgba[idx + 1] as f32 / 255.0,
+        img.rgba[idx + 2] as f32 / 255.0,
+    )
 }
 
 fn build_node(node_idx: usize, tris: &[Tri], indices: &mut [u32], nodes: &mut Vec<BvhNode>) {

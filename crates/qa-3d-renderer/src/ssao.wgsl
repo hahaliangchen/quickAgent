@@ -7,8 +7,8 @@ struct FrameUniforms {
     sky_top: vec4<f32>,
     sky_horizon: vec4<f32>,
     render_flags: vec4<f32>, // .x = target_is_srgb, .y = inv_w, .z = inv_h
-    light_pos_dir: array<vec4<f32>, 4>,
-    light_color_int: array<vec4<f32>, 4>,
+    light_pos_dir: array<vec4<f32>, 8>,
+    light_color_int: array<vec4<f32>, 8>,
     shadow_params: vec4<f32>, // light index + 1 (0 = disabled), texel size, depth span, texel / span
     inv_vp: mat4x4<f32>,
     env: vec4<f32>, // cos, sin, last mip (negative if absent), bounce strength
@@ -18,6 +18,7 @@ struct FrameUniforms {
     panel_normal: vec4<f32>,
     panel_emission: vec4<f32>,
     photo_flags: vec4<f32>,
+    catcher: vec4<f32>,
 };
 
 struct ObjectUniforms {
@@ -30,6 +31,7 @@ struct ObjectUniforms {
     surface_params: vec4<f32>,
     uv_xform: vec4<f32>,
     sheen_aniso: vec4<f32>,
+    coat_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -66,7 +68,12 @@ fn vs_gbuf(in: VertexIn, @builtin(instance_index) inst: u32) -> GbufVertOut {
     out.world_pos = wp.xyz;
     out.world_normal = wn;
     out.diffuse = obj.base_color.xyz * sqrt(max(0.0, 1.0-obj.pbr_params.x));
-    out.uv = in.uv * obj.pbr_params.w;
+    let c = in.uv - vec2<f32>(0.5);
+    let rot = vec2<f32>(
+        c.x * obj.uv_xform.z - c.y * obj.uv_xform.w,
+        c.x * obj.uv_xform.w + c.y * obj.uv_xform.z
+    ) + vec2<f32>(0.5);
+    out.uv = rot * obj.pbr_params.w + obj.uv_xform.xy;
     out.index = inst;
     return out;
 }
@@ -91,8 +98,16 @@ fn reflectance(in: GbufVertOut) -> vec4<f32> {
         rough *= mr.g;
     }
     var base = pow(max(obj.base_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-    if metal > 0.0 && (mask & 1u) != 0u {
-        base *= textureSampleGrad(surface_color, surface_sampler, uv, dx, dy).rgb;
+    if (mask & 1u) != 0u {
+        let sc = textureSampleGrad(surface_color, surface_sampler, uv, dx, dy);
+        if obj.map_params.w > 0.0 && obj.base_color.w * sc.a < obj.map_params.w {
+            discard;
+        }
+        if metal > 0.0 {
+            base *= sc.rgb;
+        }
+    } else if obj.map_params.w > 0.0 && obj.base_color.w < obj.map_params.w {
+        discard;
     }
     return vec4<f32>(mix(vec3<f32>(0.04), base, metal), rough);
 }

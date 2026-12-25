@@ -401,6 +401,18 @@ impl Studio3DState {
             v.to_bits().hash(&mut h);
         }
         self.scene.tone_mapping.as_u32().hash(&mut h);
+        self.scene.shadow_catcher.hash(&mut h);
+        for v in [
+            self.scene.fog_density,
+            self.scene.fog_color[0],
+            self.scene.fog_color[1],
+            self.scene.fog_color[2],
+            self.scene.vignette,
+            self.scene.bloom_strength,
+            self.scene.color_temp,
+        ] {
+            v.to_bits().hash(&mut h);
+        }
         self.scene.environment.as_ref().map(|e| e.id).hash(&mut h);
         self.scene.environment_yaw.to_bits().hash(&mut h);
         self.scene.bounce_strength.to_bits().hash(&mut h);
@@ -517,6 +529,7 @@ pub enum Studio3DMessage {
     LoadPreset(String),
     OrbitDelta { dx: f32, dy: f32 },
     PanDelta { dx: f32, dy: f32, height: f32 },
+    FlyCamera { forward: f32, right: f32, up: f32 },
     ZoomAt { lines: f32, norm_x: f32, norm_y: f32, aspect: f32 },
     FocusSelected(f32),
     InitialView,

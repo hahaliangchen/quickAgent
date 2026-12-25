@@ -40,6 +40,7 @@ struct FrameUniforms {
     irradiance: [[f32; 4]; 9],
     panel: crate::lighting::Panel,
     photo_flags: [f32; 4],
+    catcher: [f32; 4],
 }
 
 #[repr(C)]
@@ -54,6 +55,7 @@ struct ObjectUniforms {
     surface_params: [f32; 4],
     uv_xform: [f32; 4],
     sheen_aniso: [f32; 4],
+    coat_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -70,6 +72,8 @@ struct FxaaParams {
     prev_eye: [f32; 4],
     photo: [f32; 4],
     dof: [f32; 4],
+    atmo: [f32; 4],
+    fog_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -81,6 +85,7 @@ struct LineVertex {
 
 struct GpuMesh {
     vb: wgpu::Buffer,
+    tb: wgpu::Buffer,
     ib: wgpu::Buffer,
     index_count: u32,
 }
@@ -479,6 +484,15 @@ impl Studio3DPipeline {
                 },
             ],
         };
+        let tangent_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            }],
+        };
 
         let msaa_state = wgpu::MultisampleState {
             count: MSAA_SAMPLES,
@@ -661,7 +675,7 @@ impl Studio3DPipeline {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[mesh_vb_layout.clone()],
+                buffers: &[mesh_vb_layout.clone(), tangent_vb_layout.clone()],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -697,7 +711,7 @@ impl Studio3DPipeline {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[mesh_vb_layout],
+                buffers: &[mesh_vb_layout, tangent_vb_layout],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1396,6 +1410,18 @@ impl Studio3DPipeline {
                     contents: bytemuck::cast_slice(&node.mesh.vertices),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
+                let zero_tangents;
+                let tangent_slice: &[[f32; 4]] = if node.mesh.tangents.len() == node.mesh.vertices.len() {
+                    &node.mesh.tangents
+                } else {
+                    zero_tangents = vec![[0.0f32; 4]; node.mesh.vertices.len()];
+                    &zero_tangents
+                };
+                let tb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("qa_3d_tb"),
+                    contents: bytemuck::cast_slice(tangent_slice),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
                 let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("qa_3d_ib"),
                     contents: bytemuck::cast_slice(&node.mesh.indices),
@@ -1405,6 +1431,7 @@ impl Studio3DPipeline {
                     node.id,
                     GpuMesh {
                         vb,
+                        tb,
                         ib,
                         index_count: node.mesh.indices.len() as u32,
                     },
@@ -1430,12 +1457,14 @@ impl Studio3DPipeline {
             let normal_mat = model.inverse().transpose();
             let obj_index = obj_uniforms.len() as u32;
             let selected = if row.selected_root.is_some() { 1.0 } else { 0.0 };
-            let (material, map_params) = self.materials.bind(
+            let (material, mut map_params) = self.materials.bind(
                 device, queue, &self.tex_bind_group_layout, &self.albedo_sampler,
                 &scene.textures, &node.material,
             );
+            map_params[3] = node.material.alpha_cutoff.clamp(0.0, 0.99);
             let (uv_sin, uv_cos) = node.material.uv_rotation_deg.to_radians().sin_cos();
-            let transparent = node.material.transmission > 0.01 || node.material.base_color[3] < 0.995;
+            let transparent = node.material.alpha_cutoff <= 0.0
+                && (node.material.transmission > 0.01 || node.material.base_color[3] < 0.995);
             let clear_glass = node.material.transmission > 0.55;
             let world_center = model.transform_point3(node.mesh.aabb.center());
             let camera_dist_sq = world_center.distance_squared(eye);
@@ -1473,6 +1502,12 @@ impl Studio3DPipeline {
                     node.material.sheen_tint[1],
                     node.material.sheen_tint[2],
                     node.material.anisotropy_rotation_deg.to_radians(),
+                ],
+                coat_params: [
+                    node.material.clearcoat.clamp(0.0, 1.0),
+                    node.material.clearcoat_roughness.clamp(0.02, 1.0),
+                    0.0,
+                    0.0,
                 ],
             });
             self.draws.push(PreparedDraw {
@@ -1614,8 +1649,17 @@ impl Studio3DPipeline {
                 if scene.transparent_background { 1.0 } else { 0.0 },
                 2.0_f32.powf(scene.exposure_ev.clamp(-6.0, 6.0)),
                 scene.tone_mapping.as_u32() as f32,
-                0.0,
+                if scene.shadow_catcher && !scene.transparent_background { 1.0 } else { 0.0 },
             ],
+            catcher: {
+                let b = scene.scene_aabb();
+                if b.is_valid() {
+                    let radius = (b.max - b.min).length() * 0.55;
+                    [b.min.y - 0.002, radius.max(0.5), 0.0, 0.0]
+                } else {
+                    [0.0, 2.0, 0.0, 0.0]
+                }
+            },
         };
         if self.panel_shadows {
             let shadow_frame = FrameUniforms { light_view_proj: panel.vp, ..frame_u };
@@ -1653,6 +1697,13 @@ impl Studio3DPipeline {
                 if scene.shading == ShadingMode::Rendered { 1.0 } else { 0.0 },
             ],
             dof: [scene.camera.focus_distance.max(0.05), dof_coc_scale, 14.0, 0.0],
+            atmo: [
+                scene.fog_density.clamp(0.0, 2.0),
+                scene.vignette.clamp(0.0, 1.0),
+                scene.bloom_strength.clamp(0.0, 4.0),
+                scene.color_temp.clamp(-1.0, 1.0),
+            ],
+            fog_color: [scene.fog_color[0], scene.fog_color[1], scene.fog_color[2], 0.0],
         };
         queue.write_buffer(&self.fxaa_buf, 0, bytemuck::bytes_of(&fxaa_u));
 
@@ -1873,6 +1924,7 @@ impl Studio3DPipeline {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
                     rpass.set_bind_group(1, &draw.material, &[]);
                     rpass.set_vertex_buffer(0, m.vb.slice(..));
+                    rpass.set_vertex_buffer(1, m.tb.slice(..));
                     rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
                 }
@@ -1885,6 +1937,7 @@ impl Studio3DPipeline {
                     if let Some(m) = self.meshes.get(&draw.node_id) {
                         rpass.set_bind_group(1, &draw.material, &[]);
                         rpass.set_vertex_buffer(0, m.vb.slice(..));
+                        rpass.set_vertex_buffer(1, m.tb.slice(..));
                         rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
                     }

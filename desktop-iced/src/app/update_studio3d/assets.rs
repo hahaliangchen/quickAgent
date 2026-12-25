@@ -156,6 +156,8 @@ fn merge_asset_into_scene(
                 min: qa_3d_core::Vec3::ZERO,
                 max: qa_3d_core::Vec3::ZERO,
             },
+            tangents: Vec::new(),
+            uv1: Vec::new(),
         },
     );
     if let Some(root_node) = target.nodes.iter_mut().find(|n| n.id == root_id) {

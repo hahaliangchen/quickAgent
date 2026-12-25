@@ -420,6 +420,212 @@ impl Studio3DState {
                 }).collect());
                 Ok(result)
             }
+            "studio3d__import_asset" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Req {
+                    path: String,
+                    expected_revision: Option<u64>,
+                    #[serde(default = "default_true_flag")]
+                    auto_frame: bool,
+                }
+                fn default_true_flag() -> bool {
+                    true
+                }
+                let req: Req = serde_json::from_value(args)?;
+                if let Some(rev) = req.expected_revision {
+                    ensure!(
+                        rev == self.edit_revision,
+                        "scene changed (expected {rev}, current {})",
+                        self.edit_revision
+                    );
+                }
+                let p = std::path::Path::new(req.path.trim());
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let (items, textures) = if ext == "glb" {
+                    qa_3d_core::import_glb_scene_assets(p)?
+                } else if ext == "obj" {
+                    (qa_3d_core::import_obj_meshes(p)?, Vec::new())
+                } else {
+                    anyhow::bail!("unsupported 3D asset extension .{ext} (expected .glb or .obj)");
+                };
+                self.push_undo();
+                let tex_base = self.scene.textures.len();
+                let tex_count = textures.len();
+                self.scene.textures.extend(textures);
+                let mut ids = Vec::with_capacity(items.len());
+                let mut name_map = std::collections::HashMap::new();
+                let mut bounds = qa_3d_core::Aabb3::empty();
+                for (label, mesh, mut mat) in items {
+                    mat.relocate_textures(tex_base, tex_count);
+                    bounds.merge(&mesh.aabb);
+                    let id = self.scene.add_node(
+                        label.clone(),
+                        "导入资产",
+                        qa_3d_core::Transform3D::default(),
+                        mat,
+                        mesh,
+                    );
+                    name_map.entry(label).or_insert(id);
+                    ids.push(id);
+                }
+                let anim_kfs = if ext == "glb" {
+                    qa_3d_core::io_glb::import_glb_animations(p, &mut self.scene, &name_map, 30.0)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(&last) = ids.last() {
+                    self.scene.select_one(Some(last));
+                }
+                if req.auto_frame && bounds.is_valid() {
+                    let aspect = self.viewport_aspect;
+                    self.navigation_camera().frame_bounds(bounds, aspect);
+                }
+                self.notice = Some(format!(
+                    "AI 已导入 {} 个网格（{} 张贴图，{} 个动画关键帧）",
+                    ids.len(),
+                    tex_count,
+                    anim_kfs
+                ));
+                self.error = None;
+                let mut out = self.status();
+                out["imported_ids"] = json!(ids);
+                out["textures_loaded"] = json!(tex_count);
+                out["animation_keyframes"] = json!(anim_kfs);
+                out["bounds"] = json!(bounds.is_valid().then_some(bounds));
+                Ok(out)
+            }
+            "studio3d__set_environment" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Req {
+                    path: Option<String>,
+                    preset: Option<String>,
+                    yaw_deg: Option<f32>,
+                    ambient_intensity: Option<f32>,
+                    expected_revision: Option<u64>,
+                }
+                let req: Req = serde_json::from_value(args)?;
+                if let Some(rev) = req.expected_revision {
+                    ensure!(
+                        rev == self.edit_revision,
+                        "scene changed (expected {rev}, current {})",
+                        self.edit_revision
+                    );
+                }
+                let env_name = if let Some(ref p) = req.path {
+                    let env = qa_3d_core::Environment::load(std::path::Path::new(p.trim()))?;
+                    let n = env.name.clone();
+                    self.push_undo();
+                    self.scene.environment = Some(std::sync::Arc::new(env));
+                    n
+                } else if let Some(ref preset) = req.preset {
+                    let key = preset.trim().to_ascii_lowercase();
+                    self.push_undo();
+                    if key == "none" || key == "clear" || key == "default" {
+                        self.scene.environment = None;
+                        "none".to_owned()
+                    } else {
+                        let env = qa_3d_core::Environment::preset(&key)
+                            .with_context(|| format!("unknown environment preset: {preset}"))??;
+                        let n = env.name.clone();
+                        self.scene.environment = Some(std::sync::Arc::new(env));
+                        n
+                    }
+                } else {
+                    self.push_undo();
+                    self.scene
+                        .environment
+                        .as_ref()
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| "none".to_owned())
+                };
+                if let Some(yaw) = req.yaw_deg {
+                    ensure!(yaw.is_finite(), "yaw_deg must be finite");
+                    self.scene.environment_yaw = yaw.rem_euclid(360.0);
+                }
+                if let Some(amb) = req.ambient_intensity {
+                    ensure!(amb.is_finite(), "ambient_intensity must be finite");
+                    self.scene.ambient_intensity = amb.clamp(0.0, 3.0);
+                }
+                self.scene.bump_revision();
+                self.notice = Some(format!("AI 已切换环境光：{env_name}"));
+                self.error = None;
+                let mut out = self.status();
+                out["environment"] = json!(env_name);
+                out["environment_yaw"] = json!(self.scene.environment_yaw);
+                out["ambient_intensity"] = json!(self.scene.ambient_intensity);
+                Ok(out)
+            }
+            "studio3d__set_texture_map" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Req {
+                    channel: qa_3d_core::TextureChannel,
+                    path: Option<String>,
+                    #[serde(default)]
+                    from_height: bool,
+                    #[serde(default = "default_bump_strength_val")]
+                    bump_strength: f32,
+                    #[serde(default)]
+                    clear: bool,
+                    expected_revision: Option<u64>,
+                }
+                fn default_bump_strength_val() -> f32 {
+                    2.5
+                }
+                let req: Req = serde_json::from_value(args)?;
+                if let Some(rev) = req.expected_revision {
+                    ensure!(
+                        rev == self.edit_revision,
+                        "scene changed (expected {rev}, current {})",
+                        self.edit_revision
+                    );
+                }
+                let cmd = if req.clear || req.path.is_none() {
+                    Edit::ClearTextureMap {
+                        channel: req.channel,
+                    }
+                } else {
+                    Edit::SetTextureMap {
+                        channel: req.channel,
+                        path: req.path.unwrap(),
+                        from_height: req.from_height,
+                        bump_strength: req.bump_strength,
+                    }
+                };
+                self.edit(&[cmd])?;
+                let mut out = self.status();
+                out["channel"] = json!(req.channel);
+                Ok(out)
+            }
+            "studio3d__export_uv_template" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Req {
+                    path: String,
+                    #[serde(default = "default_uv_size")]
+                    size: u32,
+                }
+                fn default_uv_size() -> u32 {
+                    1024
+                }
+                let req: Req = serde_json::from_value(args)?;
+                let saved = self
+                    .scene
+                    .export_uv_template_png(std::path::Path::new(req.path.trim()), req.size)?;
+                self.notice = Some(format!("已导出 UV 模板：{saved}"));
+                Ok(json!({
+                    "revision": self.edit_revision,
+                    "saved_path": saved,
+                    "size": req.size.clamp(256, 4096),
+                }))
+            }
             "studio3d__edit" => {
                 ensure!(
                     !self.dragging() && self.modifier_input.is_none(),

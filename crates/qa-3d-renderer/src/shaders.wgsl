@@ -19,7 +19,8 @@ struct FrameUniforms {
     panel_center: vec4<f32>,
     panel_normal: vec4<f32>,
     panel_emission: vec4<f32>,
-    photo_flags: vec4<f32>, // .x = transparent_bg, .y = exposure_mul, .z = tone_mapping, .w = reserved
+    photo_flags: vec4<f32>, // .x = transparent_bg, .y = exposure_mul, .z = tone_mapping, .w = shadow_catcher_enabled
+    catcher: vec4<f32>,     // .x = ground_y, .y = scene_radius, .zw = reserved
 };
 
 struct ObjectUniforms {
@@ -28,10 +29,11 @@ struct ObjectUniforms {
     base_color: vec4<f32>,
     pbr_params: vec4<f32>,      // .x = metallic, .y = roughness, .z = tex_id, .w = uv_scale
     emissive_sel: vec4<f32>,    // .xyz = emissive, .w = selected (0.0 or 1.0)
-    map_params: vec4<f32>,      // normal scale (0 if absent), AO strength, presence bits, reserved
+    map_params: vec4<f32>,      // normal scale (0 if absent), AO strength, presence bits, alpha_cutoff
     surface_params: vec4<f32>,  // .x = transmission, .y = ior, .z = anisotropy, .w = sheen
     uv_xform: vec4<f32>,        // .xy = uv_offset, .z = cos(rot), .w = sin(rot)
     sheen_aniso: vec4<f32>,     // .xyz = sheen_tint, .w = aniso_rot_rad
+    coat_params: vec4<f32>,     // .x = clearcoat, .y = clearcoat_roughness, .zw = reserved
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -91,12 +93,21 @@ fn pack_radiance(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 // The sky, wireframe and editor overlays are specified in display sRGB.
-// Invert the composite's fitted ACES curve for these colors only.
+// Match the active tone-mapping curve (0=ACES, 1=AgX, 2=PBR Neutral).
 fn display_to_scene(srgb: vec3<f32>) -> vec3<f32> {
     let y = srgb_to_linear(srgb);
-    let a = 2.51 - 2.43 * y;
-    let b = 0.03 - 0.59 * y;
-    return pack_radiance((sqrt(b * b + 0.56 * a * y) - b) / (2.0 * a));
+    let tm = u32(frame.photo_flags.z + 0.5);
+    let exp_mul = max(frame.photo_flags.y, 1e-4);
+    var lin = y;
+    if tm == 0u {
+        let a = 2.51 - 2.43 * y;
+        let b = 0.03 - 0.59 * y;
+        lin = (sqrt(max(b * b + 0.56 * a * y, vec3<f32>(0.0))) - b) / max(2.0 * a, vec3<f32>(1e-4));
+    } else if tm == 2u {
+        // Approximate inverse of Khronos PBR Neutral for display colors below shoulder
+        lin = y + vec3<f32>(0.04) * smoothstep(vec3<f32>(0.0), vec3<f32>(0.12), y);
+    }
+    return pack_radiance(max(lin / exp_mul, vec3<f32>(0.0)));
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -136,16 +147,54 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     if mode == 0u {
         return vec4<f32>(display_to_scene(vec3<f32>(0.11, 0.13, 0.16)), 1.0);
     }
+    let ndc = in.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let a = frame.inv_vp * vec4<f32>(ndc, 0.0, 1.0);
+    let b = frame.inv_vp * vec4<f32>(ndc, 1.0, 1.0);
+    let ray_o = a.xyz / a.w;
+    let ray_d = normalize(b.xyz / b.w - ray_o);
+    var bg_col: vec3<f32>;
     if frame.env.z >= 0.0 && mode == 3u {
-        let ndc = in.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
-        let a = frame.inv_vp * vec4<f32>(ndc, 0.0, 1.0);
-        let b = frame.inv_vp * vec4<f32>(ndc, 1.0, 1.0);
-        let ray = normalize(b.xyz / b.w - a.xyz / a.w);
-        return vec4<f32>(pack_radiance(hdr(ray, 0.0) * frame.sky_top.w), 1.0);
+        let bg_scale = select(max(frame.sky_top.w, 0.85), 0.0, frame.sky_top.w <= 0.001);
+        bg_col = pack_radiance(hdr(ray_d, 0.08) * bg_scale);
+    } else {
+        let t = clamp(1.0 - in.uv.y, 0.0, 1.0);
+        let col = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, pow(t, 0.85));
+        bg_col = display_to_scene(col);
     }
-    let t = clamp(1.0 - in.uv.y, 0.0, 1.0);
-    let col = mix(frame.sky_horizon.xyz, frame.sky_top.xyz, pow(t, 0.85));
-    return vec4<f32>(display_to_scene(col), 1.0);
+    // Optional infinite studio shadow-catcher ground plane beneath scene bounds.
+    if frame.photo_flags.w > 0.5 && mode != 0u && ray_d.y < -0.001 {
+        let t_hit = (frame.catcher.x - ray_o.y) / ray_d.y;
+        if t_hit > 0.0 && t_hit < 60.0 {
+            let gp = ray_o + ray_d * t_hit;
+            let rad = max(frame.catcher.y * 3.8, 2.5);
+            let dist_xz = length(gp.xz);
+            let fade = 1.0 - smoothstep(rad * 0.35, rad, dist_xz);
+            if fade > 0.002 {
+                var vis = 1.0;
+                if frame.shadow_params.x > 0.5 {
+                    let s_idx = u32(frame.shadow_params.x - 0.5);
+                    if s_idx < 8u {
+                        let l_d = normalize(frame.light_pos_dir[s_idx].xyz);
+                        let s_ndc = (frame.light_view_proj * vec4<f32>(gp, 1.0)).xyz;
+                        let s_uv = s_ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+                        let edge_uv = min(min(s_uv.x, 1.0 - s_uv.x), min(s_uv.y, 1.0 - s_uv.y));
+                        let edge_z = min(s_ndc.z, 1.0 - s_ndc.z);
+                        let shadow_fade = smoothstep(0.0, 0.08, edge_uv) * smoothstep(0.0, 0.05, edge_z);
+                        if shadow_fade > 0.002 {
+                            let raw_vis = sample_shadow_pcf(gp, vec3<f32>(0.0, 1.0, 0.0), l_d);
+                            vis = mix(1.0, raw_vis, shadow_fade);
+                        }
+                    }
+                }
+                let base_lin = bg_col / max(1.0 - 6.0 * max(max(bg_col.r, bg_col.g), bg_col.b), 0.001);
+                let contact = exp(-dist_xz * dist_xz / max(frame.catcher.y * frame.catcher.y * 0.85, 0.25)) * 0.22;
+                let shadow_mul = mix(0.42, 1.0, vis) * (1.0 - contact * 0.65);
+                let floored = base_lin * mix(1.0, shadow_mul, fade);
+                return vec4<f32>(pack_radiance(floored), 1.0);
+            }
+        }
+    }
+    return vec4<f32>(bg_col, 1.0);
 }
 
 // ── 2. Shadow Map Depth Pass ─────────────────────────────────────────────────
@@ -165,25 +214,36 @@ fn vs_shadow(in: VertexIn, @builtin(instance_index) inst: u32) -> @builtin(posit
 
 // ── 3. Main 4× MSAA Modern PBR Pass ──────────────────────────────────────────
 
+struct MainVertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+};
+
 struct MainOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) @interpolate(perspective, centroid) world_normal: vec3<f32>,
     @location(2) @interpolate(perspective, centroid) uv: vec2<f32>,
     @location(3) @interpolate(flat) obj_idx: u32,
+    @location(4) @interpolate(perspective, centroid) world_tangent: vec4<f32>,
 };
 
 @vertex
-fn vs_main(in: VertexIn, @builtin(instance_index) inst: u32) -> MainOut {
+fn vs_main(in: MainVertexIn, @builtin(instance_index) inst: u32) -> MainOut {
     let obj = objects[inst];
     let wp = obj.model * vec4<f32>(in.pos, 1.0);
     let wn = normalize((obj.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
+    let wt_raw = (obj.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz;
+    let wt = select(vec3<f32>(0.0), normalize(wt_raw), dot(wt_raw, wt_raw) > 1e-8 && dot(in.tangent.xyz, in.tangent.xyz) > 0.25);
     var out: MainOut;
     out.clip_pos = frame.view_proj * wp;
     out.world_pos = wp.xyz;
     out.world_normal = wn;
     out.uv = in.uv;
     out.obj_idx = inst;
+    out.world_tangent = vec4<f32>(wt, in.tangent.w);
     return out;
 }
 
@@ -467,34 +527,60 @@ fn perturb_normal_from_height(n: vec3<f32>, world_pos: vec3<f32>, height: f32, s
     return normalize(n - clamped_grad);
 }
 
-// Analytic studio environment
+// Analytic multi-panel studio environment for crisp metallic/glass reflections
+// even when no external HDRI panorama has been loaded.
+fn studio_softbox(d: vec3<f32>, center: vec3<f32>, size: f32, sharpness: f32) -> f32 {
+    let cd = dot(d, normalize(center));
+    let ang = acos(clamp(cd, -1.0, 1.0));
+    return pow(1.0 - smoothstep(size * 0.45, size, ang), sharpness);
+}
+
 fn sample_room_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let d = normalize(dir);
     let sky_l = srgb_to_linear(frame.sky_top.xyz);
-    let wall_l = srgb_to_linear(vec3<f32>(0.86, 0.86, 0.84));
-    let floor_l = srgb_to_linear(vec3<f32>(0.24, 0.23, 0.22));
+    let wall_l = srgb_to_linear(vec3<f32>(0.78, 0.80, 0.84));
+    let floor_l = srgb_to_linear(vec3<f32>(0.18, 0.17, 0.16));
 
+    // Base vertical studio gradient (grounded dark floor -> neutral cyclorama -> sky dome)
+    var env = mix(floor_l, wall_l * 0.72, smoothstep(-0.42, 0.08, d.y));
+    env = mix(env, sky_l * 0.95, smoothstep(0.08, 0.82, d.y));
 
-    // Base vertical studio gradient (floor -> wall -> ceiling)
-    var env = mix(floor_l, wall_l, smoothstep(-0.35, 0.15, d.y));
-    env = mix(env, sky_l * 1.15, smoothstep(0.15, 0.78, d.y));
+    let sharp = mix(2.4, 0.75, roughness);
+    let energy = mix(1.0, 0.38, roughness);
+    let pad = roughness * 0.55;
 
-    // Tall sunlit frosted window panel on the -X side (bright HDR area reflection!)
-    let win_sharp = mix(8.0, 1.4, roughness);
-    let win_x = (1.0 - smoothstep(-0.78, -0.15, d.x));
-    let win_y = smoothstep(-0.25, 0.15, d.y) * (1.0 - smoothstep(0.35, 0.95, d.y));
-    let win_z = 1.0 - smoothstep(0.15, 0.95, abs(d.z));
-    let win_mask = pow(clamp(win_x * win_y * win_z, 0.0, 1.0), 1.0 / max(roughness * 2.2 + 0.55, 0.55));
-    // Subtle dark window mullion reflection strips on crisp chrome
-    let mullion_ref = 1.0 - (1.0 - roughness) * 0.45 * exp(-pow(abs(d.z + 0.18) * win_sharp, 2.0));
-    env += vec3<f32>(2.4, 2.34, 2.18) * win_mask * mullion_ref * mix(1.0, 0.55, roughness);
+    // 1) Key warm-white tall softbox window (left-front)
+    let key_box = studio_softbox(d, vec3<f32>(-0.72, 0.38, 0.58), 0.58 + pad, sharp);
+    env += vec3<f32>(2.9, 2.75, 2.50) * key_box * energy;
 
+    // 2) Cool-white fill softbox (right-front) for balanced visor/chrome highlights
+    let fill_box = studio_softbox(d, vec3<f32>(0.78, 0.28, 0.54), 0.50 + pad, sharp);
+    env += vec3<f32>(1.85, 2.05, 2.40) * fill_box * energy;
 
-    // Overhead soft studio fill panel
-    let top_panel = pow(max(d.y, 0.0), mix(12.0, 2.0, roughness));
-    env += vec3<f32>(0.55, 0.58, 0.62) * top_panel * mix(0.85, 0.35, roughness);
+    // 3) Overhead strip softbox (gives helmets/cars/spheres an unmistakable studio crown line)
+    let top_strip = pow(max(d.y, 0.0), mix(10.0, 1.8, roughness))
+        * (1.0 - smoothstep(0.28 + pad * 0.5, 0.75 + pad, abs(d.z)));
+    env += vec3<f32>(1.65, 1.72, 1.82) * top_strip * mix(1.0, 0.45, roughness);
+
+    // 4) Rear-right warm rim light strip to carve dark silhouettes
+    let rim_box = studio_softbox(d, vec3<f32>(0.42, 0.45, -0.78), 0.52 + pad, sharp);
+    env += vec3<f32>(1.55, 1.48, 1.38) * rim_box * energy;
+
+    // 5) Subtle dark studio horizon band so low-roughness chrome reads with real contrast
+    let band = exp(-pow(abs(d.y + 0.04) * mix(9.0, 2.5, roughness), 2.0));
+    env *= mix(1.0, 0.62, band * (1.0 - roughness * 0.7));
 
     return env;
+}
+
+// Karis / Lazarov analytical Split-Sum BRDF approximation (zero LUT texture cost).
+fn env_brdf_approx(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
 }
 
 // Directional contact hardening. Use a fixed light-space kernel, not a
@@ -642,19 +728,36 @@ fn geometry_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
 
 // Invert the UV Jacobian up to a positive scale. Keep both signs for mirrored
 // islands; a collapsed UV chart or a cancelling filtered normal is neutral.
-fn mapped_normal(n: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3<f32> {
-    let px = dpdx(pos);
-    let py = dpdy(pos);
+fn mapped_normal(n: vec3<f32>, raw_t: vec4<f32>, pos: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec3<f32> {
+    if scale == 0.0 {
+        return n;
+    }
+    var t: vec3<f32>;
+    var b: vec3<f32>;
     let ux = dpdx(uv);
     let uy = dpdy(uv);
+    if dot(raw_t.xyz, raw_t.xyz) > 0.25 {
+        let orth = raw_t.xyz - n * dot(n, raw_t.xyz);
+        if dot(orth, orth) > 1e-8 {
+            t = normalize(orth);
+            let handed = select(1.0, -1.0, raw_t.w < 0.0);
+            b = cross(n, t) * handed;
+            let m = textureSampleGrad(normal_tex, albedo_sampler, uv, ux, uy).rgb * 2.0 - 1.0;
+            let perturbed = (t * m.x + b * m.y) * scale + n * m.z;
+            if dot(perturbed, perturbed) < 1e-8 { return n; }
+            return normalize(perturbed);
+        }
+    }
+    let px = dpdx(pos);
+    let py = dpdy(pos);
     let det = ux.x * uy.y - uy.x * ux.y;
-    if scale == 0.0 || abs(det) <= 1e-6 * length(ux) * length(uy) { return n; }
+    if abs(det) <= 1e-6 * length(ux) * length(uy) { return n; }
     let du = (px * uy.y - py * ux.y) * sign(det);
     let dv = (py * ux.x - px * uy.x) * sign(det);
     let tangent = du - n * dot(n, du);
     if dot(tangent, tangent) < 1e-30 { return n; }
-    let t = normalize(tangent);
-    let b = cross(n, t) * sign(dot(cross(n, t), dv));
+    t = normalize(tangent);
+    b = cross(n, t) * sign(dot(cross(n, t), dv));
     let m = textureSampleGrad(normal_tex, albedo_sampler, uv, ux, uy).rgb * 2.0 - 1.0;
     let perturbed = (t * m.x + b * m.y) * scale + n * m.z;
     if dot(perturbed, perturbed) < 1e-8 { return n; }
@@ -695,6 +798,11 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     if (maps & 1u) != 0u {
         tex_sample = textureSampleGrad(albedo_tex, albedo_sampler, uv, ux, uy);
     }
+    if obj.map_params.w > 0.0 && mode != 0u {
+        if obj.base_color.w * tex_sample.a < obj.map_params.w {
+            discard;
+        }
+    }
     if (maps & 4u) != 0u {
         mr = textureSampleGrad(metallic_roughness_tex, albedo_sampler, uv, ux, uy);
     }
@@ -705,8 +813,8 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     if (maps & 16u) != 0u {
         emission = textureSampleGrad(emissive_tex, albedo_sampler, uv, ux, uy).rgb;
     }
-    let emissive = obj.emissive_sel.xyz * select(emission, vec3<f32>(1.0), mode == 1u);
-    let mapped_n = mapped_normal(geom_n, in.world_pos, uv, obj.map_params.x);
+    let emissive = select(obj.emissive_sel.xyz * emission, vec3<f32>(0.0), mode == 1u);
+    let mapped_n = mapped_normal(geom_n, in.world_tangent, in.world_pos, uv, obj.map_params.x);
     let base_rgb = obj.base_color.xyz;
     let tex_id = u32(obj.pbr_params.z + 0.5);
     let surf = eval_procedural_surface(tex_id, base_rgb, uv, in.world_pos, 1.0);
@@ -737,8 +845,8 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     let dndy = dpdy(n);
     let geom_var = clamp(dot(dndx, dndx) + dot(dndy, dndy), 0.0, 0.22);
     let metallic = select(obj.pbr_params.x * mr.b, 0.0, mode == 1u);
-    let base_rough = select(clamp(obj.pbr_params.y * mr.g + surf.roughness_delta, 0.06, 0.98), 0.62, mode == 1u);
-    let roughness = clamp(sqrt(base_rough * base_rough + geom_var * 0.30), 0.06, 0.99);
+    let base_rough = select(clamp(obj.pbr_params.y * mr.g + surf.roughness_delta, 0.035, 0.98), 0.62, mode == 1u);
+    let roughness = clamp(sqrt(base_rough * base_rough + geom_var * 0.25), 0.035, 0.99);
     let transmission = select(clamp(obj.surface_params.x, 0.0, 1.0), 0.0, mode == 1u);
     let ior = clamp(obj.surface_params.y, 1.0, 2.5);
     let aniso = select(clamp(obj.surface_params.z, -1.0, 1.0), 0.0, mode == 1u);
@@ -810,19 +918,31 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         let fresnel = f0 + (1.0 - f0) * pow(1.0 - hdotv, 5.0);
         let spec = (ndf * g * fresnel) / max(4.0 * ndotv * ndotl, 0.001);
         let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * (1.0 - transmission);
-        // Micro-shadowing from SSAO softly attenuates direct light inside tight crevices
-        let micro_shadow = mix(0.65, 1.0, ssao);
+        // Gentle micro-shadowing from SSAO without dirtying sunlit areas
+        let micro_shadow = mix(0.84, 1.0, ssao);
         var direct_sheen = vec3<f32>(0.0);
         if total_sheen > 0.01 {
             let charlie = distribution_charlie(ndoth, max(roughness, 0.25));
             direct_sheen = sheen_tint_lin * charlie * total_sheen * 0.22;
         }
-        lo += (kd * albedo / 3.14159265 + spec + direct_sheen) * radiance * ndotl * micro_shadow;
+        let cc_k = select(clamp(obj.coat_params.x, 0.0, 1.0), 0.0, mode == 1u);
+        var cc_spec = 0.0;
+        var base_atten = 1.0;
+        if cc_k > 0.01 {
+            let cc_r = clamp(obj.coat_params.y, 0.025, 1.0);
+            let cc_ndf = distribution_ggx(ndoth, cc_r);
+            let cc_g = geometry_smith(ndotv, ndotl, cc_r);
+            let cc_f = 0.04 + 0.96 * pow(1.0 - hdotv, 5.0);
+            cc_spec = cc_k * (cc_ndf * cc_g * cc_f) / max(4.0 * ndotv * ndotl, 0.001);
+            base_atten = 1.0 - cc_k * cc_f;
+        }
+        lo += ((kd * albedo / 3.14159265 + spec + direct_sheen) * base_atten + vec3<f32>(cc_spec)) * radiance * ndotl * micro_shadow;
     }
 
-    // Physical Indoor Studio Window IBL (Diffuse Irradiance + Glossy Specular Reflection)
+    // Physical Split-Sum IBL (Diffuse Irradiance + Energy-Conserving GGX Specular)
     let refl_dir = reflect(-v, n);
     let fresnel_ibl = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+    let spec_brdf = env_brdf_approx(f0, roughness, ndotv);
     let kd_ibl = (vec3<f32>(1.0) - fresnel_ibl) * (1.0 - metallic) * (1.0 - transmission);
 
     var irr_env: vec3<f32>;
@@ -834,11 +954,14 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         irr_env = sample_room_ibl(n, 0.92);
         spec_env = sample_room_ibl(refl_dir, roughness);
     }
-    // Specular occlusion (Lagarde formula) prevents glossy corners from glowing unrealistically
-    let spec_ao = clamp(pow(ndotv + ssao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ssao, 0.0, 1.0);
+    // Separate diffuse and specular occlusion to prevent squared dark crevices while
+    // respecting full occlusion (material_ao == 0 => zero indirect radiance).
+    let diff_ao = ssao * material_ao;
+    let combined_ao = min(ssao, material_ao);
+    let spec_ao = clamp(pow(ndotv + combined_ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + combined_ao, 0.0, 1.0);
 
     // Physical grazing sheen for fabrics, mesh backrest, velvet & carpet
-    let sheen_col = sheen_tint_lin * pow(1.0 - ndotv, 3.2) * total_sheen * ssao * 0.48;
+    let sheen_col = sheen_tint_lin * pow(1.0 - ndotv, 3.2) * total_sheen * combined_ao * 0.48;
 
     // Glass refraction & Beer-Lambert optical tinting when transmission > 0
     var glass_refr = vec3<f32>(0.0);
@@ -857,12 +980,22 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         glass_refr = refr_env * albedo * transmission * (1.0 - fresnel_ibl.x) * 0.30;
     }
 
-    // Both the fallback studio and the imported panorama are fully
-    // controlled by ambient intensity, including reflections and fabric sheen.
-    let ibl_diffuse = kd_ibl * albedo * irr_env * ssao * 1.18;
-    let ibl_spec = fresnel_ibl * spec_env * spec_ao * mix(0.95, 0.25, roughness);
-    let indirect = (ibl_diffuse + ibl_spec + sheen_col + glass_refr) * max(frame.sky_top.w, 0.0);
-    var color = indirect * material_ao + lo + emissive;
+    // Both the fallback studio and the imported panorama are scaled by ambient_intensity.
+    // Split-Sum env_brdf_approx preserves metallic brightness and grazing Fresnel energy.
+    let ibl_diffuse = kd_ibl * albedo * irr_env * diff_ao * 1.12;
+    let ibl_spec = spec_brdf * spec_env * spec_ao;
+    let cc_ibl_k = select(clamp(obj.coat_params.x, 0.0, 1.0), 0.0, mode == 1u);
+    var cc_ibl = vec3<f32>(0.0);
+    var ibl_atten = 1.0;
+    if cc_ibl_k > 0.01 {
+        let cc_r = clamp(obj.coat_params.y, 0.025, 1.0);
+        let cc_env = select(sample_room_ibl(refl_dir, cc_r), hdr(refl_dir, cc_r), frame.env.z >= 0.0);
+        let cc_brdf = env_brdf_approx(vec3<f32>(0.04), cc_r, ndotv);
+        cc_ibl = cc_brdf * cc_env * cc_ibl_k * spec_ao;
+        ibl_atten = 1.0 - cc_ibl_k * (0.04 + 0.96 * pow(1.0 - ndotv, 5.0));
+    }
+    let indirect = ((ibl_diffuse + ibl_spec + sheen_col + glass_refr) * ibl_atten + cc_ibl) * max(frame.sky_top.w, 0.0);
+    var color = indirect + lo + emissive;
 
     if obj.emissive_sel.w > 0.5 {
         let rim = pow(1.0 - geom_ndotv, 2.5);

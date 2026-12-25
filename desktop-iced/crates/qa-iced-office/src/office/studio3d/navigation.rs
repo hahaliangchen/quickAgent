@@ -131,6 +131,36 @@ impl canvas::Program<Message> for Navigation {
                     && modifiers.is_empty() =>
             {
                 match key.as_ref() {
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                        publish(Msg::FlyCamera { forward: 1.0, right: 0.0, up: 0.0 })
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                        publish(Msg::FlyCamera { forward: -1.0, right: 0.0, up: 0.0 })
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: -1.0, up: 0.0 })
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 1.0, up: 0.0 })
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("q") => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 0.0, up: -1.0 })
+                    }
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("e") => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 0.0, up: 1.0 })
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 0.0, up: 1.0 })
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 0.0, up: -1.0 })
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: -1.0, up: 0.0 })
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                        publish(Msg::FlyCamera { forward: 0.0, right: 1.0, up: 0.0 })
+                    }
                     keyboard::Key::Character(c) if c.eq_ignore_ascii_case("f") => {
                         publish(Msg::FocusSelected(aspect))
                     }
@@ -162,6 +192,9 @@ impl canvas::Program<Message> for Navigation {
                     }));
                 }
                 let tool = match button {
+                    mouse::Button::Left if self.extend && self.tool == ViewportTool::Orbit => {
+                        ViewportTool::Pan
+                    }
                     mouse::Button::Left => self.tool,
                     mouse::Button::Right | mouse::Button::Middle => ViewportTool::Pan,
                     _ => return None,
@@ -192,6 +225,7 @@ impl canvas::Program<Message> for Navigation {
                     let handle = if *button == mouse::Button::Left
                         && tool != ViewportTool::BoxSelect
                         && tool != ViewportTool::TexturePaint
+                        && tool != ViewportTool::Pan
                         && !self.extend
                     {
                         self.gizmo.and_then(|g| g.hit(image, start))

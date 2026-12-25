@@ -45,6 +45,10 @@ pub const RENDER_OFFLINE: &str = "studio3d__render_offline";
 pub const ASSET_LIBRARY: &str = "studio3d__asset_library";
 pub const RENDER_SEQUENCE: &str = "studio3d__render_sequence";
 pub const SIMULATE_PHYSICS: &str = "studio3d__simulate_physics";
+pub const IMPORT_ASSET: &str = "studio3d__import_asset";
+pub const SET_ENVIRONMENT: &str = "studio3d__set_environment";
+pub const SET_TEXTURE_MAP: &str = "studio3d__set_texture_map";
+pub const EXPORT_UV_TEMPLATE: &str = "studio3d__export_uv_template";
 use crate::media::visual_artifacts::{self, VisualContext};
 
 tokio::task_local! {
@@ -275,6 +279,86 @@ fn edit_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
     Ok(args)
 }
 
+fn resolve_workspace_rel(
+    root: &std::path::Path,
+    raw: &str,
+    exts: &[&str],
+    require_existing: bool,
+) -> Result<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 260 && !trimmed.chars().any(char::is_control),
+        "expected a non-empty relative path inside the workspace"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    anyhow::ensure!(
+        exts.iter().any(|e| lower.ends_with(e)),
+        "expected file extension in {exts:?}"
+    );
+    let rel = std::path::Path::new(&trimmed);
+    anyhow::ensure!(
+        !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| !matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))),
+        "path must stay within the invoking workspace"
+    );
+    let full = root.join(rel);
+    if require_existing {
+        let meta = std::fs::symlink_metadata(&full)
+            .with_context(|| format!("file not found in workspace: {trimmed}"))?;
+        anyhow::ensure!(meta.is_file(), "expected a regular file (no symlinks)");
+    } else if let Ok(meta) = std::fs::symlink_metadata(&full) {
+        anyhow::ensure!(meta.is_file(), "expected a regular file (no symlinks)");
+    }
+    Ok(crate::tools::file_edit::display_path(&full))
+}
+
+fn bridge_path_args(root: &std::path::Path, name: &str, mut args: Value) -> Result<Value> {
+    let obj = args
+        .as_object_mut()
+        .context("tool arguments must be a JSON object")?;
+    match name {
+        IMPORT_ASSET => {
+            let raw = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .context("import_asset requires path")?
+                .to_owned();
+            let full = resolve_workspace_rel(root, &raw, &[".glb", ".obj"], true)?;
+            obj.insert("path".to_owned(), serde_json::json!(full));
+        }
+        SET_ENVIRONMENT => {
+            if let Some(raw) = obj.get("path").and_then(|v| v.as_str()).map(str::to_owned) {
+                let full = resolve_workspace_rel(root, &raw, &[".hdr", ".exr"], true)?;
+                obj.insert("path".to_owned(), serde_json::json!(full));
+            }
+        }
+        SET_TEXTURE_MAP => {
+            if let Some(raw) = obj.get("path").and_then(|v| v.as_str()).map(str::to_owned) {
+                let full = resolve_workspace_rel(
+                    root,
+                    &raw,
+                    &[".png", ".jpg", ".jpeg", ".webp"],
+                    true,
+                )?;
+                obj.insert("path".to_owned(), serde_json::json!(full));
+            }
+        }
+        EXPORT_UV_TEMPLATE => {
+            let raw = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .context("export_uv_template requires path")?
+                .to_owned();
+            let full = resolve_workspace_rel(root, &raw, &[".png"], false)?;
+            obj.insert("path".to_owned(), serde_json::json!(full));
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
 fn asset_library_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
     let lib_dir = root.join(".studio3d-assets");
     let lib_str = lib_dir
@@ -384,6 +468,11 @@ pub(super) fn package() -> Result<Option<Package>> {
                 asset_library_args(workspace.root(), args)?
             } else if name == RENDER_SEQUENCE {
                 sequence_args(workspace.root(), args)?
+            } else if matches!(
+                name.as_str(),
+                IMPORT_ASSET | SET_ENVIRONMENT | SET_TEXTURE_MAP | EXPORT_UV_TEMPLATE
+            ) {
+                bridge_path_args(workspace.root(), &name, args)?
             } else if name == "studio3d__edit" {
                 edit_args(workspace.root(), args)?
             } else {
@@ -458,7 +547,11 @@ pub(super) fn package() -> Result<Option<Package>> {
             | OPEN_PROJECT
             | RENDER_OFFLINE
             | ASSET_LIBRARY
-            | RENDER_SEQUENCE => ToolPermission::WorkspaceWrite,
+            | RENDER_SEQUENCE
+            | IMPORT_ASSET
+            | SET_ENVIRONMENT
+            | SET_TEXTURE_MAP
+            | EXPORT_UV_TEMPLATE => ToolPermission::WorkspaceWrite,
             _ => bail!("unsupported 3D tool {name}"),
         };
         native.tools.insert(

@@ -257,6 +257,24 @@ pub enum Edit {
         path: String,
     },
     ClearImageTexture {},
+    SetTextureMap {
+        channel: crate::TextureChannel,
+        path: String,
+        #[serde(default)]
+        from_height: bool,
+        #[serde(default = "default_bump_strength")]
+        bump_strength: f32,
+    },
+    ClearTextureMap {
+        channel: crate::TextureChannel,
+    },
+    SetEnvironmentPreset {
+        preset: String,
+        #[serde(default)]
+        yaw_deg: Option<f32>,
+        #[serde(default)]
+        ambient_intensity: Option<f32>,
+    },
     UnwrapUv {
         mode: crate::UvProjection,
         #[serde(default = "default_uv_unwrap_scale")]
@@ -296,6 +314,25 @@ pub enum Edit {
     },
     SetToneMapping {
         mode: crate::ToneMapping,
+    },
+    SetAtmosphere {
+        #[serde(default)]
+        fog_density: Option<f32>,
+        #[serde(default)]
+        fog_color: Option<[f32; 3]>,
+        #[serde(default)]
+        shadow_catcher: Option<bool>,
+        #[serde(default)]
+        vignette: Option<f32>,
+        #[serde(default)]
+        bloom_strength: Option<f32>,
+        #[serde(default)]
+        color_temp: Option<f32>,
+    },
+    SetClearcoat {
+        clearcoat: f32,
+        #[serde(default = "default_clearcoat_rough")]
+        roughness: f32,
     },
     SetLightingPreset {
         preset: crate::LightingPreset,
@@ -437,6 +474,14 @@ fn default_paint_strength() -> f32 {
 
 fn default_uv_unwrap_scale() -> f32 {
     1.0
+}
+
+fn default_bump_strength() -> f32 {
+    2.5
+}
+
+fn default_clearcoat_rough() -> f32 {
+    0.08
 }
 
 fn finite(v: f32) -> Result<f32> {
@@ -946,6 +991,63 @@ impl Edit {
                 }
                 scene.bump_revision();
             }
+            Self::SetTextureMap {
+                channel,
+                path,
+                from_height,
+                bump_strength,
+            } => {
+                selected(scene)?;
+                let clean = path.trim();
+                ensure!(!clean.is_empty(), "贴图路径不能为空");
+                let slot = if from_height && channel == crate::TextureChannel::Normal {
+                    scene.load_height_as_normal_texture(std::path::Path::new(clean), bump_strength)?
+                } else {
+                    scene.load_image_texture_from_path(std::path::Path::new(clean))?
+                };
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material.set_texture_slot(channel, Some(slot));
+                        if channel == crate::TextureChannel::BaseColor {
+                            n.material.tex = ProceduralTex::None;
+                            n.material.base_color = [1.0, 1.0, 1.0, n.material.base_color[3]];
+                        }
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::ClearTextureMap { channel } => {
+                selected(scene)?;
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material.set_texture_slot(channel, None);
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::SetEnvironmentPreset {
+                preset,
+                yaw_deg,
+                ambient_intensity,
+            } => {
+                let key = preset.trim().to_ascii_lowercase();
+                if key == "none" || key == "default" || key == "clear" {
+                    scene.environment = None;
+                } else {
+                    let env = crate::Environment::preset(&key)
+                        .with_context(|| format!("未知环境预设：{preset}（可选 studio / sunset / daylight / none）"))??;
+                    scene.environment = Some(std::sync::Arc::new(env));
+                }
+                if let Some(yaw) = yaw_deg {
+                    scene.environment_yaw = finite(yaw)?.rem_euclid(360.0);
+                }
+                if let Some(amb) = ambient_intensity {
+                    scene.ambient_intensity = finite(amb)?.clamp(0.0, 3.0);
+                }
+                scene.bump_revision();
+            }
             Self::UnwrapUv { mode, scale } => {
                 let node = selected(scene)?;
                 crate::uv::unwrap_node(node, mode, scale)?;
@@ -1045,6 +1147,54 @@ impl Edit {
             Self::SetToneMapping { mode } => {
                 scene.tone_mapping = mode;
             }
+            Self::SetAtmosphere {
+                fog_density,
+                fog_color,
+                shadow_catcher,
+                vignette,
+                bloom_strength,
+                color_temp,
+            } => {
+                if let Some(d) = fog_density {
+                    scene.fog_density = finite(d)?.clamp(0.0, 2.0);
+                }
+                if let Some(c) = fog_color {
+                    scene.fog_color = [
+                        finite(c[0])?.clamp(0.0, 1.0),
+                        finite(c[1])?.clamp(0.0, 1.0),
+                        finite(c[2])?.clamp(0.0, 1.0),
+                    ];
+                }
+                if let Some(sc) = shadow_catcher {
+                    scene.shadow_catcher = sc;
+                }
+                if let Some(v) = vignette {
+                    scene.vignette = finite(v)?.clamp(0.0, 1.0);
+                }
+                if let Some(b) = bloom_strength {
+                    scene.bloom_strength = finite(b)?.clamp(0.0, 4.0);
+                }
+                if let Some(t) = color_temp {
+                    scene.color_temp = finite(t)?.clamp(-1.0, 1.0);
+                }
+                scene.bump_revision();
+            }
+            Self::SetClearcoat {
+                clearcoat,
+                roughness,
+            } => {
+                selected(scene)?;
+                let cc = finite(clearcoat)?.clamp(0.0, 1.0);
+                let cr = finite(roughness)?.clamp(0.02, 1.0);
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material.clearcoat = cc;
+                        n.material.clearcoat_roughness = cr;
+                    }
+                }
+                scene.bump_revision();
+            }
             Self::SetLightingPreset { preset } => {
                 scene.apply_lighting_preset(preset);
             }
@@ -1063,7 +1213,7 @@ impl Edit {
                 dir[2] = x * s + z * c;
             }
             Self::SetAmbientIntensity { value } => {
-                scene.ambient_intensity = finite(value)?.clamp(0.0, 1.5)
+                scene.ambient_intensity = finite(value)?.clamp(0.0, 3.0)
             }
             Self::SetBounce { value } => scene.bounce_strength = finite(value)?.clamp(0.0, 2.0),
             Self::SetReflection { value } => {

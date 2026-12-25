@@ -55,5 +55,5 @@ pub use mesh::{MeshData, Vertex3D};
 pub use presets::{default_cube_scene, workstation_lab_scene};
 pub use scene::{
     Camera3D, ExportBackground, Light3D, LightKind, LightingPreset, PbrMaterial, PrimitiveKind,
-    ProceduralTex, Scene3D, SceneNode, ShadingMode, StandardView, ToneMapping,
+    ProceduralTex, Scene3D, SceneNode, ShadingMode, StandardView, TextureChannel, ToneMapping,
 };

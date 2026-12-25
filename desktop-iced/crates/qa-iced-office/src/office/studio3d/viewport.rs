@@ -172,14 +172,14 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     };
     let rendered = shading == ShadingMode::Rendered;
     let tool_label = if st.scene.mesh_edit.is_some() {
-        "网格编辑 · 点选元素 / 拖轴移动"
+        "网格编辑 · 点选元素 / 拖轴 · 右/中键或Shift拖平移"
     } else {
         match st.tool {
-            ViewportTool::BoxSelect => "框选 · 拖动框选物体",
-            ViewportTool::TexturePaint => "3D 画笔 · 模型表面直接涂绘",
-            ViewportTool::Orbit => "旋转视角 · 拖空白旋转",
-            ViewportTool::Pan => "平移 · 拖动平移视口",
-            ViewportTool::Zoom => "缩放 · 上下拖动缩放",
+            ViewportTool::BoxSelect => "框选 · 拖动框选物体 · 右/中键平移",
+            ViewportTool::TexturePaint => "3D 画笔 · 模型表面涂绘 · 右/中键平移",
+            ViewportTool::Orbit => "左键旋转 · 右/中键或Shift拖平移 · 滚轮缩放 · WASD移动",
+            ViewportTool::Pan => "平移视角 · 左键拖动平移 · WASD/QE移动",
+            ViewportTool::Zoom => "缩放 · 上下拖动缩放 · 右/中键平移",
         }
     };
 
@@ -351,19 +351,20 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     .width(Length::Fill);
 
     // 3. Left-center floating vertical frosted-ceramic tool island
-    let orbit_active = st.tool == ViewportTool::Orbit && !st.scene.show_gizmo;
-    let move_active = st.tool == ViewportTool::Orbit
-        && st.scene.show_gizmo
+    let orbit_active = st.tool == ViewportTool::Orbit;
+    let pan_active = st.tool == ViewportTool::Pan;
+    let move_active = st.scene.show_gizmo
         && st.gizmo == Channel::Position
-        && st.scene.mesh_edit.is_none();
-    let rot_active = st.tool == ViewportTool::Orbit
-        && st.scene.show_gizmo
+        && st.scene.mesh_edit.is_none()
+        && !matches!(st.tool, ViewportTool::BoxSelect | ViewportTool::TexturePaint | ViewportTool::Pan);
+    let rot_active = st.scene.show_gizmo
         && st.gizmo == Channel::Rotation
-        && st.scene.mesh_edit.is_none();
-    let scale_active = st.tool == ViewportTool::Orbit
-        && st.scene.show_gizmo
+        && st.scene.mesh_edit.is_none()
+        && !matches!(st.tool, ViewportTool::BoxSelect | ViewportTool::TexturePaint | ViewportTool::Pan);
+    let scale_active = st.scene.show_gizmo
         && st.gizmo == Channel::Scale
-        && st.scene.mesh_edit.is_none();
+        && st.scene.mesh_edit.is_none()
+        && !matches!(st.tool, ViewportTool::BoxSelect | ViewportTool::TexturePaint | ViewportTool::Pan);
 
     let mut tool_col = column![
         ceramic_icon_btn(
@@ -374,6 +375,15 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
             32.0,
             p,
             Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::Orbit)),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::Pan,
+            "平移视角 (左键拖动 · 也可随时右/中键或 Shift+拖动)",
+            pan_active,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::Pan)),
         ),
         ceramic_icon_btn(
             ToolIcon::BoxSelect,

@@ -111,6 +111,7 @@ pub fn render_pathtrace(
     let t_bvh = Instant::now();
     let eval_scene = scene.export_geometry()?;
     let trace_scene = TraceScene::build(&eval_scene);
+    let env_cdf = eval_scene.environment.as_ref().map(|e| e.build_cdf(128));
     let bvh_build_ms = t_bvh.elapsed().as_secs_f64() * 1000.0;
 
     let w = opts.width as usize;
@@ -174,6 +175,7 @@ pub fn render_pathtrace(
 
             let trace_ref = &trace_scene;
             let scene_ref = &eval_scene;
+            let cdf_ref = env_cdf.as_ref();
             let rays_ref = &rays_traced;
             let cancelled_ref = &cancelled;
             s.spawn(move || {
@@ -214,6 +216,7 @@ pub fn render_pathtrace(
                             let (rad, hit_alpha, primary_aov) = trace_ray(
                                 trace_ref,
                                 scene_ref,
+                                cdf_ref,
                                 orig,
                                 dir,
                                 opts.max_bounces,
@@ -291,6 +294,7 @@ pub fn render_pathtrace(
 fn trace_ray(
     ts: &TraceScene,
     scene: &Scene3D,
+    env_cdf: Option<&crate::lighting::EnvCdf>,
     mut orig: Vec3,
     mut dir: Vec3,
     max_bounces: u32,
@@ -302,6 +306,8 @@ fn trace_ray(
     let mut radiance = Vec3::ZERO;
     let mut primary_aov = None;
     let mut hit_alpha = 0.0f32;
+    let mut prev_bsdf_pdf = 0.0f32;
+    let mut prev_specular = false;
 
     for bounce in 0..=max_bounces {
         *rays += 1;
@@ -313,13 +319,23 @@ fn trace_ray(
                 hit_alpha = 1.0;
                 radiance += throughput * eval_sky(scene, dir, true);
             } else {
-                radiance += throughput * eval_sky(scene, dir, false);
+                let mut mis = 1.0f32;
+                if !prev_specular
+                    && prev_bsdf_pdf > 0.0
+                    && let (Some(env), Some(cdf)) = (&scene.environment, env_cdf)
+                {
+                    let pdf_env = env.pdf_direction(cdf, dir, scene.environment_yaw);
+                    let a = prev_bsdf_pdf * prev_bsdf_pdf;
+                    mis = a / (a + pdf_env * pdf_env).max(1e-8);
+                }
+                radiance += throughput * eval_sky(scene, dir, false) * mis;
             }
             break;
         };
 
         let mat = &ts.materials[hit.mat_idx as usize];
-        let (albedo, roughness, sheen) = ts.eval_surface(mat, hit.uv, hit.pos);
+        let (albedo, metallic, roughness, sheen, emissive, ao) =
+            ts.eval_surface_maps(mat, hit.uv, hit.pos);
         if bounce == 0 {
             hit_alpha = if background == ExportBackground::Sky {
                 1.0
@@ -332,7 +348,7 @@ fn trace_ray(
                 mat.base_color[3].clamp(0.0, 1.0)
             };
             primary_aov = Some(GuideAov {
-                albedo,
+                albedo: albedo + emissive,
                 normal: hit.normal,
                 depth: hit.t,
             });
@@ -340,8 +356,7 @@ fn trace_ray(
             hit_alpha = hit_alpha.max(mat.base_color[3].clamp(0.0, 1.0));
         }
 
-        // Emissive contribution
-        let emissive = Vec3::from_array(mat.emissive);
+        // Emissive contribution (modulated by emissive_tex when present)
         if emissive.length_squared() > 0.0 {
             radiance += throughput * emissive;
         }
@@ -350,9 +365,9 @@ fn trace_ray(
         let v = -dir;
         let ndv = n.dot(v).max(1e-4);
 
-        // Next-Event Estimation (direct lights + softbox) on non-mirror surfaces
+        // Next-Event Estimation (direct lights + softbox + HDRI MIS) on non-mirror surfaces
         if mat.transmission < 0.85 || roughness > 0.12 {
-            let direct = eval_direct_lights(ts, scene, hit.pos, n, hit.geom_n, v, albedo, mat, roughness, sheen, rng, rays);
+            let direct = eval_direct_lights(ts, scene, env_cdf, hit.pos, n, hit.geom_n, v, albedo, mat, metallic, roughness, sheen, rng, rays);
             radiance += throughput * direct;
         }
 
@@ -380,6 +395,8 @@ fn trace_ray(
             let cannot_refract = sin2_t > 1.0;
 
             let micro_n = sample_ggx_normal(n, roughness * 0.5, rng);
+            prev_specular = true;
+            prev_bsdf_pdf = 0.0;
             if cannot_refract || rng.f32() < fresnel {
                 let refl = reflect_vec(dir, micro_n);
                 orig = hit.pos + hit.geom_n * 3e-4;
@@ -395,9 +412,13 @@ fn trace_ray(
         }
 
         let f0 = Vec3::splat(((mat.ior.clamp(1.0, 2.5) - 1.0) / (mat.ior.clamp(1.0, 2.5) + 1.0)).powi(2))
-            .lerp(albedo, mat.metallic);
+            .lerp(albedo, metallic);
         let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - ndv).powi(5);
-        let spec_prob = fresnel.max_element().clamp(0.08, 0.96).max(mat.metallic);
+        let spec_w = fresnel.max_element() * (1.0 - roughness * 0.55);
+        let diff_w = (1.0 - metallic) * albedo.max_element().max(0.05);
+        let spec_prob = (spec_w / (spec_w + diff_w).max(1e-4))
+            .clamp(0.08, 0.85)
+            .max(metallic * 0.9);
 
         if rng.f32() < spec_prob {
             let h = sample_ggx_normal(n, roughness, rng);
@@ -405,18 +426,29 @@ fn trace_ray(
             if next_dir.dot(hit.geom_n) <= 0.0 {
                 break;
             }
-            throughput *= fresnel / spec_prob;
+            let ndh = n.dot(h).max(0.0);
+            let hdv = h.dot(v).max(1e-4);
+            let a = roughness * roughness;
+            let a2 = a * a;
+            let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+            let ndf = a2 / (PI * denom * denom).max(1e-5);
+            prev_bsdf_pdf = (spec_prob * ndf * ndh / (4.0 * hdv)).max(1e-4);
+            prev_specular = roughness < 0.06;
+            throughput *= (fresnel * (1.0 + 0.45 * (ao - 1.0))) / spec_prob;
             orig = hit.pos + hit.geom_n * 3e-4;
             dir = next_dir.normalize();
         } else {
             let next_dir = sample_cosine_hemisphere(n, rng);
-            let kd = (Vec3::ONE - fresnel) * (1.0 - mat.metallic);
+            let kd = (Vec3::ONE - fresnel) * (1.0 - metallic);
             let sheen_boost = if sheen > 0.01 {
-                Vec3::from_array(mat.sheen_tint) * (1.0 - ndv).powi(3) * sheen * 0.28
+                let s_f = (1.0 - ndv).powi(4) * sheen * 0.10 * (1.0 - metallic);
+                albedo.lerp(srgb_to_linear_vec(Vec3::from_array(mat.sheen_tint)), 0.5) * s_f
             } else {
                 Vec3::ZERO
             };
-            throughput *= (kd * albedo + sheen_boost) / (1.0 - spec_prob).max(0.05);
+            prev_bsdf_pdf = ((1.0 - spec_prob) * next_dir.dot(n).max(0.0) / PI).max(1e-4);
+            prev_specular = false;
+            throughput *= ((kd * albedo + sheen_boost) * ao) / (1.0 - spec_prob).max(0.15);
             orig = hit.pos + hit.geom_n * 3e-4;
             dir = next_dir;
         }
@@ -429,12 +461,14 @@ fn trace_ray(
 fn eval_direct_lights(
     ts: &TraceScene,
     scene: &Scene3D,
+    env_cdf: Option<&crate::lighting::EnvCdf>,
     pos: Vec3,
     n: Vec3,
     geom_n: Vec3,
     v: Vec3,
     albedo: Vec3,
     mat: &PbrMaterial,
+    metallic: f32,
     roughness: f32,
     sheen: f32,
     rng: &mut Rng,
@@ -443,7 +477,7 @@ fn eval_direct_lights(
     let mut out = Vec3::ZERO;
     let ndv = n.dot(v).max(1e-4);
     let f0 = Vec3::splat(((mat.ior.clamp(1.0, 2.5) - 1.0) / (mat.ior.clamp(1.0, 2.5) + 1.0)).powi(2))
-        .lerp(albedo, mat.metallic);
+        .lerp(albedo, metallic);
 
     let sun_half_rad = (scene.sun_diameter_deg.clamp(0.0, 12.0).to_radians() * 0.5).tan();
     for (idx, light) in scene.lights.iter().take(8).enumerate() {
@@ -484,7 +518,7 @@ fn eval_direct_lights(
             continue;
         }
         let li = Vec3::from_array(light.color) * light.intensity * atten * vis;
-        out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat.metallic, roughness, mat.transmission, sheen, mat.sheen_tint) * li * ndl;
+        out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, metallic, roughness, mat.transmission, sheen, mat.sheen_tint) * li * ndl;
     }
 
     // Rectangular area softbox light
@@ -514,10 +548,43 @@ fn eval_direct_lights(
                 let area = rect.size[0] * rect.size[1];
                 let atten = facing * area / (dist * dist).max(0.01);
                 let li = Vec3::from_array(rect.color) * rect.radiance * atten * vis;
-                out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat.metallic, roughness, mat.transmission, sheen, mat.sheen_tint) * li * ndl;
+                out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, metallic, roughness, mat.transmission, sheen, mat.sheen_tint) * li * ndl;
             }
         }
     }
+    // HDRI Environment Next-Event Estimation with Power Heuristic MIS
+    if let (Some(env), Some(cdf)) = (&scene.environment, env_cdf)
+        && scene.ambient_intensity > 0.001
+    {
+        let u1 = rng.f32();
+        let u2 = rng.f32();
+        let (l_dir, env_rad, pdf_env) = env.sample_importance(cdf, u1, u2, scene.environment_yaw);
+        let ndl = n.dot(l_dir);
+        if ndl > 0.0 && pdf_env > 1e-5 {
+            *rays += 1;
+            let vis = ts.shadow_transmittance(pos + geom_n * 3e-4, l_dir, 1e4);
+            if vis > 0.0 {
+                let h = (v + l_dir).normalize_or_zero();
+                let ndh = n.dot(h).max(0.0);
+                let hdv = h.dot(v).max(1e-4);
+                let a = roughness * roughness;
+                let a2 = a * a;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (PI * denom * denom).max(1e-5);
+                let spec_w = f0.max_element() * (1.0 - roughness * 0.55);
+                let diff_w = (1.0 - metallic) * albedo.max_element().max(0.05);
+                let spec_prob = (spec_w / (spec_w + diff_w).max(1e-4)).clamp(0.08, 0.85).max(metallic * 0.9);
+                let pdf_bsdf = spec_prob * ndf * ndh / (4.0 * hdv) + (1.0 - spec_prob) * ndl / PI;
+                let pe2 = pdf_env * pdf_env;
+                let mis = pe2 / (pe2 + pdf_bsdf * pdf_bsdf).max(1e-8);
+                let li = env_rad * scene.ambient_intensity * vis;
+                let contrib = eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, metallic, roughness, mat.transmission, sheen, mat.sheen_tint) * li * ndl * (mis / pdf_env);
+                let peak = contrib.max_element();
+                out += if peak > 12.0 { contrib * (12.0 / peak) } else { contrib };
+            }
+        }
+    }
+
     out
 }
 
@@ -560,6 +627,19 @@ fn eval_brdf(
 }
 
 fn eval_sky(scene: &Scene3D, dir: Vec3, primary: bool) -> Vec3 {
+    if let Some(env) = &scene.environment {
+        let rad = env.sample_linear(dir, scene.environment_yaw);
+        let scale = if primary {
+            if scene.ambient_intensity <= 0.001 {
+                0.0
+            } else {
+                scene.ambient_intensity.max(0.85)
+            }
+        } else {
+            scene.ambient_intensity.max(0.0)
+        };
+        return rad * scale;
+    }
     let top = srgb_to_linear_vec(Vec3::from_array(scene.sky_top));
     let hor = srgb_to_linear_vec(Vec3::from_array(scene.sky_horizon));
     let t = dir.y.clamp(0.0, 1.0).powf(0.75);

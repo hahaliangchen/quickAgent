@@ -54,6 +54,8 @@ pub(crate) struct GpuMaterial {
     pub surface: [f32; 4],
     pub uv_xform: [f32; 4],
     pub sheen_tint: [f32; 4],
+    pub tex_maps: [f32; 4],   // .x = normal, .y = mr, .z = occlusion, .w = emissive (-1 if absent)
+    pub tex_scales: [f32; 4], // .x = normal_scale, .y = occlusion_strength
 }
 
 #[repr(C)]
@@ -88,6 +90,8 @@ pub(crate) struct TraceParams {
     pub rect_pos: [f32; 4],
     pub rect_norm: [f32; 4],
     pub rect_col: [f32; 4],
+    pub env_info: [f32; 4], // .x = tex_pixels offset (-1 if none), .y = w, .z = h, .w = yaw_rad
+    pub env_cdf: [f32; 4],  // .x = cdf offset (-1 if none), .y = cdf_w, .z = cdf_h, .w = total_weight
     pub lights: [GpuLight; 8],
 }
 
@@ -114,9 +118,15 @@ pub(crate) struct PackedGpuScene {
     pub tex_descs: Vec<GpuTexDesc>,
     pub tex_pixels: Vec<u32>,
     pub node_count: u32,
+    pub env_info: [f32; 4],
+    pub env_cdf: [f32; 4],
 }
 
-pub(crate) fn pack_trace_scene(trace_scene: &TraceScene) -> PackedGpuScene {
+pub(crate) fn pack_trace_scene_with_env(
+    trace_scene: &TraceScene,
+    env: Option<&qa_3d_core::Environment>,
+    env_yaw_deg: f32,
+) -> PackedGpuScene {
     let ordered_tris = trace_scene.ordered_tris();
     let mut tris: Vec<GpuTri> = ordered_tris
         .iter()
@@ -170,6 +180,13 @@ pub(crate) fn pack_trace_scene(trace_scene: &TraceScene) -> PackedGpuScene {
                 ],
                 uv_xform: [m.uv_offset[0], m.uv_offset[1], cs_rot, sn],
                 sheen_tint: [m.sheen_tint[0], m.sheen_tint[1], m.sheen_tint[2], 0.0],
+                tex_maps: [
+                    m.normal_tex.map(|i| i as f32).unwrap_or(-1.0),
+                    m.metallic_roughness_tex.map(|i| i as f32).unwrap_or(-1.0),
+                    m.occlusion_tex.map(|i| i as f32).unwrap_or(-1.0),
+                    m.emissive_tex.map(|i| i as f32).unwrap_or(-1.0),
+                ],
+                tex_scales: [m.normal_scale, m.occlusion_strength.clamp(0.0, 1.0), 0.0, 0.0],
             }
         })
         .collect();
@@ -192,6 +209,32 @@ pub(crate) fn pack_trace_scene(trace_scene: &TraceScene) -> PackedGpuScene {
             tex_pixels.push(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
         }
     }
+    let (env_info, env_cdf) = if let Some(e) = env {
+        let (ew, eh, rgbe) = e.pack_rgbe_u32(512);
+        let ei = if ew > 0 && eh > 0 && !rgbe.is_empty() {
+            let offset = tex_pixels.len() as f32;
+            tex_pixels.extend_from_slice(&rgbe);
+            [offset, ew as f32, eh as f32, env_yaw_deg.to_radians()]
+        } else {
+            [-1.0, 0.0, 0.0, 0.0]
+        };
+        let cdf = e.build_cdf(128);
+        let ec = if cdf.total_weight > 1e-6 && !cdf.row_cdf.is_empty() && !cdf.col_cdf.is_empty() {
+            let offset = tex_pixels.len() as f32;
+            for &v in &cdf.row_cdf {
+                tex_pixels.push(v.to_bits());
+            }
+            for &v in &cdf.col_cdf {
+                tex_pixels.push(v.to_bits());
+            }
+            [offset, cdf.width as f32, cdf.height as f32, cdf.total_weight]
+        } else {
+            [-1.0, 0.0, 0.0, 0.0]
+        };
+        (ei, ec)
+    } else {
+        ([-1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0])
+    };
     if tex_descs.is_empty() {
         tex_descs.push(GpuTexDesc::zeroed());
     }
@@ -206,6 +249,8 @@ pub(crate) fn pack_trace_scene(trace_scene: &TraceScene) -> PackedGpuScene {
         tex_descs,
         tex_pixels,
         node_count,
+        env_info,
+        env_cdf,
     }
 }
 
@@ -313,6 +358,8 @@ pub(crate) fn build_trace_params(
         rect_pos,
         rect_norm,
         rect_col,
+        env_info: [-1.0, 0.0, 0.0, 0.0],
+        env_cdf: [-1.0, 0.0, 0.0, 0.0],
         lights,
     }
 }
@@ -577,7 +624,11 @@ pub fn render_scene_pathtraced_gpu(
     let t_bvh = Instant::now();
     let eval_scene = scene.export_geometry()?;
     let trace_scene = TraceScene::build(&eval_scene);
-    let packed = pack_trace_scene(&trace_scene);
+    let packed = pack_trace_scene_with_env(
+        &trace_scene,
+        eval_scene.environment.as_deref(),
+        eval_scene.environment_yaw,
+    );
     let bvh_build_ms = t_bvh.elapsed().as_secs_f64() * 1000.0;
 
     let w = opts.width;
@@ -596,6 +647,8 @@ pub fn render_scene_pathtraced_gpu(
         false,
         packed.node_count,
     );
+    base_params.env_info = packed.env_info;
+    base_params.env_cdf = packed.env_cdf;
 
     let ctx = compute_ctx()?
         .lock()

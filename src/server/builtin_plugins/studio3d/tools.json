@@ -118,7 +118,14 @@
               "gravity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"set_physics_config: gravity vector m/s^2"},
               "substeps":{"type":"integer","minimum":1,"maximum":32,"description":"set_physics_config: fixed substeps per frame"},
               "seed":{"type":"integer","minimum":0,"description":"set_physics_config: deterministic simulation seed"},
-              "ground_y":{"type":"number","description":"set_physics_config: ground plane Y height in meters"}
+              "ground_y":{"type":"number","description":"set_physics_config: ground plane Y height in meters"},
+              "fog_density":{"type":"number","minimum":0,"maximum":2,"description":"set_atmosphere: exponential atmospheric fog density"},
+              "fog_color":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"set_atmosphere: sRGB fog tint"},
+              "shadow_catcher":{"type":"boolean","description":"set_atmosphere: infinite soft shadow-catching studio floor"},
+              "vignette":{"type":"number","minimum":0,"maximum":1,"description":"set_atmosphere: photographic edge vignette"},
+              "bloom_strength":{"type":"number","minimum":0,"maximum":4,"description":"set_atmosphere: wide 3-ring bloom strength"},
+              "color_temp":{"type":"number","minimum":-1,"maximum":1,"description":"set_atmosphere: cool (-1) to warm (+1) shift"},
+              "clearcoat":{"type":"number","minimum":0,"maximum":1,"description":"set_clearcoat: dielectric clearcoat layer strength"}
             }
           }
         }
@@ -227,6 +234,46 @@
     "description":"Open a workspace-root Q3D project in the live editor. Replaces the scene and clears undo history. Only pass discard_unsaved:true with explicit user consent.",
     "inputSchema":{"type":"object","additionalProperties":false,"required":["path","expected_revision"],"properties":{
       "path":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"discard_unsaved":{"type":"boolean","default":false}
+    }}
+  },
+  {
+    "name":"studio3d__import_asset",
+    "description":"Import a workspace .glb or .obj 3D model (with embedded PBR textures, tangents, and glTF extensions) directly into the live 3D Studio scene and optionally frame the camera onto it.",
+    "inputSchema":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+      "path":{"type":"string","description":"Relative .glb or .obj path inside the workspace"},
+      "expected_revision":{"type":"integer","minimum":1},
+      "auto_frame":{"type":"boolean","default":true}
+    }}
+  },
+  {
+    "name":"studio3d__set_environment",
+    "description":"Switch the 3D Studio HDRI environment panorama by loading a workspace .hdr/.exr file or selecting a built-in procedural HDRI preset (studio | sunset | daylight | none), optionally adjusting yaw and ambient intensity.",
+    "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+      "path":{"type":"string","description":"Relative .hdr or .exr path inside the workspace"},
+      "preset":{"type":"string","enum":["studio","sunset","daylight","none"]},
+      "yaw_deg":{"type":"number"},
+      "ambient_intensity":{"type":"number","minimum":0,"maximum":3},
+      "expected_revision":{"type":"integer","minimum":1}
+    }}
+  },
+  {
+    "name":"studio3d__set_texture_map",
+    "description":"Bind a workspace PNG/JPG/WebP image (e.g., authored in the built-in Design/PS studio) to any of the 5 PBR texture channels on the selected object(s). Set from_height:true with channel:'normal' to auto-convert grayscale height/bump art into a tangent-space normal map via Sobel.",
+    "inputSchema":{"type":"object","additionalProperties":false,"required":["channel"],"properties":{
+      "channel":{"type":"string","enum":["base_color","normal","metallic_roughness","occlusion","emissive"]},
+      "path":{"type":"string","description":"Relative .png/.jpg/.jpeg/.webp path inside the workspace"},
+      "from_height":{"type":"boolean","default":false},
+      "bump_strength":{"type":"number","minimum":0.1,"maximum":20,"default":2.5},
+      "clear":{"type":"boolean","default":false},
+      "expected_revision":{"type":"integer","minimum":1}
+    }}
+  },
+  {
+    "name":"studio3d__export_uv_template",
+    "description":"Export a transparent PNG wireframe template of the active object's UV triangles inside the workspace so the 2D Design (PS) studio can paint textures, signage, wear, or emissive masks directly aligned to the mesh.",
+    "inputSchema":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+      "path":{"type":"string","description":"Relative output .png path inside the workspace"},
+      "size":{"type":"integer","minimum":256,"maximum":4096,"default":1024}
     }}
   }
 ]

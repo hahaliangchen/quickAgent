@@ -120,6 +120,16 @@ pub struct TextureImage {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureChannel {
+    BaseColor,
+    Normal,
+    MetallicRoughness,
+    Occlusion,
+    Emissive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToneMapping {
@@ -204,6 +214,12 @@ pub struct PbrMaterial {
     pub emissive_tex: Option<u32>,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Optional alpha cutout threshold (glTF `alphaMode: "MASK"`). `0.0` disables masking.
+    pub alpha_cutoff: f32,
+    /// Independent dielectric clearcoat layer intensity (0..=1, glTF `KHR_materials_clearcoat`).
+    pub clearcoat: f32,
+    /// Clearcoat layer surface roughness (0.02..=1.0).
+    pub clearcoat_roughness: f32,
 }
 
 impl Default for PbrMaterial {
@@ -230,11 +246,24 @@ impl Default for PbrMaterial {
             emissive_tex: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            alpha_cutoff: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
         }
     }
 }
 
 impl PbrMaterial {
+    pub fn set_texture_slot(&mut self, channel: TextureChannel, slot: Option<u32>) {
+        match channel {
+            TextureChannel::BaseColor => self.base_color_tex = slot,
+            TextureChannel::Normal => self.normal_tex = slot,
+            TextureChannel::MetallicRoughness => self.metallic_roughness_tex = slot,
+            TextureChannel::Occlusion => self.occlusion_tex = slot,
+            TextureChannel::Emissive => self.emissive_tex = slot,
+        }
+    }
+
     /// Move asset-local texture indices into the destination scene's texture table.
     pub fn relocate_textures(&mut self, base: usize, count: usize) {
         for slot in [
@@ -506,6 +535,25 @@ impl Camera3D {
         self.target = (Vec3::from_array(self.target) + offset * shift).to_array();
     }
 
+    /// Translate both the camera target and eye in camera-local space (forward / right / up).
+    pub fn fly(&mut self, forward_units: f32, right_units: f32, up_units: f32) {
+        let eye = self.eye();
+        let tgt = Vec3::from_array(self.target);
+        let forward = (tgt - eye).normalize_or_zero();
+        let world_up = if self.pitch_deg == 90.0 {
+            -Vec3::Z
+        } else if self.pitch_deg == -90.0 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let right = forward.cross(world_up).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        let step = (self.distance * 0.12).clamp(0.05, 4.0);
+        let delta = (forward * forward_units + right * right_units + up * up_units) * step;
+        self.target = (tgt + delta).to_array();
+    }
+
     pub fn frame_bounds(&mut self, bounds: Aabb3, aspect: f32) {
         if !bounds.is_valid() || !bounds.min.is_finite() || !bounds.max.is_finite() {
             return;
@@ -519,12 +567,12 @@ impl Camera3D {
             half_angle.atan().sin()
         };
         self.target = bounds.center().to_array();
-        self.distance = (radius / fit).clamp(0.45, 30.0);
+        self.distance = (radius / fit).clamp(0.15, 100.0);
     }
 
     pub fn zoom(&mut self, wheel_delta: f32) {
         let factor = (1.0 - wheel_delta * 0.11).clamp(0.75, 1.32);
-        self.distance = (self.distance * factor).clamp(0.45, 30.0);
+        self.distance = (self.distance * factor).clamp(0.15, 100.0);
     }
 
     /// Build a world-space picking ray from normalized screen coords `nx, ny` in `0.0..=1.0`
@@ -637,6 +685,24 @@ pub struct Scene3D {
     /// Display tone mapping curve (defaults to ACES for legacy project compatibility).
     #[serde(default)]
     pub tone_mapping: ToneMapping,
+    /// Exponential atmospheric distance fog density (0 = disabled).
+    #[serde(default)]
+    pub fog_density: f32,
+    /// Linear-safe sRGB fog tint color.
+    #[serde(default = "default_fog_color")]
+    pub fog_color: [f32; 3],
+    /// Render an infinite soft shadow-catching studio floor beneath the scene bounds.
+    #[serde(default)]
+    pub shadow_catcher: bool,
+    /// Subtle photographic edge vignette intensity (0..=1).
+    #[serde(default)]
+    pub vignette: f32,
+    /// Wide multi-ring bloom strength multiplier (0 = disabled, 1 = default).
+    #[serde(default = "default_bloom_strength")]
+    pub bloom_strength: f32,
+    /// Warm/cool color temperature shift (-1 = cool blue, +1 = warm golden).
+    #[serde(default)]
+    pub color_temp: f32,
     /// Transparent background flag used during offscreen PNG exports (never serialized as persistent state).
     #[serde(skip)]
     pub transparent_background: bool,
@@ -666,6 +732,14 @@ pub struct Scene3D {
 
 fn default_sun_diameter() -> f32 {
     0.95
+}
+
+fn default_fog_color() -> [f32; 3] {
+    [0.76, 0.84, 0.92]
+}
+
+fn default_bloom_strength() -> f32 {
+    1.0
 }
 
 impl Scene3D {
@@ -710,6 +784,12 @@ impl Scene3D {
             reflection_strength: 0.8,
             exposure_ev: 0.0,
             tone_mapping: ToneMapping::default(),
+            fog_density: 0.0,
+            fog_color: default_fog_color(),
+            shadow_catcher: false,
+            vignette: 0.0,
+            bloom_strength: default_bloom_strength(),
+            color_temp: 0.0,
             transparent_background: false,
             shared_materials: std::collections::BTreeMap::new(),
             material_graphs: std::collections::BTreeMap::new(),
@@ -1070,6 +1150,130 @@ impl Scene3D {
             out.merge(&n.mesh.aabb.transformed(n.transform.matrix()));
         }
         out
+    }
+
+    /// Convert a grayscale height/bump image into a tangent-space normal map (`RGBA8`, OpenGL +Y)
+    /// using a 3×3 Sobel filter and append it to `self.textures`.
+    pub fn load_height_as_normal_texture(
+        &mut self,
+        path: &std::path::Path,
+        bump_strength: f32,
+    ) -> anyhow::Result<u32> {
+        use anyhow::{Context, ensure};
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("无法读取高度图文件：{}", path.display()))?;
+        ensure!(meta.len() <= 32 * 1024 * 1024, "高度图文件不能超过 32 MB");
+        let img = image::open(path)
+            .with_context(|| format!("无法解码高度图：{}", path.display()))?;
+        let rgba_img = if img.width() > 2048 || img.height() > 2048 {
+            img.resize(2048, 2048, image::imageops::FilterType::Triangle)
+                .to_rgba8()
+        } else {
+            img.to_rgba8()
+        };
+        let w = rgba_img.width() as usize;
+        let h = rgba_img.height() as usize;
+        ensure!(w > 1 && h > 1, "高度图尺寸至少需要 2×2");
+        let src = rgba_img.as_raw();
+        let luma = |x: usize, y: usize| -> f32 {
+            let i = (y * w + x) * 4;
+            (0.2126 * src[i] as f32 + 0.7152 * src[i + 1] as f32 + 0.0722 * src[i + 2] as f32) / 255.0
+        };
+        let strength = bump_strength.clamp(0.1, 20.0);
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(h - 1);
+            for x in 0..w {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let tl = luma(xm, ym);
+                let t = luma(x, ym);
+                let tr = luma(xp, ym);
+                let l = luma(xm, y);
+                let r = luma(xp, y);
+                let bl = luma(xm, yp);
+                let b = luma(x, yp);
+                let br = luma(xp, yp);
+                let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+                let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+                let n = Vec3::new(-dx * strength, dy * strength, 1.0).normalize_or_zero();
+                out.push(((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push(((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push(((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push(255);
+            }
+        }
+        let slot = u32::try_from(self.textures.len()).map_err(|_| anyhow::anyhow!("纹理数量已达上限"))?;
+        self.textures.push(TextureImage {
+            width: w as u32,
+            height: h as u32,
+            rgba: out,
+        });
+        Ok(slot)
+    }
+
+    /// Export a transparent PNG wireframe template of the active node's UV triangles,
+    /// ready to open in the 2D Design (`design`) studio as a painting guide layer.
+    pub fn export_uv_template_png(&self, out_path: &std::path::Path, size: u32) -> anyhow::Result<String> {
+        use anyhow::{Context, ensure};
+        let node = self
+            .selected_node()
+            .filter(|n| !n.is_group && !n.mesh.indices.is_empty())
+            .context("请先选中一个网格对象")?;
+        let dim = size.clamp(256, 4096) as i32;
+        let mut buf = vec![0u8; (dim * dim * 4) as usize];
+        let plot = |buf: &mut [u8], x: i32, y: i32, col: [u8; 4]| {
+            if x >= 0 && y >= 0 && x < dim && y < dim {
+                let i = ((y * dim + x) * 4) as usize;
+                buf[i] = col[0];
+                buf[i + 1] = col[1];
+                buf[i + 2] = col[2];
+                buf[i + 3] = buf[i + 3].max(col[3]);
+            }
+        };
+        let draw_line = |buf: &mut [u8], a: [f32; 2], b: [f32; 2], col: [u8; 4]| {
+            let x0 = (a[0].rem_euclid(1.0) * (dim - 1) as f32).round() as i32;
+            let y0 = (a[1].rem_euclid(1.0) * (dim - 1) as f32).round() as i32;
+            let x1 = (b[0].rem_euclid(1.0) * (dim - 1) as f32).round() as i32;
+            let y1 = (b[1].rem_euclid(1.0) * (dim - 1) as f32).round() as i32;
+            let dx = (x1 - x0).abs();
+            let dy = (y1 - y0).abs();
+            let steps = dx.max(dy).max(1);
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                let x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+                let y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+                plot(buf, x, y, col);
+            }
+        };
+        let border = [110, 140, 165, 96];
+        for i in 0..dim {
+            plot(&mut buf, i, 0, border);
+            plot(&mut buf, i, dim - 1, border);
+            plot(&mut buf, 0, i, border);
+            plot(&mut buf, dim - 1, i, border);
+        }
+        let wire = [22, 198, 178, 220];
+        let verts = &node.mesh.vertices;
+        for tri in node.mesh.indices.chunks_exact(3) {
+            let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                continue;
+            }
+            draw_line(&mut buf, verts[i0].uv, verts[i1].uv, wire);
+            draw_line(&mut buf, verts[i1].uv, verts[i2].uv, wire);
+            draw_line(&mut buf, verts[i2].uv, verts[i0].uv, wire);
+        }
+        ensure!(!buf.is_empty(), "UV 模板生成失败");
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let img = image::RgbaImage::from_raw(dim as u32, dim as u32, buf)
+            .context("无法封装 UV 模板图像")?;
+        img.save_with_format(out_path, image::ImageFormat::Png)
+            .with_context(|| format!("写入 UV 模板失败：{}", out_path.display()))?;
+        Ok(crate::math::normalize_portable_path(out_path))
     }
 }
 

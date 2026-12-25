@@ -27,6 +27,8 @@ struct GpuMaterial {
     surface: vec4<f32>,         // .x = transmission, .y = ior, .z = sheen, .w = base_color_tex_idx (-1 if none)
     uv_xform: vec4<f32>,        // .xy = uv_offset, .z = cos(rot), .w = sin(rot)
     sheen_tint: vec4<f32>,      // .xyz = sheen_tint sRGB, .w = 0
+    tex_maps: vec4<f32>,        // .x = normal, .y = metallic_roughness, .z = occlusion, .w = emissive (-1 if absent)
+    tex_scales: vec4<f32>,      // .x = normal_scale, .y = occlusion_strength
 };
 
 struct GpuTexDesc {
@@ -55,6 +57,8 @@ struct TraceParams {
     rect_pos: vec4<f32>,     // .xyz = rect center, .w = rect size.x
     rect_norm: vec4<f32>,    // .xyz = rect normal, .w = rect size.y
     rect_col: vec4<f32>,     // .xyz = rect color, .w = rect radiance
+    env_info: vec4<f32>,     // .x = tex_pixels offset (-1 if none), .y = w, .z = h, .w = yaw_rad
+    env_cdf: vec4<f32>,      // .x = cdf offset (-1 if none), .y = cdf_w, .z = cdf_h, .w = total_weight
     lights: array<GpuLight, 8>,
 };
 
@@ -129,11 +133,37 @@ fn fbm2(p_in: vec2<f32>) -> f32 {
     return v;
 }
 
-fn unpack_rgba8(word: u32) -> vec3<f32> {
+fn unpack_rgba8_raw(word: u32) -> vec3<f32> {
     let r = f32(word & 0xFFu) / 255.0;
     let g = f32((word >> 8u) & 0xFFu) / 255.0;
     let b = f32((word >> 16u) & 0xFFu) / 255.0;
-    return srgb_to_linear(vec3<f32>(r, g, b));
+    return vec3<f32>(r, g, b);
+}
+
+fn unpack_rgba8(word: u32) -> vec3<f32> {
+    return srgb_to_linear(unpack_rgba8_raw(word));
+}
+
+fn sample_image_tex_linear(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    let desc = tex_descs[slot];
+    if desc.width == 0u || desc.height == 0u {
+        return vec3<f32>(1.0);
+    }
+    let u = fract(uv.x);
+    let v = fract(uv.y);
+    let fx = u * f32(desc.width - 1u);
+    let fy = v * f32(desc.height - 1u);
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, desc.width - 1u);
+    let y1 = min(y0 + 1u, desc.height - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let c00 = unpack_rgba8_raw(tex_pixels[desc.offset + y0 * desc.width + x0]);
+    let c10 = unpack_rgba8_raw(tex_pixels[desc.offset + y0 * desc.width + x1]);
+    let c01 = unpack_rgba8_raw(tex_pixels[desc.offset + y1 * desc.width + x0]);
+    let c11 = unpack_rgba8_raw(tex_pixels[desc.offset + y1 * desc.width + x1]);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
 fn sample_image_tex(slot: u32, uv: vec2<f32>) -> vec3<f32> {
@@ -160,8 +190,12 @@ fn sample_image_tex(slot: u32, uv: vec2<f32>) -> vec3<f32> {
 
 struct SurfResult {
     albedo: vec3<f32>,
+    metallic: f32,
     roughness: f32,
     sheen: f32,
+    emissive: vec3<f32>,
+    ao: f32,
+    uv: vec2<f32>,
 };
 
 fn eval_surface(mat: GpuMaterial, uv_in: vec2<f32>, world_pos: vec3<f32>) -> SurfResult {
@@ -306,7 +340,22 @@ fn eval_surface(mat: GpuMaterial, uv_in: vec2<f32>, world_pos: vec3<f32>) -> Sur
         let slot = u32(mat.surface.w + 0.5);
         albedo *= sample_image_tex(slot, uv);
     }
-    return SurfResult(albedo, clamp(rough, 0.04, 0.99), clamp(sheen, 0.0, 1.0));
+    var metallic = mat.pbr.x;
+    if mat.tex_maps.y >= 0.0 {
+        let mr = sample_image_tex_linear(u32(mat.tex_maps.y + 0.5), uv);
+        rough *= mr.g;
+        metallic *= mr.b;
+    }
+    var ao = 1.0;
+    if mat.tex_maps.z >= 0.0 {
+        let occ = sample_image_tex_linear(u32(mat.tex_maps.z + 0.5), uv).r;
+        ao = 1.0 + mat.tex_scales.y * (occ - 1.0);
+    }
+    var emissive = mat.emissive_shadow.xyz;
+    if mat.tex_maps.w >= 0.0 {
+        emissive *= sample_image_tex(u32(mat.tex_maps.w + 0.5), uv);
+    }
+    return SurfResult(albedo, clamp(metallic, 0.0, 1.0), clamp(rough, 0.035, 0.99), clamp(sheen, 0.0, 1.0), emissive, clamp(ao, 0.0, 1.0), uv);
 }
 
 // ── BVH Ray Intersection ──────────────────────────────────────────────────────
@@ -320,6 +369,7 @@ struct Hit {
     uv: vec2<f32>,
     mat_idx: u32,
     front_face: bool,
+    tri_idx: u32,
 };
 
 fn hit_aabb(bmin: vec3<f32>, bmax: vec3<f32>, orig: vec3<f32>, inv_dir: vec3<f32>, t_min: f32, t_max: f32) -> f32 {
@@ -440,7 +490,41 @@ fn intersect_scene(orig: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max_in: f32) -
     res.uv = uv0 * w + uv1 * best_u + uv2 * best_v;
     res.mat_idx = bitcast<u32>(tr.v0_mat.w);
     res.front_face = front_face;
+    res.tri_idx = best_ti;
     return res;
+}
+
+fn perturb_hit_normal(hit: Hit, mat: GpuMaterial, uv: vec2<f32>) -> vec3<f32> {
+    if mat.tex_maps.x < 0.0 || abs(mat.tex_scales.x) < 1e-4 {
+        return hit.normal;
+    }
+    let tr = tris[hit.tri_idx];
+    let uv0 = vec2<f32>(tr.e1_u0.w, tr.e2_v0.w);
+    let uv1 = vec2<f32>(tr.n0_u1.w, tr.n1_v1.w);
+    let uv2 = vec2<f32>(tr.n2_u2.w, tr.gn_v2.w);
+    let du1 = uv1 - uv0;
+    let du2 = uv2 - uv0;
+    let det = du1.x * du2.y - du2.x * du1.y;
+    if abs(det) < 1e-8 {
+        return hit.normal;
+    }
+    let inv_det = 1.0 / det;
+    let t_raw = (tr.e1_u0.xyz * du2.y - tr.e2_v0.xyz * du1.y) * inv_det;
+    let b_raw = (tr.e2_v0.xyz * du1.x - tr.e1_u0.xyz * du2.x) * inv_det;
+    let n = hit.normal;
+    let t_proj = t_raw - n * dot(n, t_raw);
+    if dot(t_proj, t_proj) < 1e-12 {
+        return n;
+    }
+    let t = normalize(t_proj);
+    let handed = select(-1.0, 1.0, dot(cross(n, t), b_raw) >= 0.0);
+    let b = cross(n, t) * handed;
+    let m = sample_image_tex_linear(u32(mat.tex_maps.x + 0.5), uv) * 2.0 - 1.0;
+    let perturbed = (t * m.x + b * m.y) * mat.tex_scales.x + n * m.z;
+    if dot(perturbed, perturbed) < 1e-8 {
+        return n;
+    }
+    return normalize(perturbed);
 }
 
 fn shadow_transmittance(orig_in: vec3<f32>, dir: vec3<f32>, t_max: f32) -> f32 {
@@ -519,6 +603,7 @@ fn eval_brdf(
     albedo: vec3<f32>,
     f0: vec3<f32>,
     mat: GpuMaterial,
+    metallic: f32,
     roughness: f32,
     sheen: f32,
 ) -> vec3<f32> {
@@ -534,7 +619,7 @@ fn eval_brdf(
     let g = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
     let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - hdv, 5.0);
     let spec = (ndf * g * fresnel) / max(4.0 * ndv * ndl, 1e-3);
-    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - mat.pbr.x) * (1.0 - mat.surface.x);
+    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * (1.0 - mat.surface.x);
     var brdf = kd * albedo / PI + spec;
     if sheen > 0.01 {
         let inv_r = 1.0 / max(roughness * roughness, 0.08);
@@ -545,15 +630,153 @@ fn eval_brdf(
     return brdf;
 }
 
+fn pt_softbox(d: vec3<f32>, center: vec3<f32>, size: f32, sharpness: f32) -> f32 {
+    let cd = dot(d, normalize(center));
+    let ang = acos(clamp(cd, -1.0, 1.0));
+    return pow(1.0 - smoothstep(size * 0.45, size, ang), sharpness);
+}
+
+fn unpack_rgbe(word: u32) -> vec3<f32> {
+    let e = (word >> 24u) & 0xFFu;
+    if e == 0u {
+        return vec3<f32>(0.0);
+    }
+    let scale = exp2(f32(i32(e) - 128)) / 255.0;
+    let r = f32(word & 0xFFu) * scale;
+    let g = f32((word >> 8u) & 0xFFu) * scale;
+    let b = f32((word >> 16u) & 0xFFu) * scale;
+    return vec3<f32>(r, g, b);
+}
+
+fn sample_env_hdri(dir: vec3<f32>) -> vec3<f32> {
+    let off = u32(params.env_info.x);
+    let ew = u32(params.env_info.y);
+    let eh = u32(params.env_info.z);
+    let yaw = params.env_info.w;
+    let cs = cos(yaw);
+    let sn = sin(yaw);
+    let d = normalize(dir);
+    let r = vec3<f32>(d.x * cs - d.z * sn, d.y, d.z * cs + d.x * sn);
+    let u = fract(atan2(r.z, r.x) / TAU + 0.5);
+    let v = clamp(acos(clamp(r.y, -1.0, 1.0)) / PI, 0.0, 1.0);
+    let fx = u * f32(ew);
+    let fy = v * f32(eh - 1u);
+    let x0 = u32(floor(fx)) % ew;
+    let x1 = (x0 + 1u) % ew;
+    let y0 = min(u32(floor(fy)), eh - 1u);
+    let y1 = min(y0 + 1u, eh - 1u);
+    let tx = fx - floor(fx);
+    let ty = fy - floor(fy);
+    let c00 = unpack_rgbe(tex_pixels[off + y0 * ew + x0]);
+    let c10 = unpack_rgbe(tex_pixels[off + y0 * ew + x1]);
+    let c01 = unpack_rgbe(tex_pixels[off + y1 * ew + x0]);
+    let c11 = unpack_rgbe(tex_pixels[off + y1 * ew + x1]);
+    return max(mix(mix(c00, c10, tx), mix(c01, c11, tx), ty), vec3<f32>(0.0));
+}
+
+fn env_cdf_f32(idx: u32) -> f32 {
+    return bitcast<f32>(tex_pixels[idx]);
+}
+
+fn env_pdf_dir(dir: vec3<f32>) -> f32 {
+    if params.env_cdf.x < 0.0 || params.env_cdf.w <= 1e-6 {
+        return 0.0;
+    }
+    let off = u32(params.env_cdf.x);
+    let cw = u32(params.env_cdf.y);
+    let ch = u32(params.env_cdf.z);
+    let yaw = params.env_info.w;
+    let cs = cos(yaw);
+    let sn = sin(yaw);
+    let d = normalize(dir);
+    let r = vec3<f32>(d.x * cs - d.z * sn, d.y, d.z * cs + d.x * sn);
+    let u = fract(atan2(r.z, r.x) / TAU + 0.5);
+    let theta = acos(clamp(r.y, -1.0, 1.0));
+    let v = clamp(theta / PI, 0.0, 1.0);
+    let x = min(u32(floor(u * f32(cw))), cw - 1u);
+    let y = min(u32(floor(v * f32(ch))), ch - 1u);
+    let r_cur = env_cdf_f32(off + y);
+    let r_prev = select(env_cdf_f32(off + y - 1u), 0.0, y == 0u);
+    let row_p = max(r_cur - r_prev, 0.0);
+    let c_base = off + ch + y * cw;
+    let c_cur = env_cdf_f32(c_base + x);
+    let c_prev = select(env_cdf_f32(c_base + x - 1u), 0.0, x == 0u);
+    let col_p = max(c_cur - c_prev, 0.0);
+    let sin_t = max(sin(theta), 1e-4);
+    return (row_p * col_p) * f32(cw * ch) / (2.0 * PI * PI * sin_t);
+}
+
+struct EnvSample {
+    dir: vec3<f32>,
+    rad: vec3<f32>,
+    pdf: f32,
+};
+
+fn sample_env_importance(u1_in: f32, u2_in: f32) -> EnvSample {
+    let off = u32(params.env_cdf.x);
+    let cw = u32(params.env_cdf.y);
+    let ch = u32(params.env_cdf.z);
+    let u1 = clamp(u1_in, 0.0, 0.999999);
+    let u2 = clamp(u2_in, 0.0, 0.999999);
+    // Binary search row CDF
+    var lo = 0u;
+    var hi = ch - 1u;
+    for (var i = 0; i < 8; i++) {
+        if lo >= hi { break; }
+        let mid = (lo + hi) >> 1u;
+        if env_cdf_f32(off + mid) < u2 { lo = mid + 1u; } else { hi = mid; }
+    }
+    let y = lo;
+    // Binary search column CDF for row y
+    let c_base = off + ch + y * cw;
+    lo = 0u;
+    hi = cw - 1u;
+    for (var i = 0; i < 9; i++) {
+        if lo >= hi { break; }
+        let mid = (lo + hi) >> 1u;
+        if env_cdf_f32(c_base + mid) < u1 { lo = mid + 1u; } else { hi = mid; }
+    }
+    let x = lo;
+    let u = (f32(x) + 0.5) / f32(cw);
+    let v = (f32(y) + 0.5) / f32(ch);
+    let theta = PI * v;
+    let phi = (u - 0.5) * TAU;
+    let sy = sin(theta);
+    let local_d = vec3<f32>(cos(phi) * sy, cos(theta), sin(phi) * sy);
+    let yaw = -params.env_info.w;
+    let cs = cos(yaw);
+    let sn = sin(yaw);
+    let dir = normalize(vec3<f32>(local_d.x * cs - local_d.z * sn, local_d.y, local_d.z * cs + local_d.x * sn));
+    let rad = sample_env_hdri(dir);
+    let pdf = env_pdf_dir(dir);
+    return EnvSample(dir, rad, pdf);
+}
+
 fn eval_sky(dir: vec3<f32>, primary: bool) -> vec3<f32> {
+    if params.env_info.x >= 0.0 && params.env_info.y > 0.0 {
+        let rad = sample_env_hdri(dir);
+        let scale = select(
+            max(params.sky_top.w, 0.0),
+            select(max(params.sky_top.w, 0.85), 0.0, params.sky_top.w <= 0.001),
+            primary
+        );
+        return rad * scale;
+    }
     let top = srgb_to_linear(params.sky_top.xyz);
     let hor = srgb_to_linear(params.sky_hor.xyz);
     let t = pow(clamp(dir.y, 0.0, 1.0), 0.75);
-    let base = mix(hor, top, t);
+    var base = mix(hor, top, t);
     if primary {
         return base;
     }
-    return base * (0.65 + max(params.sky_top.w, 0.0) * 1.4);
+    let d = normalize(dir);
+    let floor_l = vec3<f32>(0.08, 0.08, 0.09);
+    var env = mix(floor_l, base, smoothstep(-0.35, 0.12, d.y));
+    env += vec3<f32>(2.4, 2.25, 2.0) * pt_softbox(d, vec3<f32>(-0.72, 0.38, 0.58), 0.58, 2.0);
+    env += vec3<f32>(1.55, 1.75, 2.10) * pt_softbox(d, vec3<f32>(0.78, 0.28, 0.54), 0.50, 2.0);
+    env += vec3<f32>(1.35, 1.40, 1.50) * pt_softbox(d, vec3<f32>(0.0, 0.92, 0.15), 0.65, 2.2);
+    env += vec3<f32>(1.25, 1.20, 1.12) * pt_softbox(d, vec3<f32>(0.42, 0.45, -0.78), 0.52, 2.0);
+    return env * (0.45 + max(params.sky_top.w, 0.0) * 1.15);
 }
 
 fn eval_direct_lights(
@@ -563,6 +786,7 @@ fn eval_direct_lights(
     v: vec3<f32>,
     albedo: vec3<f32>,
     mat: GpuMaterial,
+    metallic: f32,
     roughness: f32,
     sheen: f32,
     rng: ptr<function, u32>,
@@ -571,7 +795,7 @@ fn eval_direct_lights(
     let ndv = max(dot(n, v), 1e-4);
     let ior = clamp(mat.surface.y, 1.0, 2.5);
     let f0_d = pow((ior - 1.0) / (ior + 1.0), 2.0);
-    let f0 = mix(vec3<f32>(f0_d), albedo, mat.pbr.x);
+    let f0 = mix(vec3<f32>(f0_d), albedo, metallic);
     let sun_half_rad = params.sky_hor.w;
 
     let n_lights = min(params.counts.y, 8u);
@@ -613,7 +837,7 @@ fn eval_direct_lights(
             continue;
         }
         let li = lgt.color_int.xyz * lgt.color_int.w * atten * vis;
-        out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat, roughness, sheen) * li * ndl;
+        out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat, metallic, roughness, sheen) * li * ndl;
     }
 
     // Rectangular area softbox light
@@ -637,7 +861,37 @@ fn eval_direct_lights(
                 let area = params.rect_pos.w * params.rect_norm.w;
                 let atten = facing * area / max(dist * dist, 0.01);
                 let li = params.rect_col.xyz * params.rect_col.w * atten * vis;
-                out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat, roughness, sheen) * li * ndl;
+                out += eval_brdf(n, v, l_dir, ndv, ndl, albedo, f0, mat, metallic, roughness, sheen) * li * ndl;
+            }
+        }
+    }
+
+    // HDRI Environment Next-Event Estimation with Power Heuristic MIS
+    if params.env_cdf.x >= 0.0 && params.env_info.x >= 0.0 && params.sky_top.w > 0.001 {
+        let u1 = rng_next(rng);
+        let u2 = rng_next(rng);
+        let es = sample_env_importance(u1, u2);
+        let ndl = dot(n, es.dir);
+        if ndl > 0.0 && es.pdf > 1e-5 {
+            let vis = shadow_transmittance(pos + geom_n * 3e-4, es.dir, 1e4);
+            if vis > 0.0 {
+                let h = normalize(v + es.dir);
+                let ndh = max(dot(n, h), 0.0);
+                let hdv = max(dot(h, v), 1e-4);
+                let a = roughness * roughness;
+                let a2 = a * a;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / max(PI * denom * denom, 1e-5);
+                let spec_w = max(f0.x, max(f0.y, f0.z)) * (1.0 - roughness * 0.55);
+                let diff_w = (1.0 - metallic) * max(max(albedo.x, max(albedo.y, albedo.z)), 0.05);
+                let sp = max(clamp(spec_w / max(spec_w + diff_w, 1e-4), 0.08, 0.85), metallic * 0.9);
+                let pdf_bsdf = sp * ndf * ndh / (4.0 * hdv) + (1.0 - sp) * ndl / PI;
+                let pe2 = es.pdf * es.pdf;
+                let mis = pe2 / max(pe2 + pdf_bsdf * pdf_bsdf, 1e-8);
+                let li = es.rad * params.sky_top.w * vis;
+                let contrib = eval_brdf(n, v, es.dir, ndv, ndl, albedo, f0, mat, metallic, roughness, sheen) * li * ndl * (mis / es.pdf);
+                let peak = max(contrib.x, max(contrib.y, contrib.z));
+                out += select(contrib, contrib * (12.0 / peak), peak > 12.0);
             }
         }
     }
@@ -697,6 +951,8 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var throughput = vec3<f32>(1.0);
         var radiance = vec3<f32>(0.0);
         var hit_alpha = 0.0;
+        var prev_bsdf_pdf = 0.0;
+        var prev_specular = false;
 
         for (var bounce = 0u; bounce <= max_bounces; bounce++) {
             let hit = intersect_scene(orig, dir, 1e-4, 1e4);
@@ -709,13 +965,20 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         radiance += throughput * eval_sky(dir, true);
                     }
                 } else {
-                    radiance += throughput * eval_sky(dir, false);
+                    var mis = 1.0;
+                    if !prev_specular && prev_bsdf_pdf > 0.0 && params.env_cdf.x >= 0.0 {
+                        let pdf_env = env_pdf_dir(dir);
+                        let a = prev_bsdf_pdf * prev_bsdf_pdf;
+                        mis = a / max(a + pdf_env * pdf_env, 1e-8);
+                    }
+                    radiance += throughput * eval_sky(dir, false) * mis;
                 }
                 break;
             }
 
             let mat = materials[hit.mat_idx];
             let surf = eval_surface(mat, hit.uv, hit.pos);
+            let n = perturb_hit_normal(hit, mat, surf.uv);
 
             if bounce == 0u {
                 if !transparent_bg {
@@ -723,29 +986,28 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else if mat.surface.x > 0.01 {
                     let ior = clamp(mat.surface.y, 1.0, 2.5);
                     let f0_g = pow((ior - 1.0) / (ior + 1.0), 2.0);
-                    let ndv_g = clamp(dot(hit.normal, -dir), 0.0, 1.0);
+                    let ndv_g = clamp(dot(n, -dir), 0.0, 1.0);
                     let fr = f0_g + (1.0 - f0_g) * pow(1.0 - ndv_g, 5.0);
                     hit_alpha = clamp(max(1.0 - mat.surface.x, fr * 0.85 + 0.18), 0.12, 1.0);
                 } else {
                     hit_alpha = clamp(mat.base_color.w, 0.0, 1.0);
                 }
-                g_ad += vec4<f32>(surf.albedo, hit.t);
-                g_nh += vec4<f32>(hit.normal, 1.0);
+                g_ad += vec4<f32>(surf.albedo + surf.emissive, hit.t);
+                g_nh += vec4<f32>(n, 1.0);
             } else if transparent_bg && mat.surface.x < 0.01 {
                 hit_alpha = max(hit_alpha, clamp(mat.base_color.w, 0.0, 1.0));
             }
 
-            if dot(mat.emissive_shadow.xyz, mat.emissive_shadow.xyz) > 0.0 {
-                radiance += throughput * mat.emissive_shadow.xyz;
+            if dot(surf.emissive, surf.emissive) > 0.0 {
+                radiance += throughput * surf.emissive;
             }
 
-            let n = hit.normal;
             let view_dir = -dir;
             let ndv = max(dot(n, view_dir), 1e-4);
 
             if mat.surface.x < 0.85 || surf.roughness > 0.12 {
                 let direct = eval_direct_lights(
-                    hit.pos, n, hit.geom_n, view_dir, surf.albedo, mat, surf.roughness, surf.sheen, &rng
+                    hit.pos, n, hit.geom_n, view_dir, surf.albedo, mat, surf.metallic, surf.roughness, surf.sheen, &rng
                 );
                 radiance += throughput * direct;
             }
@@ -771,6 +1033,8 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cos_i = min(ndv, 1.0);
                 let sin2_t = eta * eta * (1.0 - cos_i * cos_i);
                 let micro_n = sample_ggx_normal(n, surf.roughness * 0.5, &rng);
+                prev_specular = true;
+                prev_bsdf_pdf = 0.0;
                 if sin2_t > 1.0 || rng_next(&rng) < fresnel {
                     orig = hit.pos + hit.geom_n * 3e-4;
                     dir = normalize(reflect(dir, micro_n));
@@ -790,9 +1054,11 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             let ior = clamp(mat.surface.y, 1.0, 2.5);
             let f0_d = pow((ior - 1.0) / (ior + 1.0), 2.0);
-            let f0 = mix(vec3<f32>(f0_d), surf.albedo, mat.pbr.x);
+            let f0 = mix(vec3<f32>(f0_d), surf.albedo, surf.metallic);
             let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 5.0);
-            let spec_prob = max(clamp(max(fresnel.x, max(fresnel.y, fresnel.z)), 0.08, 0.96), mat.pbr.x);
+            let spec_w = max(fresnel.x, max(fresnel.y, fresnel.z)) * (1.0 - surf.roughness * 0.55);
+            let diff_w = (1.0 - surf.metallic) * max(max(surf.albedo.x, max(surf.albedo.y, surf.albedo.z)), 0.05);
+            let spec_prob = max(clamp(spec_w / max(spec_w + diff_w, 1e-4), 0.08, 0.85), surf.metallic * 0.9);
 
             if rng_next(&rng) < spec_prob {
                 let half_n = sample_ggx_normal(n, surf.roughness, &rng);
@@ -800,17 +1066,28 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if dot(next_dir, hit.geom_n) <= 0.0 {
                     break;
                 }
-                throughput *= fresnel / spec_prob;
+                let ndh = max(dot(n, half_n), 0.0);
+                let hdv = max(dot(half_n, view_dir), 1e-4);
+                let a = surf.roughness * surf.roughness;
+                let a2 = a * a;
+                let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / max(PI * denom * denom, 1e-5);
+                prev_bsdf_pdf = max(spec_prob * ndf * ndh / (4.0 * hdv), 1e-4);
+                prev_specular = surf.roughness < 0.06;
+                throughput *= (fresnel * mix(1.0, surf.ao, 0.45)) / spec_prob;
                 orig = hit.pos + hit.geom_n * 3e-4;
                 dir = next_dir;
             } else {
                 let next_dir = sample_cosine_hemisphere(n, &rng);
-                let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - mat.pbr.x);
+                let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - surf.metallic);
                 var sheen_boost = vec3<f32>(0.0);
                 if surf.sheen > 0.01 {
-                    sheen_boost = srgb_to_linear(mat.sheen_tint.xyz) * pow(1.0 - ndv, 3.0) * surf.sheen * 0.28;
+                    let s_f = pow(1.0 - ndv, 4.0) * surf.sheen * 0.10 * (1.0 - surf.metallic);
+                    sheen_boost = mix(surf.albedo, srgb_to_linear(mat.sheen_tint.xyz), 0.5) * s_f;
                 }
-                throughput *= (kd * surf.albedo + sheen_boost) / max(1.0 - spec_prob, 0.05);
+                prev_bsdf_pdf = max((1.0 - spec_prob) * max(dot(next_dir, n), 0.0) / PI, 1e-4);
+                prev_specular = false;
+                throughput *= ((kd * surf.albedo + sheen_boost) * surf.ao) / max(1.0 - spec_prob, 0.15);
                 orig = hit.pos + hit.geom_n * 3e-4;
                 dir = next_dir;
             }

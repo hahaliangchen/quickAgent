@@ -153,7 +153,10 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
             uses_emissive_strength = true;
             mat["extensions"]["KHR_materials_emissive_strength"] = json!({"emissiveStrength": strength});
         }
-        if base[3] < 1.0 {
+        if m.alpha_cutoff > 0.0 {
+            mat["alphaMode"] = json!("MASK");
+            mat["alphaCutoff"] = json!(m.alpha_cutoff.clamp(0.01, 0.99));
+        } else if base[3] < 1.0 {
             mat["alphaMode"] = json!("BLEND");
         }
         // Reuse one PNG and texture per scene slot, including packed ORM images.
@@ -310,6 +313,13 @@ pub fn import_glb_scene_assets(
     let doc: Value = serde_json::from_slice(
         json_slice.ok_or_else(|| anyhow::anyhow!("GLB 缺少 JSON 区块"))?,
     )?;
+    if let Some(req_exts) = doc["extensionsRequired"].as_array()
+        && req_exts
+            .iter()
+            .any(|v| v.as_str() == Some("KHR_draco_mesh_compression"))
+    {
+        bail!("该 GLB 使用了 Draco 网格压缩 (KHR_draco_mesh_compression)，请先在 Blender / gltf-transform 中解压后重新导入");
+    }
     let bin = bin_slice.unwrap_or(&[]);
     let buffer_views = doc["bufferViews"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let accessors = doc["accessors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -416,7 +426,15 @@ pub fn import_glb_scene_assets(
                 .as_u64()
                 .map(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize))
                 .unwrap_or_default();
+            let raw_tangents = prim["attributes"]["TANGENT"]
+                .as_u64()
+                .map(|i| read_vec4_accessor(accessors, buffer_views, bin, i as usize))
+                .unwrap_or_default();
             let uvs = prim["attributes"]["TEXCOORD_0"]
+                .as_u64()
+                .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+                .unwrap_or_default();
+            let uv1s = prim["attributes"]["TEXCOORD_1"]
                 .as_u64()
                 .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
                 .unwrap_or_default();
@@ -429,7 +447,13 @@ pub fn import_glb_scene_assets(
                 continue;
             }
 
+            let det_sign = if world.determinant() < 0.0 { -1.0 } else { 1.0 };
             let mut verts = Vec::with_capacity(positions.len());
+            let mut out_tangents = if raw_tangents.len() == positions.len() {
+                Vec::with_capacity(positions.len())
+            } else {
+                Vec::new()
+            };
             for (vi, &p) in positions.iter().enumerate() {
                 let wp = world.transform_point3(Vec3::from_array(p));
                 let wn = normals
@@ -439,6 +463,16 @@ pub fn import_glb_scene_assets(
                     .unwrap_or(Vec3::Y);
                 let uv = uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
                 verts.push(Vertex3D::new(wp.to_array(), wn.to_array(), uv));
+                if raw_tangents.len() == positions.len() {
+                    let rt = raw_tangents[vi];
+                    let wt = world.transform_vector3(Vec3::new(rt[0], rt[1], rt[2])).normalize_or_zero();
+                    let w = if rt[3] < 0.0 { -1.0 } else { 1.0 } * det_sign;
+                    if wt.length_squared() > 1e-6 {
+                        out_tangents.push([wt.x, wt.y, wt.z, w]);
+                    } else {
+                        out_tangents.push([0.0, 0.0, 0.0, 0.0]);
+                    }
+                }
             }
             // Compute flat face normals if source GLB had no NORMAL attribute
             if normals.is_empty() {
@@ -461,19 +495,29 @@ pub fn import_glb_scene_assets(
                 }
                 verts = flat_verts;
                 indices = flat_idx;
+                out_tangents.clear();
             }
 
             let mat = parse_glb_material(
                 materials,
                 prim["material"].as_u64().map(|v| v as usize),
-                &|i| (uvs.len() == positions.len()).then(|| resolve_tex_slot(i)).flatten(),
+                &|i| (uvs.len() == positions.len() || uv1s.len() == positions.len()).then(|| resolve_tex_slot(i)).flatten(),
             );
             let label = if prims.len() > 1 {
                 format!("{node_name}_{pi}")
             } else {
                 node_name.to_owned()
             };
-            out.push((label, MeshData::from_parts(verts, indices), mat));
+            let mut mesh_data = MeshData::from_parts(verts, indices);
+            if uv1s.len() == mesh_data.vertices.len() {
+                mesh_data.uv1 = uv1s;
+            }
+            if out_tangents.len() == mesh_data.vertices.len() {
+                mesh_data.tangents = out_tangents;
+            } else if uvs.len() == positions.len() && mat.normal_tex.is_some() {
+                mesh_data.ensure_tangents();
+            }
+            out.push((label, mesh_data, mat));
         }
     };
 
@@ -555,8 +599,8 @@ fn parse_glb_material(
     let pbr = &m["pbrMetallicRoughness"];
     let factor = |v: &Value| v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
     let texture = |info: &Value| {
-        // Don't silently substitute UV0 for a different coordinate set.
-        if info["texCoord"].as_u64().unwrap_or(0) != 0 {
+        let tc = info["texCoord"].as_u64().unwrap_or(0);
+        if tc > 1 {
             return None;
         }
         resolve_tex(usize::try_from(info["index"].as_u64()?).ok()?)
@@ -565,15 +609,92 @@ fn parse_glb_material(
     for c in &mut base[..3] {
         *c = linear_to_srgb(*c).clamp(0.0, 1.0);
     }
-    let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"]
+    let alpha_mode = m["alphaMode"].as_str().unwrap_or("OPAQUE");
+    let alpha_cutoff = match alpha_mode {
+        "MASK" => m["alphaCutoff"].as_f64().unwrap_or(0.5).clamp(0.01, 0.99) as f32,
+        "OPAQUE" => {
+            // Ignore alpha on opaque glTF materials so irrelevant mask alpha never triggers sorting bugs.
+            base[3] = 1.0;
+            0.0
+        }
+        _ => 0.0,
+    };
+    let exts = &m["extensions"];
+    let transmission = exts["KHR_materials_transmission"]["transmissionFactor"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0) as f32;
+    let ior = exts["KHR_materials_ior"]["ior"]
+        .as_f64()
+        .unwrap_or(1.5)
+        .clamp(1.0, 2.5) as f32;
+    let sheen_ext = &exts["KHR_materials_sheen"];
+    let (sheen, sheen_tint) = if sheen_ext.is_object() {
+        let sc: [f32; 3] = std::array::from_fn(|i| {
+            linear_to_srgb(sheen_ext["sheenColorFactor"][i].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32)
+        });
+        let mag = sc[0].max(sc[1]).max(sc[2]);
+        (mag.clamp(0.0, 1.0), if mag > 0.001 { sc } else { [0.95, 0.95, 0.97] })
+    } else {
+        (0.0, [0.95, 0.95, 0.97])
+    };
+    let aniso_ext = &exts["KHR_materials_anisotropy"];
+    let anisotropy = aniso_ext["anisotropyStrength"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .clamp(-1.0, 1.0) as f32;
+    let anisotropy_rotation_deg = aniso_ext["anisotropyRotation"]
+        .as_f64()
+        .unwrap_or(0.0)
+        .to_degrees() as f32;
+    let roughness = factor(&pbr["roughnessFactor"]);
+    let (clearcoat, clearcoat_roughness) = if exts["KHR_materials_clearcoat"].is_object() {
+        let cc = exts["KHR_materials_clearcoat"]["clearcoatFactor"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let cc_r = exts["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"]
+            .as_f64()
+            .unwrap_or(0.08)
+            .clamp(0.02, 1.0) as f32;
+        (cc, cc_r)
+    } else {
+        (0.0, 0.08)
+    };
+    let xform = [&pbr["baseColorTexture"], &pbr["metallicRoughnessTexture"], &m["normalTexture"]]
+        .into_iter()
+        .find_map(|info| {
+            let xf = &info["extensions"]["KHR_texture_transform"];
+            xf.is_object().then_some(xf)
+        });
+    let (uv_scale, uv_offset, uv_rotation_deg) = if let Some(xf) = xform {
+        let sx = xf["scale"][0].as_f64().unwrap_or(1.0) as f32;
+        let sy = xf["scale"][1].as_f64().unwrap_or(1.0) as f32;
+        let ox = xf["offset"][0].as_f64().unwrap_or(0.0) as f32;
+        let oy = xf["offset"][1].as_f64().unwrap_or(0.0) as f32;
+        let rot = xf["rotation"].as_f64().unwrap_or(0.0).to_degrees() as f32;
+        (((sx + sy) * 0.5).clamp(0.05, 100.0), [ox, oy], rot)
+    } else {
+        (1.0, [0.0, 0.0], 0.0)
+    };
+    let strength = exts["KHR_materials_emissive_strength"]["emissiveStrength"]
         .as_f64().unwrap_or(1.0).max(0.0) as f32;
     PbrMaterial {
         base_color: base,
         metallic: factor(&pbr["metallicFactor"]),
-        roughness: factor(&pbr["roughnessFactor"]),
+        roughness,
         emissive: std::array::from_fn(|i| {
             m["emissiveFactor"][i].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32 * strength
         }),
+        uv_scale,
+        uv_offset,
+        uv_rotation_deg,
+        transmission,
+        ior,
+        anisotropy,
+        anisotropy_rotation_deg,
+        sheen,
+        sheen_tint,
         base_color_tex: texture(&pbr["baseColorTexture"]),
         metallic_roughness_tex: texture(&pbr["metallicRoughnessTexture"]),
         normal_tex: texture(&m["normalTexture"]),
@@ -581,6 +702,9 @@ fn parse_glb_material(
         occlusion_tex: texture(&m["occlusionTexture"]),
         occlusion_strength: factor(&m["occlusionTexture"]["strength"]),
         emissive_tex: texture(&m["emissiveTexture"]),
+        alpha_cutoff,
+        clearcoat,
+        clearcoat_roughness,
         ..PbrMaterial::default()
     }
 }
@@ -608,6 +732,29 @@ fn accessor_slice<'a>(
         return None;
     }
     Some((slice, count, stride, comp))
+}
+
+fn read_vec4_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize) -> Vec<[f32; 4]> {
+    let Some((slice, count, stride, comp)) = accessor_slice(accessors, bvs, bin, idx) else {
+        return Vec::new();
+    };
+    if comp != 5126 {
+        return Vec::new();
+    }
+    let step = stride.max(16);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * step;
+        if o + 16 > slice.len() {
+            break;
+        }
+        let x = f32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
+        let y = f32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap());
+        let z = f32::from_le_bytes(slice[o + 8..o + 12].try_into().unwrap());
+        let w = f32::from_le_bytes(slice[o + 12..o + 16].try_into().unwrap());
+        out.push([x, y, z, w]);
+    }
+    out
 }
 
 fn read_vec3_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize) -> Vec<[f32; 3]> {
@@ -700,6 +847,128 @@ fn read_indices_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: us
     out
 }
 
+fn read_scalar_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usize) -> Vec<f32> {
+    let Some((slice, count, stride, comp)) = accessor_slice(accessors, bvs, bin, idx) else {
+        return Vec::new();
+    };
+    if comp != 5126 {
+        return Vec::new();
+    }
+    let step = stride.max(4);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * step;
+        if o + 4 > slice.len() {
+            break;
+        }
+        out.push(f32::from_le_bytes(slice[o..o + 4].try_into().unwrap()));
+    }
+    out
+}
+
+/// Import standard glTF 2.0 node keyframe animations (`translation`, `rotation`, `scale`)
+/// into `scene.timeline` mapped at `fps` (default 30 FPS). Returns imported keyframe count.
+pub fn import_glb_animations(
+    glb_path: &Path,
+    scene: &mut Scene3D,
+    node_ids_by_name: &std::collections::HashMap<String, u64>,
+    fps: f32,
+) -> Result<usize> {
+    let data = std::fs::read(glb_path)?;
+    if data.len() < 20 {
+        return Ok(0);
+    }
+    let mut pos = 12usize;
+    let mut json_slice = None;
+    let mut bin_slice = None;
+    while pos + 8 <= data.len() {
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        if pos + len > data.len() {
+            break;
+        }
+        match kind {
+            CHUNK_JSON => json_slice = Some(&data[pos..pos + len]),
+            CHUNK_BIN => bin_slice = Some(&data[pos..pos + len]),
+            _ => {}
+        }
+        pos += len;
+    }
+    let Some(js) = json_slice else { return Ok(0) };
+    let doc: Value = serde_json::from_slice(js)?;
+    let bin = bin_slice.unwrap_or(&[]);
+    let Some(anims) = doc["animations"].as_array() else { return Ok(0) };
+    let nodes = doc["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let bvs = doc["bufferViews"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let accs = doc["accessors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let fps = fps.clamp(1.0, 120.0);
+    let mut imported = 0usize;
+    if let Some(anim) = anims.first()
+        && let Some(channels) = anim["channels"].as_array()
+        && let Some(samplers) = anim["samplers"].as_array()
+    {
+        let mut by_node_frame: std::collections::BTreeMap<(u64, u32), crate::Transform3D> =
+            std::collections::BTreeMap::new();
+        for ch in channels {
+            let Some(ni) = ch["target"]["node"].as_u64().map(|v| v as usize) else { continue };
+            let Some(si) = ch["sampler"].as_u64().map(|v| v as usize) else { continue };
+            let Some(path) = ch["target"]["path"].as_str() else { continue };
+            let Some(node_name) = nodes.get(ni).and_then(|n| n["name"].as_str()) else { continue };
+            let Some(&node_id) = node_ids_by_name.get(node_name) else { continue };
+            let Some(base_t) = scene.nodes.iter().find(|n| n.id == node_id).map(|n| n.transform) else { continue };
+            let Some(sampler) = samplers.get(si) else { continue };
+            let times = sampler["input"]
+                .as_u64()
+                .map(|i| read_scalar_accessor(accs, bvs, bin, i as usize))
+                .unwrap_or_default();
+            let Some(out_acc) = sampler["output"].as_u64().map(|i| i as usize) else { continue };
+            match path {
+                "translation" => {
+                    let vals = read_vec3_accessor(accs, bvs, bin, out_acc);
+                    for (t, v) in times.into_iter().zip(vals) {
+                        let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
+                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
+                        entry.position = v;
+                    }
+                }
+                "rotation" => {
+                    let vals = read_vec4_accessor(accs, bvs, bin, out_acc);
+                    for (t, q) in times.into_iter().zip(vals) {
+                        let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
+                        let quat = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+                        let (rx, ry, rz) = quat.to_euler(glam::EulerRot::XYZ);
+                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
+                        entry.rotation_deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                    }
+                }
+                "scale" => {
+                    let vals = read_vec3_accessor(accs, bvs, bin, out_acc);
+                    for (t, v) in times.into_iter().zip(vals) {
+                        let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
+                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
+                        entry.scale = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ((node_id, frame), tr) in by_node_frame {
+            if scene
+                .timeline
+                .set_node_keyframe(node_id, frame, tr, crate::Interpolation::Linear)
+                .is_ok()
+            {
+                imported += 1;
+            }
+        }
+    }
+    if imported > 0 {
+        scene.bump_revision();
+    }
+    Ok(imported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,16 +978,48 @@ mod tests {
         let old: PbrMaterial = serde_json::from_value(json!({"base_color_tex": 3})).unwrap();
         assert_eq!(old, PbrMaterial { base_color_tex: Some(3), ..Default::default() });
         let material = json!({
-            "normalTexture": {"index": 1, "texCoord": 1},
-            "emissiveTexture": {"index": 0}
+            "normalTexture": {"index": 1, "texCoord": 2},
+            "emissiveTexture": {"index": 0},
+            "occlusionTexture": {"index": 2, "texCoord": 1}
         });
         let m = parse_glb_material(&[material], Some(0), &|i| Some(i as u32));
         assert_eq!(m.base_color, [1.0; 4]);
         assert_eq!((m.metallic, m.roughness), (1.0, 1.0));
         assert_eq!(m.normal_tex, None);
+        assert_eq!(m.occlusion_tex, Some(2));
         assert_eq!(m.emissive_tex, Some(0));
         assert_eq!(m.emissive, [0.0; 3]);
         assert_eq!((m.normal_scale, m.occlusion_strength), (1.0, 1.0));
+        let ext_mat = json!({
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.35,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 0.2],
+                "baseColorTexture": {
+                    "index": 0,
+                    "extensions": { "KHR_texture_transform": { "scale": [2.0, 2.0], "offset": [0.1, 0.2] } }
+                }
+            },
+            "extensions": {
+                "KHR_materials_transmission": { "transmissionFactor": 0.85 },
+                "KHR_materials_ior": { "ior": 1.45 },
+                "KHR_materials_sheen": { "sheenColorFactor": [0.5, 0.5, 0.5] },
+                "KHR_materials_anisotropy": { "anisotropyStrength": 0.6 }
+            }
+        });
+        let em = parse_glb_material(&[ext_mat], Some(0), &|i| Some(i as u32));
+        assert!((em.alpha_cutoff - 0.35).abs() < 1e-5);
+        assert!((em.transmission - 0.85).abs() < 1e-5);
+        assert!((em.ior - 1.45).abs() < 1e-5);
+        assert!(em.sheen > 0.5);
+        assert!((em.anisotropy - 0.6).abs() < 1e-5);
+        assert!((em.uv_scale - 2.0).abs() < 1e-5);
+        assert!((em.uv_offset[0] - 0.1).abs() < 1e-5);
+        let opaque_mat = json!({
+            "alphaMode": "OPAQUE",
+            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 0.1] }
+        });
+        assert_eq!(parse_glb_material(&[opaque_mat], Some(0), &|_| None).base_color[3], 1.0);
     }
 
     #[test]

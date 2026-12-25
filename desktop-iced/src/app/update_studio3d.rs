@@ -288,6 +288,9 @@ impl QuickAgentApp {
             Studio3DMessage::PanDelta { dx, dy, height } => {
                 self.state.studio3d.navigation_camera().pan_viewport(dx, dy, height);
             }
+            Studio3DMessage::FlyCamera { forward, right, up } => {
+                self.state.studio3d.navigation_camera().fly(forward, right, up);
+            }
             Studio3DMessage::ZoomAt { lines, norm_x, norm_y, aspect } => {
                 self.state.studio3d.navigation_camera().zoom_at(lines, norm_x, norm_y, aspect);
             }
@@ -632,8 +635,10 @@ impl QuickAgentApp {
                             self.state.studio3d.scene.textures.extend(textures);
                             let count = items.len();
                             let mut last_id = None;
+                            let mut imported_bounds = qa_3d_core::Aabb3::empty();
                             for (name, mesh, mut mat) in items {
                                 mat.relocate_textures(tex_base, tex_count);
+                                imported_bounds.merge(&mesh.aabb);
                                 let id = self.state.studio3d.scene.add_node(
                                     name,
                                     "导入资产",
@@ -644,6 +649,10 @@ impl QuickAgentApp {
                                 last_id = Some(id);
                             }
                             self.state.studio3d.scene.select_one(last_id);
+                            if imported_bounds.is_valid() {
+                                let aspect = self.state.studio3d.viewport_aspect;
+                                self.state.studio3d.navigation_camera().frame_bounds(imported_bounds, aspect);
+                            }
                             self.state.studio3d.current_file_path = Some(clean.replace('\\', "/"));
                             let msg = if tex_count > 0 {
                                 format!("成功导入 {count} 个 3D 网格（含 {tex_count} 张 PBR 纹理）")

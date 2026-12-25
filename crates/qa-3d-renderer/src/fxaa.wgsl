@@ -9,8 +9,10 @@ struct FxaaParams {
     prev_vp: mat4x4<f32>,
     eye: vec4<f32>,
     prev_eye: vec4<f32>,
-    photo: vec4<f32>, // .x = exposure_mul, .y = tone_mapping (0=ACES, 1=AgX, 2=Neutral), .z = transparent_bg
+    photo: vec4<f32>, // .x = exposure_mul, .y = tone_mapping (0=ACES, 1=AgX, 2=Neutral), .z = transparent_bg, .w = rendered_flag
     dof: vec4<f32>,   // .x = focus_distance, .y = coc_scale_px, .z = max_blur_px
+    atmo: vec4<f32>,  // .x = fog_density, .y = vignette, .z = bloom_strength, .w = color_temp
+    fog_color: vec4<f32>, // .rgb = sRGB fog color
 };
 
 @group(0) @binding(0) var<uniform> params: FxaaParams;
@@ -324,11 +326,40 @@ fn reconstruct(in: FxaaOut) -> vec3<f32> {
     let lit = linear / max(1.0 - 6.0 * peak, 0.001) + bounce(uv);
     let refl = screen_reflection(uv, lit);
     let bloomed = soft_emissive_bloom(uv, refl);
-    return apply_dof(uv, bloomed);
+    let dofed = apply_dof(uv, bloomed);
+    return apply_atmosphere(uv, dofed);
+}
+
+fn apply_atmosphere(uv: vec2<f32>, rgb: vec3<f32>) -> vec3<f32> {
+    var out = rgb;
+    // 1) Exponential distance fog (softly blends far geometry into atmosphere)
+    if params.atmo.x > 0.0005 && params.photo.z < 0.5 {
+        let dims = vec2<f32>(textureDimensions(positions));
+        let xy = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+        let d_raw = textureLoad(positions, xy, 0).w;
+        if d_raw > 0.001 {
+            let f = 1.0 - exp(-params.atmo.x * d_raw * d_raw * 0.045);
+            let fc = pow(clamp(params.fog_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+            out = mix(out, fc, clamp(f, 0.0, 0.92));
+        }
+    }
+    // 2) Warm/cool color temperature balance (-1 cool blue .. +1 warm gold)
+    let temp = clamp(params.atmo.w, -1.0, 1.0);
+    if abs(temp) > 0.001 {
+        let shift = vec3<f32>(1.0 + temp * 0.14, 1.0 + temp * 0.02, 1.0 - temp * 0.14);
+        out *= max(shift, vec3<f32>(0.65));
+    }
+    // 3) Subtle photographic edge vignette
+    if params.atmo.y > 0.001 {
+        let dist = length(uv - vec2<f32>(0.5)) * 1.4142135;
+        let vig = 1.0 - clamp(params.atmo.y, 0.0, 1.0) * smoothstep(0.32, 1.05, dist) * 0.65;
+        out *= vig;
+    }
+    return out;
 }
 
 fn soft_emissive_bloom(uv: vec2<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
-    if params.photo.w < 0.5 {
+    if params.photo.w < 0.5 || params.atmo.z <= 0.001 {
         return base_rgb;
     }
     let dims = vec2<f32>(textureDimensions(positions));
@@ -337,23 +368,30 @@ fn soft_emissive_bloom(uv: vec2<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
     var taps = array<vec2<f32>, 8>(
         vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
         vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
-        vec2<f32>( 2.2,  2.2), vec2<f32>(-2.2,  2.2),
-        vec2<f32>( 2.2, -2.2), vec2<f32>(-2.2, -2.2),
+        vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707),
+        vec2<f32>( 0.707, -0.707), vec2<f32>(-0.707, -0.707),
     );
-    for (var i = 0; i < 8; i++) {
-        let suv = clamp(uv + taps[i] * step * 2.2, vec2<f32>(0.001), vec2<f32>(0.999));
-        let sxy = clamp(vec2<i32>(suv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
-        if textureLoad(positions, sxy, 0).w <= 0.001 {
-            continue;
-        }
-        let s = unpack_light(textureSampleLevel(resolved_tex, resolved_sampler, suv, 0.0).rgb);
-        let peak = max(s.r, max(s.g, s.b));
-        if peak > 2.2 {
-            let excess = min((peak - 2.2) / max(peak, 0.001), 0.85);
-            glow += min(s * excess, vec3<f32>(3.0));
+    // Three-ring wide-kernel bloom (tight ~2.2px + mid ~7.2px + wide ~18.5px)
+    // emulating multi-mip Gaussian spill for warm lanterns, signage, and HUDs.
+    for (var ring = 0; ring < 3; ring++) {
+        let radius = select(select(2.2, 7.2, ring == 1), 18.5, ring == 2);
+        let ring_w = select(select(1.0, 0.72, ring == 1), 0.42, ring == 2);
+        let lo_thresh = select(select(0.95, 1.25, ring == 1), 1.55, ring == 2);
+        for (var i = 0; i < 8; i++) {
+            let suv = clamp(uv + taps[i] * step * radius, vec2<f32>(0.001), vec2<f32>(0.999));
+            let sxy = clamp(vec2<i32>(suv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+            if textureLoad(positions, sxy, 0).w <= 0.001 {
+                continue;
+            }
+            let s = unpack_light(textureSampleLevel(resolved_tex, resolved_sampler, suv, 0.0).rgb);
+            let peak = max(s.r, max(s.g, s.b));
+            if peak > lo_thresh {
+                let soft = smoothstep(lo_thresh, lo_thresh + 1.4, peak);
+                glow += min(s * soft, vec3<f32>(2.5)) * ring_w;
+            }
         }
     }
-    return base_rgb + glow * 0.045;
+    return base_rgb + glow * (0.028 * clamp(params.atmo.z, 0.0, 4.0));
 }
 
 fn display(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {

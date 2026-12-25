@@ -27,6 +27,13 @@ pub struct MeshData {
     pub vertices: Vec<Vertex3D>,
     pub indices: Vec<u32>,
     pub aabb: Aabb3,
+    /// Optional per-vertex world/object-space tangents (`[tx, ty, tz, handedness]`),
+    /// loaded from glTF `TANGENT` or computed smoothly via `compute_tangents()`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tangents: Vec<[f32; 4]>,
+    /// Optional secondary UV channel (`TEXCOORD_1`) used by glTF baked AO/lightmap textures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uv1: Vec<[f32; 2]>,
 }
 
 impl MeshData {
@@ -39,7 +46,64 @@ impl MeshData {
             vertices,
             indices,
             aabb,
+            tangents: Vec::new(),
+            uv1: Vec::new(),
         }
+    }
+
+    /// Compute smooth area-weighted vertex tangents with UV handedness (`±1.0`).
+    /// Preserves any existing `tangents` if lengths already match `vertices`.
+    pub fn ensure_tangents(&mut self) {
+        if self.tangents.len() == self.vertices.len() || self.vertices.is_empty() || self.indices.len() < 3 {
+            return;
+        }
+        let n_verts = self.vertices.len();
+        let mut acc_t = vec![Vec3::ZERO; n_verts];
+        let mut acc_b = vec![Vec3::ZERO; n_verts];
+        for tri in self.indices.chunks_exact(3) {
+            let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+                continue;
+            }
+            let v0 = self.vertices[i0];
+            let v1 = self.vertices[i1];
+            let v2 = self.vertices[i2];
+            let p0 = Vec3::from_array(v0.pos);
+            let p1 = Vec3::from_array(v1.pos);
+            let p2 = Vec3::from_array(v2.pos);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let du1 = v1.uv[0] - v0.uv[0];
+            let dv1 = v1.uv[1] - v0.uv[1];
+            let du2 = v2.uv[0] - v0.uv[0];
+            let dv2 = v2.uv[1] - v0.uv[1];
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let t = (e1 * dv2 - e2 * dv1) * inv;
+            let b = (e2 * du1 - e1 * du2) * inv;
+            if t.is_finite() && b.is_finite() {
+                for i in [i0, i1, i2] {
+                    acc_t[i] += t;
+                    acc_b[i] += b;
+                }
+            }
+        }
+        self.tangents = (0..n_verts)
+            .map(|i| {
+                let n = Vec3::from_array(self.vertices[i].normal).normalize_or_zero();
+                let t_raw = acc_t[i];
+                let orth = t_raw - n * n.dot(t_raw);
+                if let Some(t) = orth.try_normalize() {
+                    let w = if n.cross(t).dot(acc_b[i]) < 0.0 { -1.0 } else { 1.0 };
+                    [t.x, t.y, t.z, w]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
+            })
+            .collect();
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -57,7 +121,12 @@ impl MeshData {
     pub fn merge_other(&mut self, other: &Self, transform: Mat4) {
         let base = self.vertices.len() as u32;
         let normal_mat = transform.inverse().transpose();
-        for v in &other.vertices {
+        let det_sign = if transform.determinant() < 0.0 { -1.0 } else { 1.0 };
+        let keep_tangents = !self.tangents.is_empty() && other.tangents.len() == other.vertices.len();
+        if !keep_tangents {
+            self.tangents.clear();
+        }
+        for (vi, v) in other.vertices.iter().enumerate() {
             let p = transform.transform_point3(Vec3::from_array(v.pos));
             let n = normal_mat
                 .transform_vector3(Vec3::from_array(v.normal))
@@ -67,6 +136,15 @@ impl MeshData {
                 if n.length_squared() > 1e-6 { n.to_array() } else { [0.0, 1.0, 0.0] },
                 v.uv,
             ));
+            if keep_tangents {
+                let raw = other.tangents[vi];
+                let wt = transform.transform_vector3(Vec3::new(raw[0], raw[1], raw[2])).normalize_or_zero();
+                if wt.length_squared() > 1e-6 {
+                    self.tangents.push([wt.x, wt.y, wt.z, raw[3] * det_sign]);
+                } else {
+                    self.tangents.push([0.0, 0.0, 0.0, 0.0]);
+                }
+            }
             self.aabb.include(p);
         }
         for &idx in &other.indices {

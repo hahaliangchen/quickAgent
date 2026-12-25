@@ -571,8 +571,8 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
                     row![
                         text(format!("天光环境 {amb_int:.2}")).size(10.8).font(mono_font()).color(ink2),
                         space::horizontal(),
-                        mini_btn("−", false, p, edit(Edit::SetAmbientIntensity { value: (amb_int - 0.08).clamp(0.0, 1.5) })),
-                        mini_btn("+", false, p, edit(Edit::SetAmbientIntensity { value: (amb_int + 0.08).clamp(0.0, 1.5) })),
+                        mini_btn("−", false, p, edit(Edit::SetAmbientIntensity { value: (amb_int - 0.1).clamp(0.0, 3.0) })),
+                        mini_btn("+", false, p, edit(Edit::SetAmbientIntensity { value: (amb_int + 0.1).clamp(0.0, 3.0) })),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
