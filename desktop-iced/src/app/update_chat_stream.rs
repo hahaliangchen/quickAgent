@@ -261,7 +261,7 @@ impl QuickAgentApp {
                 let refresh_tasks = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            client.list_tasks(120).unwrap_or_default()
+                            client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default()

@@ -17,10 +17,11 @@ impl QuickAgentApp {
             Message::KernelConnected(Ok(client)) => {
                 self.state.client = Some(client.clone());
                 self.state.connect_error = None;
+                self.state.boot_state = KernelBootState::LoadingSidebar;
                 let projects = client.clone();
                 let tasks = client.clone();
                 let sidebar = Task::perform(
-                    load_sidebar(move || projects.list_projects(), move || tasks.list_tasks(super::sidebar_cache::TASK_LIMIT)),
+                    load_sidebar(move || projects.list_projects(), move || tasks.list_tasks(super::SIDEBAR_TASK_LIMIT)),
                     Message::StartupSidebar,
                 );
                 let info = startup_load(client.clone(), KernelClient::get_server_info, |r| Message::StartupInfo(r.ok()));
@@ -45,21 +46,47 @@ impl QuickAgentApp {
             }
             Message::KernelConnected(Err(err)) => {
                 self.state.connect_error = Some(err.clone());
+                self.state.boot_state = KernelBootState::Failed(err.clone());
                 self.state.loading_task = false;
                 if std::env::var_os("QUICKAGENT_SHOT_OUT").is_some() {
                     return self.update(Message::ApplyStartupPreset);
                 }
                 self.notify_toast(format!("内核连接失败：{err}"), true)
             }
+            Message::RetryConnectKernel => {
+                self.state.connect_error = None;
+                if let Some(client) = self.state.client.clone() {
+                    self.state.boot_state = KernelBootState::LoadingSidebar;
+                    let projects = client.clone();
+                    let tasks = client.clone();
+                    return Task::perform(
+                        load_sidebar(
+                            move || projects.list_projects(),
+                            move || tasks.list_tasks(super::SIDEBAR_TASK_LIMIT),
+                        ),
+                        Message::StartupSidebar,
+                    );
+                }
+                self.state.boot_state = KernelBootState::Connecting;
+                QuickAgentApp::connect_kernel(kernel_url_override())
+            }
             Message::StartupSidebar(result) => {
-                let save = if let Ok((projects, tasks)) = result {
-                    self.state.projects = projects;
-                    self.state.tasks = tasks;
-                    self.save_sidebar_cache()
-                } else {
-                    Task::none()
-                };
-                Task::batch([save, self.update(Message::ApplyStartupPreset)])
+                match result {
+                    Ok((projects, tasks)) => {
+                        self.state.projects = projects;
+                        self.state.tasks = tasks;
+                        self.state.boot_state = KernelBootState::Ready;
+                    }
+                    Err(err) => {
+                        if self.state.tasks.is_empty() && self.state.projects.is_empty() {
+                            self.state.boot_state =
+                                KernelBootState::Failed(format!("加载会话列表失败：{err}"));
+                        } else {
+                            self.state.boot_state = KernelBootState::Ready;
+                        }
+                    }
+                }
+                self.update(Message::ApplyStartupPreset)
             }
             Message::StartupInfo(info) => {
                 self.state.server_info = info;
@@ -328,7 +355,7 @@ impl QuickAgentApp {
                 batch.push(Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            client.list_tasks(120).unwrap_or_default()
+                            client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default()
@@ -340,11 +367,7 @@ impl QuickAgentApp {
             Message::TasksRefreshed(mut tasks) => {
                 let was_running = self.state.is_active_running();
                 let was_code_running = self.state.code_chat_is_running();
-                let had_approval = self
-                    .state
-                    .active_task()
-                    .map(|t| t.awaiting_approval)
-                    .unwrap_or(false);
+                let prev_tasks = self.state.tasks.clone();
                 if !tasks.is_empty() {
                     for task in &mut tasks {
                         self.state.retain_newer_generation(task);
@@ -360,28 +383,14 @@ impl QuickAgentApp {
                 }
                 let now_running = self.state.is_active_running();
                 let now_code_running = self.state.code_chat_is_running();
-                let now_approval = self
-                    .state
-                    .active_task()
-                    .map(|t| t.awaiting_approval)
-                    .unwrap_or(false);
+                for (title, body) in collect_task_notifications(&prev_tasks, &self.state.tasks) {
+                    send_desktop_notification(title, &body);
+                }
                 let mut follow_up = vec![
                     self.dispatch_queued(PermissionTarget::Main, 0, false),
                     self.dispatch_queued(PermissionTarget::CodeChat, 0, false),
                 ];
                 if was_running && !now_running {
-                    let status = self
-                        .state
-                        .active_task()
-                        .map(|t| t.status.as_str())
-                        .unwrap_or("completed");
-                    let notice = match status {
-                        "cancelled" => "当前对话任务已停止",
-                        "interrupted" => "当前对话任务已中断",
-                        "failed" | "error" => "当前对话任务执行失败",
-                        _ => "当前对话任务已完成",
-                    };
-                    send_desktop_notification("QuickAgent", notice);
                     // Trigger one final event poll so the terminal reply / `turn/end`
                     // is never lost when `TasksRefreshed` arrives before `TaskPolled`.
                     if let Some(tid) = self.state.active_task_id.clone() {
@@ -390,8 +399,6 @@ impl QuickAgentApp {
                             follow_up.push(self.load_observer_state());
                         }
                     }
-                } else if !had_approval && now_approval {
-                    send_desktop_notification("QuickAgent", "有工具操作等待您的审批");
                 }
                 if was_code_running && !now_code_running
                     && self.state.code_chat.open
@@ -399,12 +406,12 @@ impl QuickAgentApp {
                 {
                     follow_up.push(self.poll_code_chat(tid));
                 }
-                follow_up.push(self.save_sidebar_cache());
+                self.state.boot_state = KernelBootState::Ready;
                 Task::batch(follow_up)
             }
             Message::ProjectsRefreshed(projects) => {
                 self.state.projects = projects;
-                self.save_sidebar_cache()
+                Task::none()
             }
 
             // Display & Theme
@@ -1106,7 +1113,7 @@ impl QuickAgentApp {
                             async move {
                                 tokio::task::spawn_blocking(move || {
                                     let _ = client.delete_session(&tid);
-                                    client.list_tasks(120).unwrap_or_default()
+                                    client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
                                 })
                                 .await
                                 .unwrap_or_default()
@@ -1779,6 +1786,77 @@ impl QuickAgentApp {
     }
 }
 
+
+fn is_task_running_status(status: &str) -> bool {
+    matches!(status, "running" | "queued" | "in_progress" | "cancelling")
+}
+
+fn is_notifiable_task(task: &TaskItem) -> bool {
+    task.parent_task_id.is_none()
+        && !task.archived
+        && !task.task_id.starts_with("task_archivist_")
+        && task.title.as_deref() != Some("Blueprint Archivist")
+}
+
+fn short_notification_label(task: &TaskItem) -> String {
+    let raw = task
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(task.prompt.as_str());
+    let stripped = strip_studio_view_context(raw);
+    let clean: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() > 28 {
+        format!("{}…", clean.chars().take(27).collect::<String>())
+    } else {
+        clean
+    }
+}
+
+/// Detect every user-visible task (main chat, side AI, or background session) that just
+/// finished or entered an approval-waiting state between two `TasksRefreshed` snapshots.
+fn collect_task_notifications(
+    prev: &[TaskItem],
+    next: &[TaskItem],
+) -> Vec<(&'static str, String)> {
+    let mut prev_map = std::collections::HashMap::with_capacity(prev.len());
+    for task in prev {
+        prev_map.insert(
+            task.task_id.as_str(),
+            (is_task_running_status(&task.status), task.awaiting_approval),
+        );
+    }
+    let mut notices = Vec::new();
+    for task in next {
+        if !is_notifiable_task(task) {
+            continue;
+        }
+        let Some(&(was_running, had_approval)) = prev_map.get(task.task_id.as_str()) else {
+            continue;
+        };
+        let now_running = is_task_running_status(&task.status);
+        let label = short_notification_label(task);
+        let with_label = |prefix: &str| {
+            if label.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix} · {label}")
+            }
+        };
+        if was_running && !now_running {
+            let prefix = match task.status.as_str() {
+                "cancelled" => continue,
+                "interrupted" => "对话任务已中断",
+                "failed" | "error" => "对话任务执行失败",
+                _ => "对话任务已完成",
+            };
+            notices.push(("QuickAgent", with_label(prefix)));
+        } else if !had_approval && task.awaiting_approval {
+            notices.push(("QuickAgent", with_label("有工具操作等待您的审批")));
+        }
+    }
+    notices
+}
 
 #[cfg(test)]
 #[path = "startup_tests.rs"]

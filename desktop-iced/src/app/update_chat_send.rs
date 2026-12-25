@@ -405,13 +405,30 @@ impl QuickAgentApp {
             operation::snap_to(views::chat::chat_scroll_id(), scrollable::RelativeOffset::START)
         } else { Task::none() };
         let wire_id = request_id.clone();
+        let initial_app = (target == PermissionTarget::CodeChat)
+            .then(|| self.state.active_dock.office_slot_id().map(str::to_owned))
+            .flatten();
         let send = Task::perform(
             async move {
                 let (task_id, result) = tokio::task::spawn_blocking(move || {
                     let task_id = match existing {
                         Some(id) => id,
                         None => match client.create_session(ws.as_deref(), mode) {
-                            Ok(id) => id,
+                            Ok(id) => {
+                                if let Some(slot) = initial_app.as_deref() {
+                                    let _ = client.update_session(
+                                        &id,
+                                        serde_json::json!({
+                                            "apps_add": [{
+                                                "slot_id": slot,
+                                                "source": "auto",
+                                                "added_by": "dock"
+                                            }]
+                                        }),
+                                    );
+                                }
+                                id
+                            }
                             Err(e) => return (String::new(), Err(format!("创建会话失败: {e:#}"))),
                         },
                     };

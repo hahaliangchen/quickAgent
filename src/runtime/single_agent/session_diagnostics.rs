@@ -349,12 +349,19 @@ pub(super) fn collect(s: &Session<'_>, args: &Value) -> Result<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let target_task = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(s.task);
+
     let state_root = s.state.workspace.root();
     let state_db_exists = state_root
         .join(".codex-workspace-mcp")
         .join("codex_state.db")
         .is_file();
-    let task_workspace = crate::context::session_browser::task_workspace(state_root, s.task)
+    let task_workspace = crate::context::session_browser::task_workspace(state_root, target_task)
         .ok()
         .map(|p| display_path(&p));
     let exe_dir = std::env::current_exe()
@@ -376,9 +383,9 @@ pub(super) fn collect(s: &Session<'_>, args: &Value) -> Result<Value> {
         })
         .unwrap_or("chat/completions");
 
-    let (task_status, recent_failures) = read_recent_task_failures(state_root, s.task, limit);
+    let (task_status, recent_failures) = read_recent_task_failures(state_root, target_task, limit);
     let (logs_dir, recent_transport) = if include_transport {
-        read_recent_transport_records(state_root, Some(s.task), limit)
+        read_recent_transport_records(state_root, Some(target_task), limit)
     } else {
         (state_root.join("logs"), Vec::new())
     };
@@ -403,7 +410,7 @@ pub(super) fn collect(s: &Session<'_>, args: &Value) -> Result<Value> {
         "uptime_secs": identity.uptime_secs,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "task_id": s.task,
+        "task_id": target_task,
         "turn": s.turn,
         "provider": s.state.provider_name,
         "model": s.model,
@@ -531,6 +538,19 @@ mod tests {
         assert_eq!(transport.len(), 1);
         assert_eq!(transport[0]["http"]["status"], 404);
         assert_eq!(transport[0]["http"]["headers"]["x-request-id"], "req-404");
+
+        // Explicit `task_id` allows targeted cross-session self-diagnostics without leaking prompts.
+        let other = collect(&session, &json!({"task_id": "t-other", "limit": 5})).unwrap();
+        assert!(!other.to_string().contains("TOP_SECRET_OTHER_PROMPT"));
+        assert_eq!(other["task_id"], "t-other");
+        assert_eq!(other["recent_failures"].as_array().unwrap().len(), 1);
+        assert!(
+            other["recent_failures"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("other task failure")
+        );
+        assert_eq!(other["recent_transport"][0]["http"]["status"], 500);
 
         // With include_all_tasks: true, recent failed task summaries appear, STILL without prompts.
         let all = collect(&session, &json!({"include_all_tasks": true})).unwrap();

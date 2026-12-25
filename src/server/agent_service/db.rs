@@ -50,7 +50,20 @@ fn agent_schema(conn: &rusqlite::Connection, root: &std::path::Path) -> anyhow::
             task_id TEXT NOT NULL, review_id TEXT NOT NULL, request_id INTEGER NOT NULL,
             input TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
             PRIMARY KEY(task_id,review_id), FOREIGN KEY(task_id) REFERENCES agent_tasks(id) ON DELETE CASCADE
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS agent_session_apps (
+            task_id TEXT NOT NULL REFERENCES agent_tasks(id) ON DELETE CASCADE,
+            slot_id TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'auto',
+            added_by TEXT,
+            added_at INTEGER NOT NULL,
+            removed_at INTEGER,
+            PRIMARY KEY(task_id, slot_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_apps_slot
+            ON agent_session_apps(slot_id) WHERE removed_at IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_agent_tasks_updated_at
+            ON agent_tasks(updated_at DESC);",
     )?;
     for column in ["surface_op", "node_id", "tree_meta"] {
         add_column(conn, "agent_task_events", column, "TEXT")?;

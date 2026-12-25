@@ -36,6 +36,7 @@ pub enum Message {
     EventTree(TreeAction),
     // Kernel bootstrap & sync
     KernelConnected(Result<Arc<KernelClient>, String>),
+    RetryConnectKernel,
     StartupSidebar(Result<(Vec<ProjectItem>, Vec<TaskItem>), String>),
     StartupInfo(Option<ServerInfo>),
     StartupSettings(Option<SettingsSummary>),
@@ -155,6 +156,7 @@ pub enum Message {
     TaskStreamEnded(String),
     PinTask(String, bool),
     ArchiveTask(String, bool),
+    ToggleTaskApp(String, String, bool),
     AddProjectSubmit,
     ProjectAdded(Result<(ProjectItem, Vec<ProjectItem>), String>),
     NewProjectPathChanged(String),

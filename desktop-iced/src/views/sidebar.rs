@@ -1001,16 +1001,100 @@ pub fn view_sidebar<'a>(
         })
         .width(Length::Fill);
 
-    if app.client.is_none() && app.tasks.is_empty() && app.projects.is_empty() {
-        list_col = list_col.push(
-            container(
-                text("正在连接本地内核…")
-                    .size(12.0)
-                    .shaping(text::Shaping::Advanced)
-                    .color(ink3),
-            )
-            .padding([12, 6]),
-        );
+    if app.tasks.is_empty()
+        && app.projects.is_empty()
+        && !matches!(app.boot_state, KernelBootState::Ready)
+    {
+        match &app.boot_state {
+            KernelBootState::Failed(err) => {
+                let err_preview: String = err.chars().take(160).collect();
+                list_col = list_col.push(
+                    container(
+                        column![
+                            row![
+                                leaf_dot(7.0, rgba(p.coral)),
+                                text("内核连接失败")
+                                    .size(12.5)
+                                    .font(semibold_font())
+                                    .shaping(text::Shaping::Advanced)
+                                    .color(ink1),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                            text(err_preview)
+                                .size(11.0)
+                                .shaping(text::Shaping::Advanced)
+                                .color(ink3),
+                            button(
+                                row![
+                                    ui_icon(UiIcon::Rewind, 12.0, Color::WHITE),
+                                    text("重试连接")
+                                        .size(11.5)
+                                        .font(semibold_font())
+                                        .shaping(text::Shaping::Advanced)
+                                        .color(Color::WHITE),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 12])
+                            .style(flat_button(rgba(p.brand), rgba(p.brand_deep), Color::WHITE, 999.0.into()))
+                            .on_press(Message::RetryConnectKernel),
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .padding([12, 12])
+                    .style(move |_| flat_surface(p.bg_tint_solid, 10.0.into())),
+                );
+            }
+            KernelBootState::Connecting | KernelBootState::LoadingSidebar => {
+                let status_label = match app.boot_state {
+                    KernelBootState::Connecting => "正在连接本地内核…",
+                    _ => "正在同步会话列表…",
+                };
+                let mut skel = column![
+                    text(status_label)
+                        .size(11.5)
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink3),
+                ]
+                .spacing(8)
+                .width(Length::Fill);
+                for (title_pct, sub_pct) in [
+                    (78u16, 44u16),
+                    (64, 36),
+                    (84, 50),
+                    (58, 38),
+                    (72, 42),
+                ] {
+                    let title_bar = row![
+                        container(space::horizontal())
+                            .width(Length::FillPortion(title_pct))
+                            .height(Length::Fixed(10.0))
+                            .style(move |_| flat_surface(p.bg_tint_solid, 5.0.into())),
+                        space::horizontal().width(Length::FillPortion(100 - title_pct)),
+                    ]
+                    .width(Length::Fill);
+                    let sub_bar = row![
+                        container(space::horizontal())
+                            .width(Length::FillPortion(sub_pct))
+                            .height(Length::Fixed(7.0))
+                            .style(move |_| flat_surface(p.bg_tint_hover, 4.0.into())),
+                        space::horizontal().width(Length::FillPortion(100 - sub_pct)),
+                    ]
+                    .width(Length::Fill);
+                    let row_card = container(column![title_bar, sub_bar].spacing(6))
+                        .width(Length::Fill)
+                        .padding([9, 10])
+                        .style(move |_| flat_surface(p.bg_tint_panel, 9.0.into()));
+                    skel = skel.push(row_card);
+                }
+                list_col = list_col.push(container(skel).padding([8, 4]).width(Length::Fill));
+            }
+            KernelBootState::Ready => {}
+        }
     } else if app.sidebar_mode == SidebarMode::Code {
         let show_pinned_section = !app.show_archived && q_lower.is_empty();
         let pinned_code: Vec<&crate::kernel::TaskItem> = if show_pinned_section {

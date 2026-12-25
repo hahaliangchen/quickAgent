@@ -17,26 +17,25 @@ impl QuickAgentApp {
                         task.archived = false;
                     }
                 }
-                let save_cache = self.save_sidebar_cache();
                 let toast = self.notify_toast(
                     if pinned { "已置顶此会话" } else { "已取消会话置顶" },
                     false,
                 );
                 let Some(client) = self.state.client.clone() else {
-                    return Task::batch([save_cache, toast]);
+                    return toast;
                 };
                 let sync = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let _ = client.update_session(&tid, json!({ "pinned": pinned }));
-                            client.list_tasks(120).unwrap_or_default()
+                            client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default()
                     },
                     Message::TasksRefreshed,
                 );
-                Task::batch([save_cache, toast, sync])
+                Task::batch([toast, sync])
             }
             Message::ArchiveTask(tid, archived) => {
                 let Some(client) = self.state.client.clone() else {
@@ -46,13 +45,48 @@ impl QuickAgentApp {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let _ = client.update_session(&tid, json!({ "archived": archived }));
-                            client.list_tasks(120).unwrap_or_default()
+                            client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default()
                     },
                     Message::TasksRefreshed,
                 )
+            }
+            Message::ToggleTaskApp(tid, slot_id, add) => {
+                if let Some(task) = self.state.tasks.iter_mut().find(|t| t.task_id == tid) {
+                    if add {
+                        if !task.apps.iter().any(|s| s == &slot_id) {
+                            task.apps.push(slot_id.clone());
+                        }
+                    } else {
+                        task.apps.retain(|s| s != &slot_id);
+                    }
+                }
+                let toast = self.notify_toast(
+                    if add { "已添加到当前软件" } else { "已从当前软件移出" },
+                    false,
+                );
+                let Some(client) = self.state.client.clone() else {
+                    return toast;
+                };
+                let body = if add {
+                    json!({ "apps_add": [{ "slot_id": slot_id, "source": "manual", "added_by": "user" }] })
+                } else {
+                    json!({ "apps_remove": [slot_id] })
+                };
+                let sync = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = client.update_session(&tid, body);
+                            client.list_tasks(super::SIDEBAR_TASK_LIMIT).unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    Message::TasksRefreshed,
+                );
+                Task::batch([toast, sync])
             }
             Message::NewProjectPathChanged(v) => {
                 self.state.new_project_path = v;
@@ -108,7 +142,6 @@ impl QuickAgentApp {
                     self.state.active_modal = None;
                     self.persist_prefs();
                     Task::batch([
-                        self.save_sidebar_cache(),
                         self.update(Message::LoadGit),
                         reset,
                         self.notify_toast(format!("已创建项目：{display_title}"), false),

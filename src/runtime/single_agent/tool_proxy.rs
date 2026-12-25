@@ -295,6 +295,17 @@ pub(super) async fn proxy_rust_tool(
         },
     };
 
+    if !is_error
+        && let Some(slot) = crate::context::session_browser::slot_id_for_tool(tool_name)
+    {
+        let _ = crate::context::session_browser::record_auto_app_tag(
+            s.state.workspace.root(),
+            s.task,
+            slot,
+            &format!("tool:{tool_name}"),
+        );
+    }
+
     if crate::tools::verify_tools::is_tool(tool_name)
         && let Some(raw) = result.as_object_mut().and_then(|o| o.remove("__verify_raw"))
     {

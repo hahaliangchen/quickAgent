@@ -122,6 +122,11 @@ pub(crate) async fn create_draft_session(
         },
         None => root.clone(),
     };
+    let initial_app = input
+        .initial_app
+        .as_deref()
+        .and_then(crate::context::session_browser::normalize_app_slot)
+        .map(str::to_owned);
     let model = state.default_model.clone();
     let provider_name = state.provider_name.clone();
     let reasoning_effort = state.reasoning_effort.clone();
@@ -130,14 +135,21 @@ pub(crate) async fn create_draft_session(
     let inserted = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let mut conn = open_db(&root)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ts = now();
         tx.execute(
             "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at,provider_name,reasoning_effort,fast_mode) VALUES (?1,'',?2,'draft',?3,?3,?4,?5,?6)",
-            params![id, model, now(), provider_name, reasoning_effort, fast_mode],
+            params![id, model, ts, provider_name, reasoning_effort, fast_mode],
         )?;
         tx.execute(
             "INSERT INTO agent_session_meta(task_id,archived,workspace,kind,watched_task_id) VALUES (?1,?2,?3,?4,?5)",
             params![id, archived, selected_workspace.to_string_lossy(), kind, watched_task_id],
         )?;
+        if let Some(slot) = initial_app {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_session_apps(task_id,slot_id,source,added_by,added_at,removed_at) VALUES (?1,?2,'auto','dock',?3,NULL)",
+                params![id, slot, ts],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }).await;
@@ -1503,7 +1515,8 @@ fn read_tasks_sync(root: &std::path::Path, limit: i64) -> anyhow::Result<Vec<Val
     let conn = open_db(root)?;
     let mut stmt = conn.prepare("SELECT t.id,t.prompt,t.model,t.status,t.created_at,t.updated_at,t.parent_task_id,t.provider_name,t.reasoning_effort,t.fast_mode,p.plugin_id FROM agent_tasks t LEFT JOIN plugin_sessions p ON p.task_id=t.id LEFT JOIN agent_session_meta m ON m.task_id=t.id WHERE trim(t.prompt)<>'' OR t.status IN ('running','cancelling') OR EXISTS(SELECT 1 FROM agent_task_events e WHERE e.task_id=t.id AND e.kind='user/message') ORDER BY COALESCE(m.pinned,0) DESC,t.updated_at DESC,t.id LIMIT ?1")?;
     let rows = stmt.query_map([limit], |r| Ok(json!({"task_id":r.get::<_,String>(0)?,"prompt":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"created_at":r.get::<_,i64>(4)?,"updated_at":r.get::<_,i64>(5)?,"parent_task_id":r.get::<_,Option<String>>(6)?,"provider_name":r.get::<_,Option<String>>(7)?,"reasoning_effort":r.get::<_,Option<String>>(8)?,"fast_mode":r.get::<_,i64>(9)? != 0,"plugin_id":r.get::<_,Option<String>>(10)?})))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().map(|task|crate::context::session_browser::decorate(&conn,root,task)).collect()
+    let tasks: Vec<Value> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::context::session_browser::decorate_batch(&conn, root, tasks)
 }
 
 pub(crate) async fn read_tasks(state: &AgentServiceState, limit: Option<usize>) -> anyhow::Result<Vec<Value>> {

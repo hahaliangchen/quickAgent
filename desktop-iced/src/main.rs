@@ -127,7 +127,6 @@ pub(crate) struct QuickAgentApp {
     pub(crate) persist_ui_prefs: bool,
     pub(crate) lsp: Arc<qa_lsp::LspManager>,
     pub(crate) terminal: Arc<qa_terminal::TerminalManager>,
-    sidebar_cache: Option<app::sidebar_cache::SidebarCache>,
 }
 
 impl QuickAgentApp {
@@ -140,9 +139,6 @@ impl QuickAgentApp {
     fn boot() -> (Self, Task<Message>) {
         let remote = kernel_url_override();
         let mut app = Self::boot_inner(true, Size::new(1240.0, 760.0), 1.0);
-        if remote.is_none() {
-            app.restore_sidebar_cache();
-        }
 
         let sync_dpi = window::oldest()
             .and_then(window::scale_factor)
@@ -161,6 +157,7 @@ impl QuickAgentApp {
             .and_then(|id| window::raw_id::<Message>(id))
             .then(|raw_hwnd| {
                 icons::apply_windows_taskbar_icon(raw_hwnd);
+                register_main_window_hwnd(raw_hwnd);
                 Task::none()
             });
         #[cfg(not(windows))]
@@ -187,19 +184,6 @@ impl QuickAgentApp {
         )
     }
 
-    pub(crate) fn restore_sidebar_cache(&mut self) {
-        let (cache, snapshot) = app::sidebar_cache::SidebarCache::load(&desktop_data_dir());
-        self.state.projects = snapshot.projects;
-        self.state.tasks = snapshot.tasks;
-        self.sidebar_cache = Some(cache);
-    }
-
-    fn save_sidebar_cache(&mut self) -> Task<Message> {
-        self.sidebar_cache.as_mut().map_or_else(Task::none, |cache| {
-            cache.save(&self.state.projects, &self.state.tasks).discard()
-        })
-    }
-
     fn boot_inner(load_prefs: bool, size: Size, scale_factor: f32) -> Self {
         let prefs = if load_prefs {
             load_ui_prefs()
@@ -219,6 +203,7 @@ impl QuickAgentApp {
         let weather = weather::Weather::load(load_prefs, prefs.snow_enabled);
         let state = AppRuntime {
             client: None,
+            boot_state: KernelBootState::Connecting,
             connect_error: None,
             send_error: None,
             server_info: None,
@@ -437,7 +422,6 @@ impl QuickAgentApp {
             persist_ui_prefs: load_prefs,
             lsp: Arc::new(qa_lsp::LspManager::new()),
             terminal: Arc::new(qa_terminal::TerminalManager::new()),
-            sidebar_cache: None,
         }
     }
 

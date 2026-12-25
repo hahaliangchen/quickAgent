@@ -22,15 +22,31 @@ async fn startup_project_and_task_reads_run_concurrently() {
 }
 
 #[test]
-fn startup_sidebar_does_not_wait_for_settings_or_erase_cache_on_error() {
+fn startup_boot_state_transitions_and_retry_flow() {
     let mut app = QuickAgentApp::boot_headless(iced::Size::new(1000.0, 700.0), 1.0);
-    app.state.tasks.push(TaskItem { task_id: "cached".into(), ..TaskItem::default() });
+    assert_eq!(app.state.boot_state, KernelBootState::Connecting);
+
+    let _ = app.update(Message::KernelConnected(Err("port refused".into())));
+    assert_eq!(
+        app.state.boot_state,
+        KernelBootState::Failed("port refused".into())
+    );
+    assert_eq!(app.state.connect_error.as_deref(), Some("port refused"));
+
+    let _ = app.update(Message::RetryConnectKernel);
+    assert_eq!(app.state.boot_state, KernelBootState::Connecting);
+    assert!(app.state.connect_error.is_none());
+
+    app.state.tasks.push(TaskItem { task_id: "existing".into(), ..TaskItem::default() });
     let _ = app.update(Message::StartupSidebar(Err("backend busy".into())));
-    assert_eq!(app.state.tasks[0].task_id, "cached");
+    assert_eq!(app.state.tasks[0].task_id, "existing");
+    assert_eq!(app.state.boot_state, KernelBootState::Ready);
+
     let _ = app.update(Message::StartupSidebar(Ok((vec![], vec![TaskItem {
         task_id: "fresh".into(), ..TaskItem::default()
     }]))));
     assert_eq!(app.state.tasks[0].task_id, "fresh");
+    assert_eq!(app.state.boot_state, KernelBootState::Ready);
     assert!(app.state.settings_summary.is_none());
     assert!(app.state.plugins_inventory.is_none());
 }
@@ -177,4 +193,124 @@ fn document_contexts_follow_current_view_with_bounded_excerpts() {
         assert!(!ctx.prompt_text.contains("</studio-view-context>"));
         assert!(ctx.prompt_text.chars().count() <= 1400);
     }
+}
+
+#[test]
+fn side_chat_tool_prefix_and_toggle_task_app_ownership() {
+    let mut app = QuickAgentApp::boot_headless(iced::Size::new(1280.0, 800.0), 1.0);
+    app.state.tasks.push(TaskItem {
+        task_id: "t-studio".into(),
+        apps: vec!["word".into()],
+        ..Default::default()
+    });
+    assert!(!app.state.has_recent_tool_prefix("studio3d__"));
+    std::sync::Arc::make_mut(&mut app.state.code_chat.blocks).push(TranscriptBlock::Tool {
+        seq: 1,
+        call_id: "c1".into(),
+        name: "studio3d__add_objects".into(),
+        meta: crate::kernel::tool_format_core::classify_tool(
+            "studio3d__add_objects",
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            "done",
+            None,
+        ),
+        status: "done".into(),
+        full_args: CompactText::default(),
+        full_result: CompactText::default(),
+        detail_seq: None,
+        result_preview: String::new(),
+    });
+    assert!(
+        app.state.has_recent_tool_prefix("studio3d__"),
+        "side chat tool calls must be visible to studio action polling"
+    );
+
+    let _ = app.update(Message::ToggleTaskApp(
+        "t-studio".into(),
+        "studio3d".into(),
+        true,
+    ));
+    assert_eq!(app.state.tasks[0].apps, vec!["word", "studio3d"]);
+
+    let _ = app.update(Message::ToggleTaskApp(
+        "t-studio".into(),
+        "word".into(),
+        false,
+    ));
+    assert_eq!(app.state.tasks[0].apps, vec!["studio3d"]);
+}
+
+#[test]
+fn task_notifications_cover_background_and_side_sessions_and_skip_hidden_helpers() {
+    let prev = vec![
+        TaskItem {
+            task_id: "bg-1".into(),
+            title: Some("分析月度报表".into()),
+            status: "running".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "side-1".into(),
+            prompt: "帮我润色这段 Word".into(),
+            status: "running".into(),
+            awaiting_approval: false,
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "cancelled-1".into(),
+            title: Some("手动停止的任务".into()),
+            status: "running".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "task_archivist_1".into(),
+            title: Some("Blueprint Archivist".into()),
+            status: "running".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "child-1".into(),
+            parent_task_id: Some("bg-1".into()),
+            status: "running".into(),
+            ..Default::default()
+        },
+    ];
+    let next = vec![
+        TaskItem {
+            task_id: "bg-1".into(),
+            title: Some("分析月度报表".into()),
+            status: "completed".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "side-1".into(),
+            prompt: "帮我润色这段 Word".into(),
+            status: "running".into(),
+            awaiting_approval: true,
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "cancelled-1".into(),
+            title: Some("手动停止的任务".into()),
+            status: "cancelled".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "task_archivist_1".into(),
+            title: Some("Blueprint Archivist".into()),
+            status: "completed".into(),
+            ..Default::default()
+        },
+        TaskItem {
+            task_id: "child-1".into(),
+            parent_task_id: Some("bg-1".into()),
+            status: "completed".into(),
+            ..Default::default()
+        },
+    ];
+    let notices = collect_task_notifications(&prev, &next);
+    assert_eq!(notices.len(), 2, "got {notices:?}");
+    assert_eq!(notices[0].1, "对话任务已完成 · 分析月度报表");
+    assert_eq!(notices[1].1, "有工具操作等待您的审批 · 帮我润色这段 Word");
 }

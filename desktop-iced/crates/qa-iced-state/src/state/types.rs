@@ -1,5 +1,16 @@
 //! UI mode enums, dialog states, and lightweight state types.
 
+/// Explicit startup/connection lifecycle for the local or remote kernel.
+/// Keeps the desktop UI strictly decoupled from local JSON snapshots so the
+/// backend SQLite database remains the single source of truth.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KernelBootState {
+    #[default]
+    Connecting,
+    LoadingSidebar,
+    Ready,
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveDock {

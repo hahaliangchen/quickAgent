@@ -322,7 +322,14 @@ pub fn view_code_chat_dock<'a>(
     // 3. Body: Either Inline Session Switcher Drawer OR Live Compact Transcript / Greeting
     let center_body: Element<'a, Message> = if app.code_chat.sessions_open {
         let q = app.code_chat.session_query.trim().to_lowercase();
-        let scope = app.code_chat.session_scope;
+        let current_slot = app.active_dock.office_slot_id();
+        let scope = if app.code_chat.session_scope == CodeChatScope::CurrentApp
+            && current_slot.is_none()
+        {
+            CodeChatScope::All
+        } else {
+            app.code_chat.session_scope
+        };
 
         let scope_btn = |label: &'static str, target: CodeChatScope| {
             let active = scope == target;
@@ -350,6 +357,8 @@ pub fn view_code_chat_dock<'a>(
             .filter(|t| !t.archived)
             .filter(|t| match scope {
                 CodeChatScope::All => true,
+                CodeChatScope::CurrentApp => current_slot
+                    .is_some_and(|slot| t.apps.iter().any(|s| s == slot)),
                 CodeChatScope::Workspace => t.workspace.as_deref() == Some(ws.as_str()),
                 CodeChatScope::Chat => t
                     .workspace
@@ -418,8 +427,7 @@ pub fn view_code_chat_dock<'a>(
                         .map(workspace_basename)
                         .unwrap_or_else(|| "代码".into())
                 };
-                list = list.push(
-                    row![
+                let mut item_row = row![
                         button(
                             column![
                                 row![
@@ -448,6 +456,41 @@ pub fn view_code_chat_dock<'a>(
                             10.0.into(),
                         ))
                         .on_press(Message::CodeChatSelectTask(t.task_id.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill);
+                if let Some(slot) = current_slot {
+                    let in_app = t.apps.iter().any(|s| s == slot);
+                    item_row = item_row.push(
+                        button(
+                            container(ui_icon(
+                                if in_app { UiIcon::Check } else { UiIcon::Plus },
+                                12.5,
+                                if in_app { brand_deep } else { ink4 },
+                            ))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fixed(28.0))
+                        .height(Length::Fixed(28.0))
+                        .padding(0)
+                        .style(flat_button(
+                            if in_app { p.brand_soft } else { Color::TRANSPARENT },
+                            p.bg_tint_hover,
+                            ink1,
+                            8.0.into(),
+                        ))
+                        .on_press(Message::ToggleTaskApp(
+                            t.task_id.clone(),
+                            slot.to_owned(),
+                            !in_app,
+                        )),
+                    );
+                }
+                item_row = item_row.push(
                         button(
                             container(ui_icon(
                                 UiIcon::Pin,
@@ -469,11 +512,8 @@ pub fn view_code_chat_dock<'a>(
                             8.0.into(),
                         ))
                         .on_press(Message::PinTask(t.task_id.clone(), !t.pinned)),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
                 );
+                list = list.push(item_row);
             }
         }
 
@@ -507,12 +547,16 @@ pub fn view_code_chat_dock<'a>(
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![
-                    scope_btn("全部", CodeChatScope::All),
-                    scope_btn("当前项目", CodeChatScope::Workspace),
-                    scope_btn("聊天", CodeChatScope::Chat),
-                ]
-                .spacing(4),
+                {
+                    let mut scope_row = row![].spacing(4);
+                    if current_slot.is_some() {
+                        scope_row = scope_row.push(scope_btn("本软件", CodeChatScope::CurrentApp));
+                    }
+                    scope_row
+                        .push(scope_btn("全部", CodeChatScope::All))
+                        .push(scope_btn("当前项目", CodeChatScope::Workspace))
+                        .push(scope_btn("聊天", CodeChatScope::Chat))
+                },
                 paper_scroll(list, p).height(Length::Fill).width(Length::Fill),
             ]
             .spacing(8)

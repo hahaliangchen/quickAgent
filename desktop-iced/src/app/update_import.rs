@@ -297,7 +297,7 @@ impl QuickAgentApp {
                 }
                 if r.sessions_imported > 0 && let Some(client) = self.state.client.clone() {
                     tasks.push(Task::perform(
-                        async move { tokio::task::spawn_blocking(move || client.list_tasks(super::sidebar_cache::TASK_LIMIT)).await },
+                        async move { tokio::task::spawn_blocking(move || client.list_tasks(super::SIDEBAR_TASK_LIMIT)).await },
                         |result| match result {
                             Ok(Ok(tasks)) => Message::TasksRefreshed(tasks),
                             _ => Message::Import(ImportMessage::LoadSources),

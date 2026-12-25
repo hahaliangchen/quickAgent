@@ -286,13 +286,10 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         if cfg.live_kernel || cfg.cached_sidebar || remote.is_some() {
             let start = Instant::now();
             session.startup_started = Some(start);
-            if remote.is_none() {
-                session.app.restore_sidebar_cache();
-            }
             session.startup = json!({
-                "cached_projects": session.app.state.projects.len(),
-                "cached_tasks": session.app.state.tasks.len(),
-                "cache_ms": start.elapsed().as_secs_f64() * 1000.0,
+                "cached_projects": 0,
+                "cached_tasks": 0,
+                "cache_ms": 0.0,
             });
             if cfg.live_kernel || remote.is_some() {
                 session.pump_task(QuickAgentApp::connect_kernel(remote), Duration::from_millis(cfg.settle_ms.max(6000))).await;

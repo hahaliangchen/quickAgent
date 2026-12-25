@@ -169,6 +169,8 @@ pub struct TaskItem {
     #[serde(default)]
     pub awaiting_approval: bool,
     #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,

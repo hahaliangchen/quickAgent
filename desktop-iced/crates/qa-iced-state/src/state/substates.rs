@@ -161,6 +161,7 @@ pub struct ObserverUiState {
 pub enum CodeChatScope {
     #[default]
     All,
+    CurrentApp,
     Workspace,
     Chat,
 }

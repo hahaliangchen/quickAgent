@@ -152,6 +152,7 @@ impl EmbeddedKernel {
             workspace: workspace.filter(|s| !s.trim().is_empty()),
             kind: Some(kind),
             watched_task_id: None,
+            initial_app: None,
         };
         let (status, value) = agent_service::create_draft_session(
             self.0.services.agent.clone(),

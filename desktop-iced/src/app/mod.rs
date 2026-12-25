@@ -36,7 +36,7 @@ mod settings_sanitize;
 mod update_settings;
 mod update_ppt;
 mod update_preview;
-pub(crate) mod sidebar_cache;
+pub(crate) const SIDEBAR_TASK_LIMIT: usize = 200;
 mod update_shell;
 mod update_shortcuts;
 mod update_studio3d;
@@ -242,6 +242,7 @@ impl QuickAgentApp {
             Message::Studio3D(message) => self.update_studio3d(message),
             msg @ (
                 Message::KernelConnected(..)
+                | Message::RetryConnectKernel
                 | Message::StartupSidebar(..)
                 | Message::StartupInfo(..)
                 | Message::StartupSettings(..)
@@ -415,6 +416,7 @@ impl QuickAgentApp {
             msg @ (
                 Message::PinTask(..)
                 | Message::ArchiveTask(..)
+                | Message::ToggleTaskApp(..)
                 | Message::NewProjectPathChanged(..)
                 | Message::NewProjectTitleChanged(..)
                 | Message::AddProjectSubmit

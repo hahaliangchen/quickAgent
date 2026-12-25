@@ -56,6 +56,7 @@
             plugin_id: None,
             parent_task_id: None,
             awaiting_approval: false,
+            apps: Vec::new(),
             created_at: 0,
             updated_at: 0,
         };
@@ -598,6 +599,7 @@
             plugin_id: None,
             parent_task_id: None,
             awaiting_approval: false,
+            apps: Vec::new(),
         }];
         let (groups, ungrouped) = group_projects(&projects, &tasks, "/default");
         assert_eq!(groups.len(), 1);

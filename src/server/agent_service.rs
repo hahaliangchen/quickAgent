@@ -245,6 +245,8 @@ pub struct DraftSessionInput {
     pub workspace: Option<String>,
     pub kind: Option<String>,
     pub watched_task_id: Option<String>,
+    #[serde(default)]
+    pub initial_app: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

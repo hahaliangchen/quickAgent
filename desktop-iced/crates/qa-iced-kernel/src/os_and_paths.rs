@@ -175,14 +175,44 @@ fn pick_windows_shell_dialog(title: &str, folders: bool, multiselect: bool) -> V
     }
 }
 
+static MAIN_WINDOW_HWND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Remember the native main-window handle (Win32 `HWND` on Windows) so desktop
+/// notifications can flash the taskbar button when the window is in the background
+/// and reuse the real QuickAgent application icon.
+pub fn register_main_window_hwnd(raw_hwnd: u64) {
+    if raw_hwnd != 0 {
+        MAIN_WINDOW_HWND.store(raw_hwnd, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Encode UTF-8 text into a NUL-terminated fixed-size UTF-16 buffer without
+/// splitting surrogate pairs (used by Win32 `NOTIFYICONDATAW` fields).
+pub(crate) fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    if N <= 1 {
+        return out;
+    }
+    let max_units = N - 1;
+    let mut pos = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if pos + encoded.len() > max_units {
+            break;
+        }
+        for &unit in encoded.iter() {
+            out[pos] = unit;
+            pos += 1;
+        }
+    }
+    out
+}
+
 /// Cross-platform best-effort desktop notification + subtle sound cue (`useTaskNotifications` parity).
 pub fn send_desktop_notification(title: &str, body: &str) {
-    #[cfg(not(windows))]
     let title = title.to_owned();
-    #[cfg(not(windows))]
     let body = body.to_owned();
-    #[cfg(windows)]
-    let _ = (title, body);
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
@@ -214,14 +244,117 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         }
         #[cfg(windows)]
         {
-            // Native Win32 audio cue (zero PowerShell subprocesses).
-            unsafe {
-                windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(
-                    windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
-                );
-            }
+            send_windows_native_notification(&title, &body);
         }
     });
+}
+
+#[cfg(windows)]
+fn send_windows_native_notification(title: &str, body: &str) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_USER, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx,
+        GetForegroundWindow, HICON, HWND_MESSAGE, ICON_BIG, IDI_APPLICATION, LoadIconW,
+        MB_ICONASTERISK, SendMessageW, WM_GETICON,
+    };
+
+    static WIN_NOTIFY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = WIN_NOTIFY_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let raw_main = MAIN_WINDOW_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    let main_hwnd: HWND = raw_main as usize as HWND;
+
+    unsafe {
+        // 1. Flash the taskbar button when QuickAgent is not the foreground window.
+        if !main_hwnd.is_null() && GetForegroundWindow() != main_hwnd {
+            let fwi = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: main_hwnd,
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 5,
+                dwTimeout: 0,
+            };
+            let _ = FlashWindowEx(&fwi);
+        }
+
+        // 2. Show a native Win32 Shell_NotifyIconW (NIF_INFO) system notification banner.
+        // Works reliably for portable/unzipped EXEs on Win10/11 without Start Menu AppID registration.
+        let class_w = encode_utf16_fixed::<16>("STATIC");
+        let name_w = encode_utf16_fixed::<32>("QuickAgentNotify");
+        let msg_hwnd = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            name_w.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let tray_hwnd = if !msg_hwnd.is_null() {
+            msg_hwnd
+        } else {
+            main_hwnd
+        };
+
+        let custom_icon: HICON = if !main_hwnd.is_null() {
+            SendMessageW(main_hwnd, WM_GETICON, ICON_BIG as usize, 0) as usize as HICON
+        } else {
+            std::ptr::null_mut()
+        };
+        let hicon: HICON = if !custom_icon.is_null() {
+            custom_icon
+        } else {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        };
+
+        let mut shown = false;
+        if !tray_hwnd.is_null() {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = tray_hwnd;
+            nid.uID = 0x5141_0001;
+            nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+            nid.hIcon = hicon;
+            nid.szTip = encode_utf16_fixed::<128>("QuickAgent");
+            nid.szInfoTitle = encode_utf16_fixed::<64>(title);
+            nid.szInfo = encode_utf16_fixed::<256>(body);
+            nid.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5000 };
+            if !custom_icon.is_null() {
+                nid.hBalloonIcon = custom_icon;
+                nid.dwInfoFlags = NIIF_USER;
+            } else {
+                nid.dwInfoFlags = NIIF_INFO;
+            }
+
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                shown = true;
+                std::thread::sleep(Duration::from_millis(5500));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+        if !msg_hwnd.is_null() {
+            let _ = DestroyWindow(msg_hwnd);
+        }
+        // Fallback sound cue if Shell_NotifyIconW was unavailable.
+        if !shown {
+            MessageBeep(MB_ICONASTERISK);
+        }
+    }
 }
 
 /// Cross-platform native file picker dialog for Composer attachments (Linux / macOS / Windows).
@@ -1161,4 +1294,24 @@ pub fn compute_line_edits(base: &str, next: &str) -> Vec<LineEdit> {
             .map(|s| (*s).to_owned())
             .collect(),
     }]
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn encode_utf16_fixed_preserves_chinese_and_never_splits_surrogate_pairs() {
+        let buf = encode_utf16_fixed::<6>("任务🎉完成");
+        // 2 BMP chars + 2 UTF-16 units for 🎉 = 4 units; 5th unit fits '完'; last slot is NUL.
+        assert_eq!(buf[5], 0);
+        let decoded = String::from_utf16(&buf[..5]).unwrap();
+        assert_eq!(decoded, "任务🎉完");
+
+        // Tighter buffer where 🎉 (2 UTF-16 units) cannot fit without splitting surrogate pair:
+        let tight = encode_utf16_fixed::<4>("任务🎉");
+        assert_eq!(tight[2], 0);
+        assert_eq!(tight[3], 0);
+        assert_eq!(String::from_utf16(&tight[..2]).unwrap(), "任务");
+    }
 }

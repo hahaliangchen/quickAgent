@@ -52,6 +52,53 @@ fn schema_with_default_project(conn: &Connection, root: &FsPath, default_project
     Ok(())
 }
 
+pub(crate) fn normalize_app_slot(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "word" => Some("word"),
+        "excel" => Some("excel"),
+        "ppt" => Some("ppt"),
+        "pdf" => Some("pdf"),
+        "markdown" => Some("markdown"),
+        "db" | "database" => Some("database"),
+        "design" => Some("design"),
+        "medical" => Some("medical"),
+        "nes" => Some("nes"),
+        "studio3d" | "3d" => Some("studio3d"),
+        _ => None,
+    }
+}
+
+pub(crate) fn slot_id_for_tool(name: &str) -> Option<&'static str> {
+    let prefix = name.split_once("__")?.0;
+    normalize_app_slot(prefix)
+}
+
+pub(crate) fn record_auto_app_tag(root: &FsPath, task_id: &str, slot_id: &str, added_by: &str) -> Result<()> {
+    let Some(slot) = normalize_app_slot(slot_id) else {
+        return Ok(());
+    };
+    let conn = agent_service::open_db(root)?;
+    conn.execute(
+        "INSERT INTO agent_session_apps(task_id,slot_id,source,added_by,added_at,removed_at)
+         VALUES (?1,?2,'auto',?3,?4,NULL)
+         ON CONFLICT(task_id,slot_id) DO NOTHING",
+        params![task_id, slot, added_by, agent_service::now()],
+    )?;
+    Ok(())
+}
+
+fn load_active_app_slots(conn: &Connection, task_id: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT slot_id FROM agent_session_apps WHERE task_id=?1 AND removed_at IS NULL ORDER BY added_at ASC, slot_id ASC",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([task_id], |r| r.get::<_, String>(0))
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+
 pub fn decorate(conn: &Connection, root: &FsPath, mut task: Value) -> Result<Value> {
     let id = task["task_id"].as_str().context("task id required")?;
     let meta = conn
@@ -78,8 +125,8 @@ pub fn decorate(conn: &Connection, root: &FsPath, mut task: Value) -> Result<Val
         .optional()?;
     let (title, pinned, archived, workspace, kind) = meta.unwrap_or_default();
     let awaiting = crate::tools::tool_approvals::awaiting(conn, id);
-    // Each chat carries its own level; one saved before levels were stored asks first.
     let permission_mode = crate::server::agent_service::permission_mode_for(conn, id)?;
+    let apps = load_active_app_slots(conn, id);
     let chat = plugin.is_some() || kind == "chat";
     task["kind"] = json!(if chat { "chat" } else { "code" });
     task["title"] = json!(title);
@@ -93,9 +140,126 @@ pub fn decorate(conn: &Connection, root: &FsPath, mut task: Value) -> Result<Val
     };
     task["plugin_id"] = json!(plugin);
     task["awaiting_approval"] = json!(awaiting);
-    // Each chat carries its own level; one saved before levels were stored asks first.
     task["permission_mode"] = json!(permission_mode.as_str());
+    task["apps"] = json!(apps);
     Ok(task)
+}
+
+/// Bulk-decorate a list of tasks in O(1) SQL queries instead of N+1 per-row queries.
+pub fn decorate_batch(conn: &Connection, root: &FsPath, mut tasks: Vec<Value>) -> Result<Vec<Value>> {
+    use std::collections::{HashMap, HashSet};
+    if tasks.is_empty() {
+        return Ok(tasks);
+    }
+    let ids: Vec<String> = tasks
+        .iter()
+        .map(|t| t["task_id"].as_str().context("task id required").map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let param_refs: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+    let mut meta_map: HashMap<String, (Option<String>, bool, bool, Option<String>, String)> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT task_id,title,pinned,archived,workspace,kind FROM agent_session_meta WHERE task_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let (id, val) = row?;
+            meta_map.insert(id, val);
+        }
+    }
+
+    let mut plugin_map: HashMap<String, String> = HashMap::new();
+    {
+        let sql = format!("SELECT task_id,plugin_id FROM plugin_sessions WHERE task_id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, val) = row?;
+            plugin_map.insert(id, val);
+        }
+    }
+
+    let mut awaiting_set: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT DISTINCT task_id FROM tool_approval_pending WHERE task_id IN ({placeholders})"
+    )) && let Ok(rows) = stmt.query_map(param_refs.as_slice(), |r| r.get::<_, String>(0))
+    {
+        for id in rows.flatten() {
+            awaiting_set.insert(id);
+        }
+    }
+
+    let mut perm_map: HashMap<String, Option<String>> = HashMap::new();
+    {
+        let sql = format!("SELECT id,permission_mode FROM agent_tasks WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (id, val) = row?;
+            perm_map.insert(id, val);
+        }
+    }
+
+    let mut apps_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT task_id,slot_id FROM agent_session_apps WHERE removed_at IS NULL AND task_id IN ({placeholders}) ORDER BY added_at ASC, slot_id ASC"
+    )) && let Ok(rows) = stmt.query_map(param_refs.as_slice(), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for (id, slot) in rows.flatten() {
+            apps_map.entry(id).or_default().push(slot);
+        }
+    }
+
+    let default_ws = crate::tools::file_edit::display_path(root);
+    for (task, id) in tasks.iter_mut().zip(ids.iter()) {
+        let (title, pinned, archived, workspace, kind) =
+            meta_map.remove(id).unwrap_or_default();
+        let plugin = plugin_map.remove(id);
+        let awaiting = awaiting_set.contains(id);
+        let perm = perm_map
+            .get(id)
+            .and_then(|v| v.as_deref())
+            .and_then(agent_service::PermissionMode::parse)
+            .unwrap_or(agent_service::PermissionMode::Ask);
+        let apps = apps_map.remove(id).unwrap_or_default();
+        let chat = plugin.is_some() || kind == "chat";
+        task["kind"] = json!(if chat { "chat" } else { "code" });
+        task["title"] = json!(title);
+        task["pinned"] = json!(pinned);
+        task["archived"] = json!(archived);
+        task["workspace"] = if chat {
+            Value::Null
+        } else {
+            let ws = workspace
+                .map(|raw| crate::tools::file_edit::display_path(FsPath::new(&raw)))
+                .unwrap_or_else(|| default_ws.clone());
+            json!(ws)
+        };
+        task["plugin_id"] = json!(plugin);
+        task["awaiting_approval"] = json!(awaiting);
+        task["permission_mode"] = json!(perm.as_str());
+        task["apps"] = json!(apps);
+    }
+    Ok(tasks)
 }
 
 /// Unified folder for general-chat (`kind == "chat"`) generated assets, kept
@@ -376,12 +540,46 @@ pub async fn remove_project(
     })())
 }
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum SessionAppEntry {
+    Slot(String),
+    Detailed {
+        slot_id: String,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        added_by: Option<String>,
+    },
+}
+
+impl SessionAppEntry {
+    fn parts(&self) -> (&str, &str, &str) {
+        match self {
+            Self::Slot(slot) => (slot.as_str(), "manual", "user"),
+            Self::Detailed {
+                slot_id,
+                source,
+                added_by,
+            } => (
+                slot_id.as_str(),
+                source.as_deref().unwrap_or("manual"),
+                added_by.as_deref().unwrap_or("user"),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct SessionInput {
     title: Option<String>,
     pinned: Option<bool>,
     archived: Option<bool>,
     workspace: Option<String>,
     expected_workspace: Option<String>,
+    #[serde(default)]
+    apps_add: Option<Vec<SessionAppEntry>>,
+    #[serde(default)]
+    apps_remove: Option<Vec<String>>,
 }
 pub async fn update_session(
     State(state): State<AgentServiceState>,
@@ -421,6 +619,44 @@ pub async fn update_session(
         }
         if let Some(archived) = input.archived {
             tx.execute("UPDATE agent_session_meta SET archived=?2,pinned=CASE WHEN ?2 THEN 0 ELSE pinned END WHERE task_id=?1", params![id,archived])?;
+        }
+        let now_ms = agent_service::now();
+        if let Some(entries) = input.apps_add {
+            for entry in entries {
+                let (raw_slot, source, added_by) = entry.parts();
+                let Some(slot) = normalize_app_slot(raw_slot) else {
+                    continue;
+                };
+                if source == "auto" {
+                    tx.execute(
+                        "INSERT INTO agent_session_apps(task_id,slot_id,source,added_by,added_at,removed_at)
+                         VALUES (?1,?2,'auto',?3,?4,NULL)
+                         ON CONFLICT(task_id,slot_id) DO NOTHING",
+                        params![id, slot, added_by, now_ms],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO agent_session_apps(task_id,slot_id,source,added_by,added_at,removed_at)
+                         VALUES (?1,?2,'manual',?3,?4,NULL)
+                         ON CONFLICT(task_id,slot_id) DO UPDATE SET
+                           source='manual', added_by=excluded.added_by, added_at=excluded.added_at, removed_at=NULL",
+                        params![id, slot, added_by, now_ms],
+                    )?;
+                }
+            }
+        }
+        if let Some(removals) = input.apps_remove {
+            for raw_slot in removals {
+                let Some(slot) = normalize_app_slot(&raw_slot) else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT INTO agent_session_apps(task_id,slot_id,source,added_by,added_at,removed_at)
+                     VALUES (?1,?2,'manual','user',?3,?3)
+                     ON CONFLICT(task_id,slot_id) DO UPDATE SET removed_at=?3",
+                    params![id, slot, now_ms],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(json!({"ok":true}))
@@ -1794,5 +2030,41 @@ mod tests {
         // The limit is capped so one call cannot walk the whole state database.
         let capped = list_sessions(&root, &json!({"limit": 500})).unwrap();
         assert_eq!(listed(&capped).len(), 2);
+    }
+
+    #[test]
+    fn session_apps_auto_tag_soft_delete_and_batch_decorate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = agent_service::open_db(root).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('s1','hello','m','completed',10,20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_session_meta(task_id,title,pinned,archived,workspace,kind) VALUES ('s1','设计图',0,0,'/repo','code')",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(slot_id_for_tool("db__query"), Some("database"));
+        assert_eq!(slot_id_for_tool("studio3d__add_objects"), Some("studio3d"));
+        assert_eq!(slot_id_for_tool("design__focus_view"), Some("design"));
+
+        record_auto_app_tag(root, "s1", "design", "tool:design__focus_view").unwrap();
+        record_auto_app_tag(root, "s1", "db", "tool:db__query").unwrap();
+        let batch = decorate_batch(&conn, root, vec![json!({"task_id": "s1"})]).unwrap();
+        assert_eq!(batch[0]["apps"], json!(["design", "database"]));
+
+        // Soft-delete `design` manually; subsequent auto-tag must NOT resurrect it.
+        conn.execute(
+            "UPDATE agent_session_apps SET removed_at=99 WHERE task_id='s1' AND slot_id='design'",
+            [],
+        )
+        .unwrap();
+        record_auto_app_tag(root, "s1", "design", "tool:design__paint_stroke").unwrap();
+        let single = decorate(&conn, root, json!({"task_id": "s1"})).unwrap();
+        assert_eq!(single["apps"], json!(["database"]));
     }
 }

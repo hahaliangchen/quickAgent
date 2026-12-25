@@ -222,6 +222,7 @@ pub enum TreeAction {
 
 pub struct AppRuntime {
     pub client: Option<Arc<KernelClient>>,
+    pub boot_state: KernelBootState,
     pub connect_error: Option<String>,
     pub send_error: Option<String>,
     pub server_info: Option<ServerInfo>,
@@ -419,17 +420,16 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
-    /// Returns true if any recent tool block in the active transcript matches `prefix`
-    /// (e.g. `"design__"`, `"word__"`), allowing `RefreshTick` to skip idle studio HTTP polls.
+    /// Returns true if any recent tool block in either the main or side chat transcript
+    /// matches `prefix` (e.g. `"design__"`, `"word__"`, `"studio3d__"`).
     pub fn has_recent_tool_prefix(&self, prefix: &str) -> bool {
-        self.transcript_blocks
-            .iter()
-            .rev()
-            .take(48)
-            .any(|blk| match blk {
+        let matches_prefix = |blocks: &[TranscriptBlock]| {
+            blocks.iter().rev().take(48).any(|blk| match blk {
                 TranscriptBlock::Tool { name, .. } => name.starts_with(prefix),
                 _ => false,
             })
+        };
+        matches_prefix(&self.transcript_blocks) || matches_prefix(&self.code_chat.blocks)
     }
 
     pub fn daily_report_available(&self) -> bool {

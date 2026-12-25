@@ -60,14 +60,13 @@ impl QuickAgentApp {
             task.updated_at = task.updated_at.saturating_add(1);
         }
         task.workspace = Some(target_path.clone());
-        let cache = self.save_sidebar_cache();
         if self.state.code_chat.task_id.as_ref() == Some(&task_id) {
             self.state.code_chat.file_suggestions.clear();
         }
         // A slow response can update the original sidebar row, never the new selection.
         if self.state.active_task_id.as_ref() != Some(&task_id) {
             self.state.session_inspectors.remove(&MainDraftKey::Session(task_id));
-            return cache;
+            return Task::none();
         }
         self.state.collapsed_projects.remove(&target_path);
         self.state.selected_workspace = Some(target_path);
@@ -75,7 +74,6 @@ impl QuickAgentApp {
         self.state.active_preview_idx = 0;
         self.persist_prefs();
         Task::batch([
-            cache,
             self.update(Message::LoadGit),
             self.update(Message::LoadWorkspaceFiles),
             self.trigger_draft_autocomplete(PermissionTarget::Main, &self.state.draft.clone()),
