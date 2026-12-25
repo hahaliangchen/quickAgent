@@ -933,6 +933,279 @@
       "source_port": "",
       "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
       "target_port": ""
+    },
+    {
+      "id": "rel-ef39e2ab",
+      "invariant": null,
+      "label": "AI 工具面的编辑与测量入口走桌面同一份 Scene3D 与 Studio3DState::edit 事务，离线渲染、序列渲染、资产库、物理模拟与工程保存打开挂在同一插件包",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581775325+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "target_port": ""
+    },
+    {
+      "id": "rel-47a9dced",
+      "invariant": null,
+      "label": "AI 工具面把定位中「AI 能看到自己的建模和渲染结果、AI 能做就有对应工具接口」原则落成具体工具入口",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581784172+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "source_port": "",
+      "target_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
+      "target_port": ""
+    },
+    {
+      "id": "rel-16d78be1",
+      "invariant": null,
+      "label": "各阶段目标已落地为可运行实现之后，桌面导出与交互层面的差距成为转入产品化阶段的待办重点",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581786516+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
+      "target_port": ""
+    },
+    {
+      "id": "rel-a4741807",
+      "invariant": null,
+      "label": "视口、桌面 PNG 导出、离线路径追踪与 AI 导出共用 render_scene() 的当前帧求值，桌面与 AI 两侧导出姿态一致",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581789051+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 1653,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 2,
+          "updated_at": "2026-12-25T04:40:10.045473755+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 2628,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 3,
+          "updated_at": "2026-12-25T05:15:12.504089659+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "target_port": ""
+    },
+    {
+      "id": "rel-ca7901f5",
+      "invariant": null,
+      "label": "桌面与 AI 导出都要求确认烘焙结果，且都经 render_scene() 的当前帧场景求值",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581791426+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 1653,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 2,
+          "updated_at": "2026-12-25T04:40:10.045481800+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 2628,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 3,
+          "updated_at": "2026-12-25T05:15:12.504100729+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "target_port": ""
+    },
+    {
+      "id": "rel-b985a4a8",
+      "invariant": null,
+      "label": "按 turn 号从事件时间戳汇总单轮耗时，是事件树提案中把耗时归属到节点的局部已落地实现",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4216,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 5,
+          "updated_at": "2026-12-25T05:33:36.747079039+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.desktop_iced.turn_duration.TurnDurationBadge",
+      "source_port": "",
+      "target_entity": "js:decision.session_event_tree.SessionEventTreeArchitectureProposal",
+      "target_port": ""
+    },
+    {
+      "id": "rel-74f63cae",
+      "invariant": null,
+      "label": "侧边 AI 会话抽屉按 workspace 分 scope 过滤，是侧边栏会话归属要求的桌面 iced 侧实现线索",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 1794,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 1,
+          "updated_at": "2026-12-25T05:39:09.065395794+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
+      "source_port": "",
+      "target_entity": "js:decision.agent_ui.SessionSidebarScope",
+      "target_port": ""
+    },
+    {
+      "id": "rel-ac3875c4",
+      "invariant": null,
+      "label": "办公创作台侧边 AI 属于桌面 iced 界面调整范围，与右侧面板布局要求同域",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 1794,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 1,
+          "updated_at": "2026-12-25T05:39:09.065404540+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
+      "source_port": "",
+      "target_entity": "js:decision.agent_ui.AgentPaperLayout",
+      "target_port": ""
+    },
+    {
+      "id": "rel-bee8b152",
+      "invariant": null,
+      "label": "软件归属是可见性标签，切换软件不改 workspace，与按项目迁移会话是两回事",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 2690,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 2,
+          "updated_at": "2026-12-25T05:44:47.622755358+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
+      "source_port": "",
+      "target_entity": "js:decision.session_workspace.SessionMigrationProposal",
+      "target_port": ""
+    },
+    {
+      "id": "rel-a2f6f242",
+      "invariant": null,
+      "label": "会话归属改走服务端结构化存储，不复用 agent_session_meta 的加列 JSON 方案；agent_session_meta 仍只存标量元数据，归属另建 agent_session_apps 关联表（提案，未落代码）",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4409,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 5,
+          "updated_at": "2026-12-25T05:55:35.112768431+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5183,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 6,
+          "updated_at": "2026-12-25T05:57:35.422760501+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
+      "source_port": "",
+      "target_entity": "js:code.session_browser.SessionMetaSchema",
+      "target_port": ""
+    },
+    {
+      "id": "rel-9213f17b",
+      "invariant": null,
+      "label": "会话归属改存服务端 agent_session_apps 后不再落 desktop_data_dir() 本地 JSON；iced 侧仍受 TaskItem 刷新与 SidebarCache 重建的本地状态约定约束",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 4115,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 4,
+          "updated_at": "2026-12-25T05:53:06.994288122+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 5183,
+          "task_id": "task_bca592dd96e4a9cbb05092e9d996d257",
+          "turn": 6,
+          "updated_at": "2026-12-25T05:57:35.422767925+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
+      "source_port": "",
+      "target_entity": "js:code.desktop_iced.local_ui_state.LocalUiMetadataPersistence",
+      "target_port": ""
     }
   ]
 }
