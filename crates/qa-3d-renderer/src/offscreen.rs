@@ -3,13 +3,48 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
-use qa_3d_core::Scene3D;
+use anyhow::{Context as _, Result, anyhow, bail};
+use qa_3d_core::{ExportBackground, Scene3D};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportRenderOptions {
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub background: ExportBackground,
+}
+
+impl Default for ExportRenderOptions {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            samples: crate::EXPORT_SAMPLES,
+            background: ExportBackground::Sky,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportRenderReport {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub degraded_reason: Option<String>,
+    pub prepare_ms: f64,
+    pub render_ms: f64,
+    pub readback_ms: f64,
+    pub total_ms: f64,
+}
 
 use crate::pipeline::Studio3DPipeline;
 
@@ -131,13 +166,69 @@ impl Offscreen3DRenderer {
         self.render_frame(scene, width, height, 1, Some(content_key))
     }
 
+    /// Configurable high-resolution export with cooperative cancellation, hardware texture limit
+    /// fallback, transparent background support, and stage timing breakdown.
+    pub fn render_export(
+        &mut self,
+        scene: &Scene3D,
+        opts: ExportRenderOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExportRenderReport> {
+        let t_total = Instant::now();
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(3840);
+        let req_w = opts.width.clamp(64, 3840);
+        let req_h = opts.height.clamp(64, 2160);
+        let mut degraded_reason = None;
+        let (w, h) = if req_w > max_dim || req_h > max_dim {
+            let scale = (max_dim as f32 / req_w as f32).min(max_dim as f32 / req_h as f32);
+            let sw = ((req_w as f32 * scale).floor() as u32).max(64);
+            let sh = ((req_h as f32 * scale).floor() as u32).max(64);
+            degraded_reason = Some(format!(
+                "GPU 最大纹理边长 {max_dim}，已自动由 {req_w}×{req_h} 等比降级至 {sw}×{sh}"
+            ));
+            (sw, sh)
+        } else {
+            (req_w, req_h)
+        };
+        let samples = opts.samples.clamp(1, 64);
+        let mut render_scene = scene.clone();
+        render_scene.transparent_background = opts.background == ExportBackground::Transparent;
+        let (rgba, prepare_ms, render_ms, readback_ms) =
+            self.render_frame_timed(&render_scene, w, h, samples, None, cancel)?;
+        Ok(ExportRenderReport {
+            rgba,
+            width: w,
+            height: h,
+            samples,
+            degraded_reason,
+            prepare_ms,
+            render_ms,
+            readback_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
     fn render_frame(
         &mut self, scene: &Scene3D, width: u32, height: u32, samples: u32, motion: Option<u64>,
     ) -> Result<Vec<u8>> {
+        let (rgba, _, _, _) = self.render_frame_timed(scene, width, height, samples, motion, None)?;
+        Ok(rgba)
+    }
+
+    fn render_frame_timed(
+        &mut self,
+        scene: &Scene3D,
+        width: u32,
+        height: u32,
+        samples: u32,
+        motion: Option<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<u8>, f64, f64, f64)> {
         let samples = samples.clamp(1, 64);
         self.pipeline.reset_samples();
         let w = width.clamp(64, 3840);
         let h = height.clamp(64, 2160);
+        let t_prep = Instant::now();
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("qa_3d_offscreen_color"),
             size: wgpu::Extent3d {
@@ -153,17 +244,25 @@ impl Offscreen3DRenderer {
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&Default::default());
+        let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
+        let t_render = Instant::now();
         let aspect = w as f32 / h as f32;
         let limit = if samples == 1 { 0 } else { samples };
         // A submit separates uniform writes. A single combined command buffer
         // would make every pass see the last jitter. Only read back the final image.
         for _ in 1..samples {
+            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                bail!("出图已取消");
+            }
             self.pipeline.prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
             let mut encoder = self.device.create_command_encoder(&Default::default());
             self.pipeline.render_scene(&mut encoder);
             self.pipeline.accumulate(&mut encoder);
             self.queue.submit(Some(encoder.finish()));
+        }
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            bail!("出图已取消");
         }
         if let Some(key) = motion {
             self.pipeline.prepare_interactive(&self.device, &self.queue, scene, (w,h), aspect, key);
@@ -177,7 +276,9 @@ impl Offscreen3DRenderer {
                 label: Some("qa_3d_offscreen_encoder"),
             });
         self.pipeline.render(&mut encoder, &color_view, 0, 0, w, h);
+        let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
 
+        let t_read = Instant::now();
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let unpadded = w * 4;
         let padded = unpadded.div_ceil(align) * align;
@@ -216,8 +317,6 @@ impl Offscreen3DRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        // A stalled adapter must not block indefinitely, and another thread sharing
-        // the device may retire `submission` before `map_async` registers its callback.
         let deadline = Instant::now() + READBACK_TIMEOUT;
         let mut target_submission = Some(submission);
         let map_result = loop {
@@ -227,6 +326,9 @@ impl Offscreen3DRenderer {
                     return Err(anyhow!("WGPU readback channel closed before buffer map completed"));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                bail!("出图已取消");
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(anyhow!(
@@ -258,7 +360,8 @@ impl Offscreen3DRenderer {
         }
         drop(mapped);
         staging.unmap();
-        Ok(rgba)
+        let readback_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+        Ok((rgba, prepare_ms, render_ms, readback_ms))
     }
 }
 
@@ -624,5 +727,82 @@ mod tests {
             assert_eq!(frame, expected);
             assert_eq!(aux.len(), 160 * 90 * 4);
         }
+    }
+
+    #[test]
+    fn glass_transmission_agx_exposure_and_transparent_export_work() {
+        use qa_3d_core::{
+            ExportBackground, LightingPreset, PbrMaterial, ToneMapping, Transform3D,
+            mesh::{box_mesh, sphere_mesh},
+        };
+        let mut gpu = Offscreen3DRenderer::new().unwrap();
+        let mut scene = Scene3D::new("photo_test");
+        scene.apply_lighting_preset(LightingPreset::Studio);
+        scene.show_gizmo = false;
+        scene.camera.target = [0.0, 0.0, 0.0];
+        scene.camera.yaw_deg = 0.0;
+        scene.camera.pitch_deg = 0.0;
+        scene.camera.distance = 2.6;
+
+        // Bright red opaque backdrop panel behind glass sphere
+        scene.add_node(
+            "背景板",
+            "",
+            Transform3D::from_pos(0.0, 0.0, -0.6),
+            PbrMaterial::solid(0.92, 0.14, 0.12, 0.0, 0.6),
+            box_mesh(1.8, 1.4, 0.05),
+        );
+        let mut glass = PbrMaterial::solid(0.96, 0.99, 1.0, 0.0, 0.06);
+        glass.transmission = 0.92;
+        glass.ior = 1.50;
+        scene.add_node(
+            "玻璃球",
+            "",
+            Transform3D::from_pos(0.0, 0.0, 0.25),
+            glass,
+            sphere_mesh(0.32, 24, 16),
+        );
+
+        let aces = gpu.render_samples(&scene, 160, 120, 2).unwrap();
+        let center = ((60 * 160) + 80) * 4;
+        // Red backdrop must shine right through the front transmissive glass sphere
+        assert!(
+            aces[center] > aces[center + 2].saturating_add(30),
+            "expected red backdrop visible through glass, got {:?}",
+            &aces[center..center + 4]
+        );
+
+        // AgX + +1.0 EV exposure shifts pixel radiance distinctly
+        scene.tone_mapping = ToneMapping::Agx;
+        scene.exposure_ev = 1.0;
+        let agx_bright = gpu.render_samples(&scene, 160, 120, 2).unwrap();
+        assert_ne!(aces, agx_bright);
+
+        // Transparent background export clears sky corners to alpha=0 while keeping objects opaque
+        let mut empty_bg = scene.clone();
+        empty_bg.nodes.remove(0); // remove backdrop so corners show sky
+        let report = gpu
+            .render_export(
+                &empty_bg,
+                ExportRenderOptions {
+                    width: 160,
+                    height: 120,
+                    samples: 2,
+                    background: ExportBackground::Transparent,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!((report.width, report.height), (160, 120));
+        assert_eq!(report.rgba[3], 0, "top-left sky pixel should be transparent");
+        assert!(report.rgba[center + 3] > 20, "glass center should be visible");
+        assert!(report.total_ms >= 0.0);
+
+        // Pre-set cancellation flag aborts cleanly
+        let cancel = AtomicBool::new(true);
+        let err = gpu
+            .render_export(&empty_bg, ExportRenderOptions::default(), Some(&cancel))
+            .unwrap_err();
+        assert!(err.to_string().contains("已取消"), "{err}");
     }
 }

@@ -209,6 +209,69 @@ pub enum Edit {
     SetTexture {
         texture: ProceduralTex,
     },
+    UpdateMaterial {
+        #[serde(default)]
+        uv_scale: Option<f32>,
+        #[serde(default)]
+        uv_offset: Option<[f32; 2]>,
+        #[serde(default)]
+        uv_rotation_deg: Option<f32>,
+        #[serde(default)]
+        transmission: Option<f32>,
+        #[serde(default)]
+        ior: Option<f32>,
+        #[serde(default)]
+        anisotropy: Option<f32>,
+        #[serde(default)]
+        anisotropy_rotation_deg: Option<f32>,
+        #[serde(default)]
+        sheen: Option<f32>,
+        #[serde(default)]
+        sheen_tint: Option<[f32; 3]>,
+    },
+    UnwrapUv {
+        mode: crate::UvProjection,
+        #[serde(default = "default_uv_unwrap_scale")]
+        scale: f32,
+    },
+    SaveSharedMaterial {
+        name: String,
+    },
+    AssignSharedMaterial {
+        name: String,
+    },
+    SyncSharedMaterial {
+        name: String,
+    },
+    SetCameraLens {
+        #[serde(default)]
+        focal_length_mm: Option<f32>,
+        #[serde(default)]
+        focus_distance: Option<f32>,
+        #[serde(default)]
+        f_stop: Option<f32>,
+    },
+    SetCameraPose {
+        #[serde(default)]
+        target: Option<[f32; 3]>,
+        #[serde(default)]
+        yaw_deg: Option<f32>,
+        #[serde(default)]
+        pitch_deg: Option<f32>,
+        #[serde(default)]
+        distance: Option<f32>,
+        #[serde(default)]
+        orthographic: Option<bool>,
+    },
+    SetExposure {
+        ev: f32,
+    },
+    SetToneMapping {
+        mode: crate::ToneMapping,
+    },
+    SetLightingPreset {
+        preset: crate::LightingPreset,
+    },
     SetSunIntensity {
         value: f32,
     },
@@ -239,6 +302,10 @@ pub enum Edit {
     },
     Undo {},
     Redo {},
+}
+
+fn default_uv_unwrap_scale() -> f32 {
+    1.0
 }
 
 fn finite(v: f32) -> Result<f32> {
@@ -323,6 +390,7 @@ impl Edit {
                 | Self::SelectBox { .. }
                 | Self::Deselect {}
                 | Self::SetView { .. }
+                | Self::SetCameraPose { .. }
         )
     }
 
@@ -559,6 +627,181 @@ impl Edit {
                         _ => unreachable!(),
                     }
                 }
+            }
+            Self::UpdateMaterial {
+                uv_scale,
+                uv_offset,
+                uv_rotation_deg,
+                transmission,
+                ior,
+                anisotropy,
+                anisotropy_rotation_deg,
+                sheen,
+                sheen_tint,
+            } => {
+                selected(scene)?;
+                if let Some(s) = uv_scale {
+                    ensure!(finite(s)? >= 0.01 && s <= 1000.0, "uv_scale 需在 0.01–1000 之间");
+                }
+                if let Some(off) = uv_offset {
+                    ensure!(off.into_iter().all(|x| x.is_finite() && x.abs() <= 1000.0), "uv_offset 无效");
+                }
+                if let Some(r) = uv_rotation_deg {
+                    finite(r)?;
+                }
+                if let Some(t) = transmission {
+                    ensure!((0.0..=1.0).contains(&finite(t)?), "transmission 需在 0..=1");
+                }
+                if let Some(n_ior) = ior {
+                    ensure!((1.0..=2.5).contains(&finite(n_ior)?), "ior 需在 1.0..=2.5");
+                }
+                if let Some(a) = anisotropy {
+                    ensure!((-1.0..=1.0).contains(&finite(a)?), "anisotropy 需在 -1..=1");
+                }
+                if let Some(ar) = anisotropy_rotation_deg {
+                    finite(ar)?;
+                }
+                if let Some(sh) = sheen {
+                    ensure!((0.0..=1.0).contains(&finite(sh)?), "sheen 需在 0..=1");
+                }
+                if let Some(st) = sheen_tint {
+                    ensure!(st.into_iter().all(|x| (0.0..=1.0).contains(&x)), "sheen_tint 需在 0..=1");
+                }
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if !targets.contains(&n.id) {
+                        continue;
+                    }
+                    if let Some(s) = uv_scale {
+                        n.material.uv_scale = s;
+                    }
+                    if let Some(off) = uv_offset {
+                        n.material.uv_offset = off;
+                    }
+                    if let Some(r) = uv_rotation_deg {
+                        n.material.uv_rotation_deg = r.rem_euclid(360.0);
+                    }
+                    if let Some(t) = transmission {
+                        n.material.transmission = t;
+                    }
+                    if let Some(n_ior) = ior {
+                        n.material.ior = n_ior;
+                    }
+                    if let Some(a) = anisotropy {
+                        n.material.anisotropy = a;
+                    }
+                    if let Some(ar) = anisotropy_rotation_deg {
+                        n.material.anisotropy_rotation_deg = ar.rem_euclid(360.0);
+                    }
+                    if let Some(sh) = sheen {
+                        n.material.sheen = sh;
+                    }
+                    if let Some(st) = sheen_tint {
+                        n.material.sheen_tint = st;
+                    }
+                }
+            }
+            Self::UnwrapUv { mode, scale } => {
+                let node = selected(scene)?;
+                crate::uv::unwrap_node(node, mode, scale)?;
+                scene.bump_revision();
+            }
+            Self::SaveSharedMaterial { name } => {
+                let name = name.trim();
+                ensure!(
+                    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control),
+                    "材质名称需要 1 到 64 个可见字符"
+                );
+                let mat = {
+                    let node = selected(scene)?;
+                    ensure!(!node.is_group, "请选择具体网格保存共享材质");
+                    node.material_slot = Some(name.to_owned());
+                    node.material
+                };
+                scene.shared_materials.insert(name.to_owned(), mat);
+            }
+            Self::AssignSharedMaterial { name } => {
+                let mat = *scene
+                    .shared_materials
+                    .get(name.trim())
+                    .with_context(|| format!("共享材质不存在：{name}"))?;
+                selected(scene)?;
+                let targets = scene.selected_subtrees();
+                let key = name.trim().to_owned();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material = mat;
+                        n.material_slot = Some(key.clone());
+                    }
+                }
+            }
+            Self::SyncSharedMaterial { name } => {
+                let key = name.trim().to_owned();
+                let mat = {
+                    let node = selected(scene)?;
+                    ensure!(!node.is_group, "请选择具体网格同步共享材质");
+                    node.material_slot = Some(key.clone());
+                    node.material
+                };
+                scene.shared_materials.insert(key.clone(), mat);
+                for n in &mut scene.nodes {
+                    if !n.is_group && n.material_slot.as_deref() == Some(key.as_str()) {
+                        n.material = mat;
+                    }
+                }
+            }
+            Self::SetCameraLens {
+                focal_length_mm,
+                focus_distance,
+                f_stop,
+            } => {
+                if let Some(mm) = focal_length_mm {
+                    ensure!((12.0..=200.0).contains(&finite(mm)?), "焦距需在 12–200 mm");
+                    scene.camera.set_focal_length_mm(mm);
+                }
+                if let Some(dist) = focus_distance {
+                    ensure!((0.05..=200.0).contains(&finite(dist)?), "对焦距离需在 0.05–200 m");
+                    scene.camera.focus_distance = dist;
+                }
+                if let Some(f) = f_stop {
+                    let f = finite(f)?;
+                    ensure!(f == 0.0 || (1.4..=22.0).contains(&f), "光圈 f 值需为 0（关闭）或 1.4–22");
+                    scene.camera.f_stop = f;
+                }
+            }
+            Self::SetCameraPose {
+                target,
+                yaw_deg,
+                pitch_deg,
+                distance,
+                orthographic,
+            } => {
+                if let Some(t) = target {
+                    ensure!(t.into_iter().all(|x| x.is_finite() && x.abs() <= 1e5), "相机目标点无效");
+                    scene.camera.target = t;
+                }
+                if let Some(y) = yaw_deg {
+                    scene.camera.yaw_deg = finite(y)?;
+                }
+                if let Some(p) = pitch_deg {
+                    scene.camera.pitch_deg = finite(p)?.clamp(-90.0, 90.0);
+                }
+                if let Some(d) = distance {
+                    ensure!((0.15..=200.0).contains(&finite(d)?), "相机距离需在 0.15–200 m");
+                    scene.camera.distance = d;
+                }
+                if let Some(o) = orthographic {
+                    scene.camera.orthographic = o;
+                }
+            }
+            Self::SetExposure { ev } => {
+                scene.exposure_ev = finite(ev)?.clamp(-6.0, 6.0);
+            }
+            Self::SetToneMapping { mode } => {
+                scene.tone_mapping = mode;
+            }
+            Self::SetLightingPreset { preset } => {
+                scene.apply_lighting_preset(preset);
             }
             Self::SetSunIntensity { value } => {
                 scene.lights.first_mut().context("no sun")?.intensity =

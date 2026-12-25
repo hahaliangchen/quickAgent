@@ -108,6 +108,57 @@ pub struct TextureImage {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapping {
+    #[default]
+    Aces,
+    Agx,
+    Neutral,
+}
+
+impl ToneMapping {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aces => "ACES",
+            Self::Agx => "AgX",
+            Self::Neutral => "中性",
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Aces => 0,
+            Self::Agx => 1,
+            Self::Neutral => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightingPreset {
+    Daylight,
+    Studio,
+}
+
+impl LightingPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Daylight => "日光工位",
+            Self::Studio => "棚拍柔光",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportBackground {
+    #[default]
+    Sky,
+    Transparent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PbrMaterial {
@@ -119,6 +170,20 @@ pub struct PbrMaterial {
     pub emissive: [f32; 3],
     pub tex: ProceduralTex,
     pub uv_scale: f32,
+    pub uv_offset: [f32; 2],
+    pub uv_rotation_deg: f32,
+    /// Glass/dielectric optical transmission (0 = opaque, 1 = clear transmissive).
+    pub transmission: f32,
+    /// Index of refraction for transmissive surfaces and dielectric Fresnel (default 1.5).
+    pub ior: f32,
+    /// Brushed metal specular anisotropy (-1..=1, 0 = isotropic).
+    pub anisotropy: f32,
+    /// Tangent rotation for brushed anisotropy in degrees.
+    pub anisotropy_rotation_deg: f32,
+    /// Fabric/velvet grazing sheen strength (0..=1).
+    pub sheen: f32,
+    /// Fabric sheen tint in sRGB 0..=1.
+    pub sheen_tint: [f32; 3],
     /// Optional index into `Scene3D::textures` for real imported image textures (`.glb`).
     pub base_color_tex: Option<u32>,
     pub normal_tex: Option<u32>,
@@ -138,6 +203,14 @@ impl Default for PbrMaterial {
             emissive: [0.0, 0.0, 0.0],
             tex: ProceduralTex::None,
             uv_scale: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_rotation_deg: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            anisotropy: 0.0,
+            anisotropy_rotation_deg: 0.0,
+            sheen: 0.0,
+            sheen_tint: [0.95, 0.95, 0.97],
             base_color_tex: None,
             normal_tex: None,
             metallic_roughness_tex: None,
@@ -231,6 +304,7 @@ impl StandardView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Camera3D {
     pub target: [f32; 3],
     pub yaw_deg: f32,
@@ -238,6 +312,12 @@ pub struct Camera3D {
     pub distance: f32,
     pub fov_y_deg: f32,
     pub orthographic: bool,
+    /// Equivalent 35mm full-frame focal length (24 mm sensor height).
+    pub focal_length_mm: f32,
+    /// Focus plane distance in meters for thin-lens depth of field.
+    pub focus_distance: f32,
+    /// Aperture f-number (0.0 disables depth of field for backward compatibility; 1.4..=22.0 enables DoF).
+    pub f_stop: f32,
 }
 
 impl Default for Camera3D {
@@ -249,11 +329,27 @@ impl Default for Camera3D {
             distance: 3.75,
             fov_y_deg: 36.0,
             orthographic: false,
+            focal_length_mm: 36.93,
+            focus_distance: 3.75,
+            f_stop: 0.0,
         }
     }
 }
 
 impl Camera3D {
+    /// Synchronize vertical FOV from a 35mm full-frame focal length (24 mm sensor height).
+    pub fn set_focal_length_mm(&mut self, mm: f32) {
+        let clamped = mm.clamp(12.0, 200.0);
+        self.focal_length_mm = clamped;
+        self.fov_y_deg = (2.0 * (12.0 / clamped).atan()).to_degrees().clamp(6.8, 90.0);
+    }
+
+    pub fn sync_focal_from_fov(&mut self) {
+        let half = (self.fov_y_deg.clamp(6.8, 90.0).to_radians() * 0.5).tan();
+        if half > 1e-4 {
+            self.focal_length_mm = (12.0 / half).clamp(12.0, 200.0);
+        }
+    }
     pub fn set_standard_view(&mut self, view: StandardView, orthographic: Option<bool>) {
         match view {
             StandardView::Front => {
@@ -440,6 +536,9 @@ pub struct SceneNode {
     pub is_group: bool,
     pub transform: Transform3D,
     pub material: PbrMaterial,
+    /// Optional shared material slot name in `Scene3D::shared_materials`; per-node `material` allows instance overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_slot: Option<String>,
     /// Evaluated mesh for every renderer, exporter and spatial query.
     pub mesh: MeshData,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -490,6 +589,18 @@ pub struct Scene3D {
     /// Screen-space specular reflections, 0 disables the ray march.
     #[serde(default)]
     pub reflection_strength: f32,
+    /// Exposure compensation in photographic stops (EV, 0.0 = 1.0x legacy brightness).
+    #[serde(default)]
+    pub exposure_ev: f32,
+    /// Display tone mapping curve (defaults to ACES for legacy project compatibility).
+    #[serde(default)]
+    pub tone_mapping: ToneMapping,
+    /// Transparent background flag used during offscreen PNG exports (never serialized as persistent state).
+    #[serde(skip)]
+    pub transparent_background: bool,
+    /// Reusable named PBR materials shared across instances (nodes may still override locally).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shared_materials: std::collections::BTreeMap<String, PbrMaterial>,
     #[serde(skip)]
     pub mesh_edit: Option<crate::MeshSelection>,
     pub selected_id: Option<u64>,
@@ -543,6 +654,10 @@ impl Scene3D {
             rect_light: None,
             bounce_strength: 0.0,
             reflection_strength: 0.8,
+            exposure_ev: 0.0,
+            tone_mapping: ToneMapping::default(),
+            transparent_background: false,
+            shared_materials: std::collections::BTreeMap::new(),
             mesh_edit: None,
             selected_id: None,
             secondary_ids: Vec::new(),
@@ -553,6 +668,89 @@ impl Scene3D {
 
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn apply_lighting_preset(&mut self, preset: LightingPreset) {
+        match preset {
+            LightingPreset::Daylight => {
+                self.lights = vec![
+                    Light3D {
+                        name: "主日光 (Sun)".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [-0.72, 0.58, 0.38],
+                        color: [1.0, 0.96, 0.90],
+                        intensity: 2.60,
+                        cast_shadows: true,
+                    },
+                    Light3D {
+                        name: "天光补光".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [0.55, 0.65, 0.52],
+                        color: [0.84, 0.91, 1.0],
+                        intensity: 0.62,
+                        cast_shadows: false,
+                    },
+                    Light3D {
+                        name: "背侧轮廓补光".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [0.25, 0.35, -0.85],
+                        color: [0.92, 0.94, 0.98],
+                        intensity: 0.28,
+                        cast_shadows: false,
+                    },
+                ];
+                self.sun_diameter_deg = 2.06;
+                self.ambient_intensity = 0.44;
+                self.bounce_strength = 0.35;
+                self.reflection_strength = 0.85;
+                self.rect_light = None;
+                self.sky_top = [0.82, 0.89, 0.97];
+                self.sky_horizon = [0.96, 0.95, 0.92];
+            }
+            LightingPreset::Studio => {
+                self.lights = vec![
+                    Light3D {
+                        name: "棚拍主柔光".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [-0.45, 0.72, 0.52],
+                        color: [0.98, 0.97, 0.96],
+                        intensity: 1.15,
+                        cast_shadows: true,
+                    },
+                    Light3D {
+                        name: "棚拍冷色轮廓光".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [0.75, 0.58, -0.68],
+                        color: [0.82, 0.90, 1.0],
+                        intensity: 1.05,
+                        cast_shadows: false,
+                    },
+                    Light3D {
+                        name: "棚拍柔和辅光".into(),
+                        kind: LightKind::Directional,
+                        position_or_dir: [0.65, 0.32, 0.72],
+                        color: [0.95, 0.94, 0.92],
+                        intensity: 0.42,
+                        cast_shadows: false,
+                    },
+                ];
+                self.sun_diameter_deg = 6.5;
+                self.ambient_intensity = 0.24;
+                self.bounce_strength = 0.40;
+                self.reflection_strength = 0.92;
+                self.rect_light = Some(crate::RectLight {
+                    position: [-1.15, 2.05, 1.35],
+                    target: [0.0, 0.72, 0.0],
+                    size: [1.35, 0.95],
+                    color: [1.0, 0.98, 0.95],
+                    radiance: 14.5,
+                    shadows: true,
+                });
+                self.sky_top = [0.16, 0.17, 0.20];
+                self.sky_horizon = [0.28, 0.30, 0.34];
+            }
+        }
+        self.bump_revision();
     }
 
     pub fn add_node(
@@ -573,6 +771,7 @@ impl Scene3D {
             parent_id: None,
             transform,
             material,
+            material_slot: None,
             mesh,
             modifiers: Vec::new(),
             model: Default::default(),

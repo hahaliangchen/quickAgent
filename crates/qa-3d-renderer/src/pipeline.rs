@@ -39,6 +39,7 @@ struct FrameUniforms {
     env: [f32; 4],
     irradiance: [[f32; 4]; 9],
     panel: crate::lighting::Panel,
+    photo_flags: [f32; 4],
 }
 
 #[repr(C)]
@@ -50,6 +51,9 @@ struct ObjectUniforms {
     pbr_params: [f32; 4],
     emissive_sel: [f32; 4],
     map_params: [f32; 4],
+    surface_params: [f32; 4],
+    uv_xform: [f32; 4],
+    sheen_aniso: [f32; 4],
 }
 
 #[repr(C)]
@@ -64,6 +68,8 @@ struct FxaaParams {
     prev_vp: [[f32; 4]; 4],
     eye: [f32; 4],
     prev_eye: [f32; 4],
+    photo: [f32; 4],
+    dof: [f32; 4],
 }
 
 #[repr(C)]
@@ -83,6 +89,9 @@ struct PreparedDraw {
     node_id: u64,
     obj_index: u32,
     cast_shadow: bool,
+    transparent: bool,
+    clear_glass: bool,
+    camera_dist_sq: f32,
     material: wgpu::BindGroup,
 }
 
@@ -107,6 +116,7 @@ pub struct Studio3DPipeline {
     ssao_pipeline: wgpu::RenderPipeline,
     ssao_blur_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
     accumulate_pipeline: wgpu::RenderPipeline,
@@ -649,7 +659,7 @@ impl Studio3DPipeline {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[mesh_vb_layout],
+                buffers: &[mesh_vb_layout.clone()],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -670,6 +680,42 @@ impl Studio3DPipeline {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: msaa_state,
+            multiview: None,
+            cache: None,
+        });
+
+        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("qa_3d_transparent_pipeline_msaa"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[mesh_vb_layout],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_MSAA_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -889,6 +935,7 @@ impl Studio3DPipeline {
             ssao_pipeline,
             ssao_blur_pipeline,
             main_pipeline,
+            transparent_pipeline,
             line_pipeline,
             fxaa_pipeline,
             motion_pipeline,
@@ -1262,8 +1309,16 @@ impl Studio3DPipeline {
                 return;
             }
         }
-        let vw = ((viewport_w.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 3840);
-        let vh = ((viewport_h.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 2880);
+        // Use 1:1 raster at 1440p+ / 4K to stay within comfortable VRAM limits since multi-sample
+        // accumulation already provides subpixel supersampling.
+        let (vw, vh) = if viewport_w >= 2560 || viewport_h >= 1440 {
+            (viewport_w.clamp(1, 3840), viewport_h.clamp(1, 2160))
+        } else {
+            (
+                ((viewport_w.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 3840),
+                ((viewport_h.max(1) * SSAA_SCALE_NUM) / SSAA_SCALE_DEN).clamp(1, 2880),
+            )
+        };
         if self.vp_size != (vw, vh) {
             let t = Self::create_viewport_targets(device, vw, vh);
             self.gbuf_pos_view = t.gbuf_pos_view;
@@ -1355,6 +1410,7 @@ impl Studio3DPipeline {
         let reuse_maps = self.motion.as_mut().zip(motion_key)
             .is_some_and(|(motion, key)| motion.matches(key));
         self.materials.begin(!reuse_maps && self.sample.index <= 1);
+        let eye = scene.camera.eye();
         for row in scene.tree_rows() {
             let node = row.node;
             if !row.visible || node.is_group || !self.meshes.contains_key(&node.id) {
@@ -1368,6 +1424,11 @@ impl Studio3DPipeline {
                 device, queue, &self.tex_bind_group_layout, &self.albedo_sampler,
                 &scene.textures, &node.material,
             );
+            let (uv_sin, uv_cos) = node.material.uv_rotation_deg.to_radians().sin_cos();
+            let transparent = node.material.transmission > 0.01 || node.material.base_color[3] < 0.995;
+            let clear_glass = node.material.transmission > 0.70;
+            let world_center = model.transform_point3(node.mesh.aabb.center());
+            let camera_dist_sq = world_center.distance_squared(eye);
             obj_uniforms.push(ObjectUniforms {
                 map_params,
                 model: model.to_cols_array_2d(),
@@ -1385,14 +1446,45 @@ impl Studio3DPipeline {
                     node.material.emissive[2],
                     selected,
                 ],
+                surface_params: [
+                    node.material.transmission.clamp(0.0, 1.0),
+                    node.material.ior.clamp(1.0, 2.5),
+                    node.material.anisotropy.clamp(-1.0, 1.0),
+                    node.material.sheen.clamp(0.0, 1.0),
+                ],
+                uv_xform: [
+                    node.material.uv_offset[0],
+                    node.material.uv_offset[1],
+                    uv_cos,
+                    uv_sin,
+                ],
+                sheen_aniso: [
+                    node.material.sheen_tint[0],
+                    node.material.sheen_tint[1],
+                    node.material.sheen_tint[2],
+                    node.material.anisotropy_rotation_deg.to_radians(),
+                ],
             });
             self.draws.push(PreparedDraw {
                 node_id: node.id,
                 obj_index,
                 cast_shadow: node.cast_shadow,
+                transparent,
+                clear_glass,
+                camera_dist_sq,
                 material,
             });
         }
+        // Opaque first, then transparent sorted far-to-near for accurate glass/alpha compositing.
+        self.draws.sort_by(|a, b| {
+            a.transparent.cmp(&b.transparent).then_with(|| {
+                if a.transparent {
+                    b.camera_dist_sq.total_cmp(&a.camera_dist_sq)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+        });
         self.materials.finish();
         if obj_uniforms.is_empty() {
             obj_uniforms.push(ObjectUniforms::zeroed());
@@ -1458,7 +1550,6 @@ impl Studio3DPipeline {
             light_pos_dir[i] = pos.extend(kind_f).to_array();
             light_color_int[i] = [l.color[0], l.color[1], l.color[2], l.intensity];
         }
-        let eye = scene.camera.eye();
         let env = scene.environment.as_deref();
         if self.maps.update(device, queue, env) {
             self.bind_group = Self::create_bind_group(
@@ -1502,12 +1593,30 @@ impl Studio3DPipeline {
             env: [cos, sin, env.map_or(-1.0, |e| (e.levels - 1) as f32), bounce],
             irradiance: env.map_or([[0.0; 4]; 9], |e| e.diffuse),
             panel,
+            photo_flags: [
+                if scene.transparent_background { 1.0 } else { 0.0 },
+                2.0_f32.powf(scene.exposure_ev.clamp(-6.0, 6.0)),
+                scene.tone_mapping.as_u32() as f32,
+                0.0,
+            ],
         };
         if self.panel_shadows {
             let shadow_frame = FrameUniforms { light_view_proj: panel.vp, ..frame_u };
             queue.write_buffer(&self.panel_buf, 0, bytemuck::bytes_of(&shadow_frame));
         }
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_u));
+        let dof_coc_scale = if scene.shading == ShadingMode::Rendered
+            && !scene.camera.orthographic
+            && scene.camera.f_stop >= 1.4
+        {
+            let focal_m = scene.camera.focal_length_mm.clamp(12.0, 200.0) * 0.001;
+            let sensor_h_m = 0.024_f32;
+            let focus = scene.camera.focus_distance.max(0.1);
+            let f_stop = scene.camera.f_stop.clamp(1.4, 22.0);
+            ((focal_m * focal_m) / (f_stop * sensor_h_m * focus)) * (viewport_h.max(1) as f32) * 3.0
+        } else {
+            0.0
+        };
         let fxaa_u = FxaaParams {
             target_is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
             inv_output_w: 1.0 / viewport_w.max(1) as f32,
@@ -1520,6 +1629,13 @@ impl Studio3DPipeline {
                 scene.reflection_strength.clamp(0.0, 1.0)
             } else { 0.0 }).to_array(),
             prev_eye: previous.1.extend(if previous.2 { 1.0 } else { 0.0 }).to_array(),
+            photo: [
+                2.0_f32.powf(scene.exposure_ev.clamp(-6.0, 6.0)),
+                scene.tone_mapping.as_u32() as f32,
+                if scene.transparent_background { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            dof: [scene.camera.focus_distance.max(0.05), dof_coc_scale, 14.0, 0.0],
         };
         queue.write_buffer(&self.fxaa_buf, 0, bytemuck::bytes_of(&fxaa_u));
 
@@ -1590,7 +1706,7 @@ impl Studio3DPipeline {
             spass.set_pipeline(&self.shadow_pipeline);
             spass.set_bind_group(0, group, &[]);
             for draw in &self.draws {
-                if !draw.cast_shadow {
+                if !draw.cast_shadow || draw.clear_glass {
                     continue;
                 }
                 if let Some(m) = self.meshes.get(&draw.node_id) {
@@ -1647,7 +1763,7 @@ impl Studio3DPipeline {
             });
             gpass.set_pipeline(&self.gbuf_pipeline);
             gpass.set_bind_group(0, &self.shadow_bind_group, &[]);
-            for draw in &self.draws {
+            for draw in self.draws.iter().filter(|d| !d.transparent) {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
                     gpass.set_bind_group(1, &draw.material, &[]);
                     gpass.set_vertex_buffer(0, m.vb.slice(..));
@@ -1712,7 +1828,7 @@ impl Studio3DPipeline {
                     depth_slice: None,
                     resolve_target: Some(&self.resolve_color_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -1734,12 +1850,25 @@ impl Studio3DPipeline {
 
             rpass.set_pipeline(&self.main_pipeline);
             rpass.set_bind_group(0, &self.bind_group, &[]);
-            for draw in &self.draws {
+            for draw in self.draws.iter().filter(|d| !d.transparent) {
                 if let Some(m) = self.meshes.get(&draw.node_id) {
                     rpass.set_bind_group(1, &draw.material, &[]);
                     rpass.set_vertex_buffer(0, m.vb.slice(..));
                     rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
+                }
+            }
+
+            if self.draws.iter().any(|d| d.transparent) {
+                rpass.set_pipeline(&self.transparent_pipeline);
+                rpass.set_bind_group(0, &self.bind_group, &[]);
+                for draw in self.draws.iter().filter(|d| d.transparent) {
+                    if let Some(m) = self.meshes.get(&draw.node_id) {
+                        rpass.set_bind_group(1, &draw.material, &[]);
+                        rpass.set_vertex_buffer(0, m.vb.slice(..));
+                        rpass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..m.index_count, 0, draw.obj_index..(draw.obj_index + 1));
+                    }
                 }
             }
 

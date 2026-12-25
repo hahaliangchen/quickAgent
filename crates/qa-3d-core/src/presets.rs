@@ -26,7 +26,10 @@ pub fn default_cube_scene() -> Scene3D {
         distance: 3.2,
         fov_y_deg: 38.0,
         orthographic: false,
+        focus_distance: 3.2,
+        ..Camera3D::default()
     };
+    s.camera.sync_focal_from_fov();
     let id = s.add_node(
         "默认立方体",
         "基础几何",
@@ -58,7 +61,10 @@ pub fn workstation_lab_scene() -> Scene3D {
         distance: 4.05,
         fov_y_deg: 36.0,
         orthographic: false,
+        focus_distance: 4.05,
+        ..Camera3D::default()
     };
+    s.camera.sync_focal_from_fov();
     s.lights = vec![
         Light3D {
             name: "窗外主日光 (Sun)".into(),

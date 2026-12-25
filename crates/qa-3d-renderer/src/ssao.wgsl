@@ -17,6 +17,7 @@ struct FrameUniforms {
     panel_center: vec4<f32>,
     panel_normal: vec4<f32>,
     panel_emission: vec4<f32>,
+    photo_flags: vec4<f32>,
 };
 
 struct ObjectUniforms {
@@ -26,6 +27,9 @@ struct ObjectUniforms {
     pbr_params: vec4<f32>,
     emissive_sel: vec4<f32>,
     map_params: vec4<f32>,
+    surface_params: vec4<f32>,
+    uv_xform: vec4<f32>,
+    sheen_aniso: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;

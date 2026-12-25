@@ -344,6 +344,9 @@ impl Studio3DState {
                 result["bounce_strength"] = json!(s.bounce_strength);
                 result["reflection_strength"] = json!(s.reflection_strength);
                 result["environment_yaw"] = json!(s.environment_yaw);
+                result["exposure_ev"] = json!(s.exposure_ev);
+                result["tone_mapping"] = json!(s.tone_mapping);
+                result["shared_materials"] = json!(s.shared_materials.keys().collect::<Vec<_>>());
                 result["stats"] =
                     json!({"visible":visible,"vertices":vertices,"triangles":triangles});
                 let rows = s.tree_rows();
@@ -369,7 +372,7 @@ impl Studio3DState {
                         "id":n.id, "name":n.name, "group":n.group, "parent_id":n.parent_id,
                         "is_group":n.is_group, "depth":row.depth, "visible":n.visible,
                         "effective_visible":row.visible, "selectable":n.selectable,
-                        "transform":n.transform, "material":n.material,
+                        "transform":n.transform, "material":n.material, "material_slot":n.material_slot,
                         "curve":n.model.curve,"primitive":n.model.primitive,"boolean":n.model.boolean,"bevel_edges":n.model.bevel_edges,
                         "polygons":n.model.cage.as_ref().map(|c|c.faces.len()),
                         "creases":n.model.cage.as_ref().map(|c|&c.creases),

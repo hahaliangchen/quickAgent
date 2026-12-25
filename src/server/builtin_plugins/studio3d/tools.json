@@ -17,11 +17,11 @@
           "items": {
             "type":"object", "additionalProperties":false, "required":["op"],
             "properties": {
-              "op":{"type":"string", "enum":["polygonize","bake_geometry","select_strip","set_crease","bevel_edges","add_curve","update_curve","update_primitive","set_boolean","clear_boolean","mesh_mode","select_elements","expand_elements","move_elements","scale_elements","extrude_faces","inset_faces","subdivide_edges","loop_cut","merge_vertices","fill_hole","delete_faces","repair_mesh","select","toggle_select","select_all","select_box","group","ungroup","set_parent","clear_parent","rename","set_pivot","align","snap_grid","set_snap","set_snap_target","snap_to","set_view","ground","set_axis","scale_axis","deselect","add","add_modifier","update_modifier","set_modifier_enabled","move_modifier","remove_modifier","apply_modifiers","duplicate","delete","set_visible","translate","rotate","scale","reset_transform","set_color","set_metallic","set_roughness","set_texture","set_sun_intensity","set_sun_diameter","rotate_sun","set_ambient_intensity","set_reflection","set_bounce","rotate_environment","set_rect_light","remove_rect_light","undo","redo"]},
+              "op":{"type":"string", "enum":["polygonize","bake_geometry","select_strip","set_crease","bevel_edges","add_curve","update_curve","update_primitive","set_boolean","clear_boolean","mesh_mode","select_elements","expand_elements","move_elements","scale_elements","extrude_faces","inset_faces","subdivide_edges","loop_cut","merge_vertices","fill_hole","delete_faces","repair_mesh","select","toggle_select","select_all","select_box","group","ungroup","set_parent","clear_parent","rename","set_pivot","align","snap_grid","set_snap","set_snap_target","snap_to","set_view","ground","set_axis","scale_axis","deselect","add","add_modifier","update_modifier","set_modifier_enabled","move_modifier","remove_modifier","apply_modifiers","duplicate","delete","set_visible","translate","rotate","scale","reset_transform","set_color","set_metallic","set_roughness","set_texture","update_material","unwrap_uv","save_shared_material","assign_shared_material","sync_shared_material","set_camera_lens","set_camera_pose","set_exposure","set_tone_mapping","set_lighting_preset","set_sun_intensity","set_sun_diameter","rotate_sun","set_ambient_intensity","set_reflection","set_bounce","rotate_environment","set_rect_light","remove_rect_light","undo","redo"]},
               "primitive":{"type":"object","additionalProperties":false,"required":["kind"],"description":"update_primitive: non-destructively re-tune dimensions/segments of a parametric primitive (box, cylinder, sphere, cone, torus, plane)","properties":{"kind":{"type":"string","enum":["box","cylinder","sphere","cone","torus","plane"]},"width":{"type":"number","minimum":0.001,"maximum":1000},"height":{"type":"number","minimum":0.001,"maximum":1000},"depth":{"type":"number","minimum":0.001,"maximum":1000},"radius":{"type":"number","minimum":0.001,"maximum":1000},"radius_top":{"type":"number","minimum":0.001,"maximum":1000},"radius_bottom":{"type":"number","minimum":0.001,"maximum":1000},"major_radius":{"type":"number","minimum":0.001,"maximum":1000},"minor_radius":{"type":"number","minimum":0.001,"maximum":1000},"segments":{"type":"integer","minimum":3,"maximum":128},"rings":{"type":"integer","minimum":4,"maximum":64},"major_segments":{"type":"integer","minimum":6,"maximum":128},"minor_segments":{"type":"integer","minimum":4,"maximum":64},"uv_repeat":{"type":"number","minimum":0.01,"maximum":1000}}},
               "repair":{"type":"object","additionalProperties":false,"required":["kind"],"description":"repair_mesh: local undoable topology repair preserving UV seams, creases, and outward normals","properties":{"kind":{"type":"string","enum":["auto_safe","remove_degenerate","recalculate_normals","flatten_non_planar","fill_boundary_holes","merge_by_distance"]},"threshold":{"type":"number","minimum":0.000001,"maximum":1.0}}},
-              "mode":{"type":"string","enum":["vertex","edge","face"],"description":"mesh_mode enters base mesh editing (omit to exit); snap_to chooses vertex, edge or face target"},
-              "target":{"type":"string","enum":["grid","vertex","edge","face"],"description":"set_snap_target: persistent snap target for drag and translate"},
+              "mode":{"type":"string","enum":["vertex","edge","face","box","planar_y","cylindrical","aces","agx","neutral"],"description":"mesh_mode (vertex|edge|face), snap_to (vertex|edge|face), unwrap_uv (box|planar_y|cylindrical), or set_tone_mapping (aces|agx|neutral)"},
+              "target":{"type":["string","array"],"description":"set_snap_target (grid|vertex|edge|face) or set_camera_pose world target [x,y,z]"},
               "target_id":{"type":"integer","minimum":1,"description":"snap_to: target object ID to snap selected objects onto"},
               "align_normal":{"type":"boolean","description":"snap_to (face mode): optionally align active object's local +Y up axis to the target face normal"},
               "view":{"type":"string","enum":["front","back","right","left","top","bottom","iso"],"description":"set_view: standard camera orientation"},
@@ -73,7 +73,24 @@
               "rgba":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"set_color: four channels, 0 to 1"},
               "texture":{"type":"string","enum":["none","wood_oak","office_carpet","terracotta","leaf_vein","forest_wallpaper","frosted_window","brushed_metal","checkerboard","mesh_fabric"],"description":"set_texture"},
               "value":{"type":"number","description":"set_axis: absolute coordinate, degrees or scale (0.05 to 20); also scalar material or lighting control. Sun/environment rotations and sun diameter in degrees."},
-              "light":{"type":"object","description":"set_rect_light: position[3], target[3], size[2], color[3], radiance and shadows (boolean)."}
+              "light":{"type":"object","description":"set_rect_light: position[3], target[3], size[2], color[3], radiance and shadows (boolean)."},
+              "uv_scale":{"type":"number","minimum":0.01,"maximum":1000,"description":"update_material: UV repeat scale"},
+              "uv_offset":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"update_material: UV translation offset"},
+              "uv_rotation_deg":{"type":"number","description":"update_material: UV rotation in degrees"},
+              "transmission":{"type":"number","minimum":0,"maximum":1,"description":"update_material: glass/dielectric optical transmission (0=opaque, 1=clear)"},
+              "ior":{"type":"number","minimum":1.0,"maximum":2.5,"description":"update_material: refractive index (default 1.5 for glass)"},
+              "anisotropy":{"type":"number","minimum":-1,"maximum":1,"description":"update_material: brushed metal specular anisotropy"},
+              "anisotropy_rotation_deg":{"type":"number","description":"update_material: brushed anisotropy tangent angle in degrees"},
+              "sheen":{"type":"number","minimum":0,"maximum":1,"description":"update_material: fabric/velvet grazing sheen strength"},
+              "sheen_tint":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"update_material: fabric sheen tint RGB 0..=1"},
+              "scale":{"type":"number","minimum":0.01,"maximum":1000,"description":"unwrap_uv: projection scale factor"},
+              "focal_length_mm":{"type":"number","minimum":12,"maximum":200,"description":"set_camera_lens: 35mm equivalent focal length"},
+              "focus_distance":{"type":"number","minimum":0.05,"maximum":200,"description":"set_camera_lens: depth-of-field focus plane distance in meters"},
+              "f_stop":{"type":"number","minimum":0,"maximum":22,"description":"set_camera_lens: aperture f-number (0 disables DoF; 1.4..=22 enables thin-lens DoF)"},
+              "yaw_deg":{"type":"number","description":"set_camera_pose: camera yaw degrees"},
+              "pitch_deg":{"type":"number","minimum":-90,"maximum":90,"description":"set_camera_pose: camera pitch degrees"},
+              "ev":{"type":"number","minimum":-6,"maximum":6,"description":"set_exposure: exposure compensation in stops (0=default)"},
+              "preset":{"type":"string","enum":["daylight","studio"],"description":"set_lighting_preset: switch between daylight workstation and studio softbox lighting"}
             }
           }
         }
@@ -82,11 +99,15 @@
   },
   {
     "name":"studio3d__capture_viewport",
-    "description":"Render the current 3D viewport camera without UI overlays, or a 2x2 sheet (current, front, right, top). Returns a task-owned PNG artifact for direct visual inspection without changing the camera or selection.",
+    "description":"Render the current 3D viewport camera without UI overlays, or a 2x2 sheet (current, front, right, top). Supports configurable width/height up to 3840x2160 (4K), samples 1-64, and sky or transparent background, returning exact render timings and a task-owned PNG artifact.",
     "inputSchema":{"type":"object","additionalProperties":false,"properties":{
       "mode":{"type":"string","enum":["current","multiview"],"default":"current"},
       "selection_only":{"type":"boolean","description":"Isolate and frame visible selected subtrees on a copy only."},
-      "expected_revision":{"type":"integer","minimum":1}
+      "expected_revision":{"type":"integer","minimum":1},
+      "width":{"type":"integer","minimum":64,"maximum":3840},
+      "height":{"type":"integer","minimum":64,"maximum":2160},
+      "samples":{"type":"integer","minimum":1,"maximum":64},
+      "background":{"type":"string","enum":["sky","transparent"],"default":"sky"}
     }}
   },
   {

@@ -64,9 +64,9 @@
 
 **演示要求：** 复用同一张桌和椅，加入玻璃杯、布料和拉丝金属，在日光与棚拍两套灯光下输出同机位对照图。先锁定几何、相机和曝光，分项比较，不靠换构图掩盖问题。
 
-- [ ] **4.1 表面。** 先核查现有 PBR 贴图通道与色彩空间，再做 UV 展开/检查、纹理变换、共享材质和实例覆盖；补玻璃透射与折射、金属方向性、布料高光。用棋盘格、灰球、金属球和透明样片检查接缝、比例和光照响应。
-- [ ] **4.2 光照与摄影。** 以现有 WGPU 阴影、环境、反射和间接光为基线，评估多灯阴影、反射探针与全局光照的收益。增加焦距、对焦距离、光圈、景深、曝光和可切换色调映射（含 AgX）；旧工程外观要有兼容方案。
-- [ ] **4.3 出图。** 从桌面固定尺寸导出改为可设分辨率、比例、采样和背景；至少覆盖 1920×1080、3840×2160。实时预览与最终输出分开计时，导出可取消，资源不足时给出明确降级方案。
+- [x] **4.1 表面。** 先核查现有 PBR 贴图通道与色彩空间，再做 UV 展开/检查、纹理变换、共享材质和实例覆盖；补玻璃透射与折射、金属方向性、布料高光。用棋盘格、灰球、金属球和透明样片检查接缝、比例和光照响应。
+- [x] **4.2 光照与摄影。** 以现有 WGPU 阴影、环境、反射和间接光为基线，评估多灯阴影、反射探针与全局光照的收益。增加焦距、对焦距离、光圈、景深、曝光和可切换色调映射（含 AgX）；旧工程外观要有兼容方案。
+- [x] **4.3 出图。** 从桌面固定尺寸导出改为可设分辨率、比例、采样和背景；至少覆盖 1920×1080、3840×2160。实时预览与最终输出分开计时，导出可取消，资源不足时给出明确降级方案。
 
 **G4：** 两套灯光各交付一张 4K 图及 100% 局部对照；检查透明物体前后关系、接触阴影、木纹比例、曝光和焦平面。记录相同硬件、分辨率下的交互帧耗时、出图耗时、峰值内存及无法测量项。AI 先检查多视图，指出一处具体问题，只改相关参数并复拍证明改善。
 
@@ -115,7 +115,8 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
 | G2-B | 通过（无窗口实时 RPC 代测） | 真实插件、人工接管模拟、过期版本拒绝、撤销/重做、反向选边与原子回滚均已通过；待按需补一次真人 GUI + LLM 会话抽验 |
 | G2-C | 通过 | 已修复 `ExportPng` 泄露手柄/网格与缺失 `导出 OBJ` 按钮，重开、GLB/OBJ 回读与 22 项边界矩阵均已通过 |
 | G3 | 通过 | 3.1/3.2/3.3 全部完成；人体工学椅（标准版/行政版两变体、AI 扶手+30 mm、靠背腰托曲率编辑、重开继续编辑与性能基线）已通过实时 WGPU+MCP 验收 |
-| G4 / G5 | 待实测 | 第 3 轮已收口；下一轮进入第 4 轮（4.1 表面 PBR/UV/玻璃/金属/布料） |
+| G4 | 通过 | 4.1/4.2/4.3 全部完成；日光与棚拍 4K (3840×2160) 双套同机位对照、100% 局部、透明 1080p、性能/峰值内存与 AI 审图单参复拍均已通过 |
+| G5 | 待实测 | 第 4 轮已收口；下一轮进入第 5 轮（5.1 离线路径追踪、5.2 节点与资产、5.3 动画与物理） |
 
 把结果追加在下方，别覆盖旧结论。状态只用「待实测 / 进行中 / 阻塞 / 通过」，拆开记录已通过与未验证的部分。跨会话不能只留一个临时截图 ID。
 
@@ -225,4 +226,32 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
   - (1) `diagnose_mesh` 对圆柱/倒角等带 UV 接缝的网格会统计同坐标多 UV 槽为 `duplicate_vertices`，Inspector 会给出温和提示「存在可局部修复项」（不影响 `watertight=true` 与零开放/非流形边）；(2) `RadialArray` 与 `Mirror` 输出三角网格且不自动焊接重叠缝；(3) 参数化基元转为多边形或手改顶点后自动解绑 `primitive` 规格；(4) 本次在 Linux 离屏 WGPU 验证，Windows / macOS 三端与真实桌面交互窗口尚未实测。
 结论与依据 / 下一位 AI 第一条动作：
   - 结论：第 3 轮（3.1 精确定位、3.2 拓扑可靠性、3.3 可复用参数）与 G3 人体工学椅验收已全部通过；可提交第 3 轮成果，随后进入第 4 轮（4.1 表面材质与 UV）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 4 轮（4.1 表面 / 4.2 光照与摄影 / 4.3 高清 4K 出图）与 G4 完整验收
+源码改动（全层补齐）：
+  - 共享核心：crates/qa-3d-core/src/uv.rs（盒投影/平面/圆柱 UV 展开，支持 Cage 与三角网格）、scene.rs（PbrMaterial 扩展 transmission/ior/anisotropy/anisotropy_rotation_deg/sheen/sheen_tint/uv_offset/uv_rotation_deg；Camera3D 扩展 focal_length_mm/focus_distance/f_stop；Scene3D 扩展 exposure_ev/tone_mapping[Aces/Agx/Neutral]/shared_materials/apply_lighting_preset[Daylight/Studio]，全字段 serde(default) 零破坏兼容旧 Q3D）、edit.rs（新增 10 项共享编辑命令：update_material/unwrap_uv/save_shared_material/assign_shared_material/sync_shared_material/set_camera_lens/set_camera_pose/set_exposure/set_tone_mapping/set_lighting_preset）、lib.rs、presets.rs
+  - WGPU 渲染器：crates/qa-3d-renderer/src/shaders.wgsl（UV 旋转平移缩放、各向异性 GGX 金属高光、Charlie 布料绒光、双面法线翻转 + 玻璃 IOR 菲涅尔透射折射、透明背景）、fxaa.wgsl（薄透镜 16-tap Vogel 景深 DoF、曝光补偿、Blender AgX / Khronos PBR Neutral / ACES 可切换色调映射、透明底合成）、ssao.wgsl（同步 Uniform 布局）、pipeline.rs（不透明 + 透明从远到近双通道排序渲染、1440p+/4K 自动 1:1 栅格防显存爆表）、offscreen.rs（ExportRenderOptions / ExportRenderReport：可配 64–3840×2160、1–64 采样、天空/透明背景、协作式取消、超硬件最大纹理自动等比降级与分项计时）、lib.rs
+  - 桌面端 UI 与 AI 插件：desktop-iced/crates/qa-iced-state/src/state/studio3d.rs（导出配置与 visual_signature 完整覆盖新材质/摄影参数）、editing.rs、update_studio3d.rs（ExportPng 接入 render_export 与取消）、capture.rs（studio3d__capture_viewport 支持 width/height/samples/background 与分项耗时回传）、inspector/photography.rs（高级表面卡片与摄影/灯光方案/色调/镜头/4K 出图卡片）、inspector.rs、src/server/builtin_plugins/studio3d/{tools.json,SKILL.md}（7 个工具入口，studio3d__edit 增至 82 个操作）
+输入工程、命令或可重放步骤：
+  - 可重放脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/run_g4_photography.py
+  - 复用工程与合成源工程：复用了 G3 的 g3-chair-variant-standard.q3d，保存合成工程 scratch/g4-data/workspace/chat-assets/g4-workstation-hero.q3d
+期望 → 实测（尺寸、视觉、性能、AI 审图复拍）：
+  - 4.1 材质校准表（g4-1-material-calibration.png）：核查 material.rs 色彩空间（albedo/emissive sRGB，normal/ORM/AO 线性 UNORM）后，在盒投影棋盘格地台并排实测 18% 灰球、拉丝各向异性金属球（带方向性高光与 SSR 反射）、高密度微织物布料球（带 Charlie 掠射绒光）及透明折射玻璃球（清晰透见后方红陶块、边缘菲涅尔高光与前后遮挡关系准确）。
+  - G4 日光 vs 棚拍 4K 双套对照：复用同一张 G3 人体工学椅 + 1.60×0.04×0.80 m 原木办公桌 + 拉丝金属桌腿/杯垫/笔筒（共享材质「拉丝铝铬」+ 桌腿实例覆盖色）+ 织物桌垫 + 盛水透明玻璃杯 + 后方红陶杯；锁定几何、50mm 焦距、f/4.5 景深（精确对焦玻璃杯 2.70 m）、AgX 色调与 0.0 EV 曝光，分别输出日光 4K（3840×2160 8 SPP，g4-2-daylight-4k.png + 100% 局部 g4-3）与棚拍柔光 4K（g4-4-studio-4k.png + 100% 局部 g4-5），另验证 1920×1080 透明底 PNG（g4-6，角部 alpha=0、主体 alpha=255）。
+  - AI 审图 → 单参数定向修正 → 复拍证明：检查棚拍多视图（g4-7）后指出棚拍预设在 AgX 0.0 EV 下整体曝光偏保守，仅执行 set_exposure {ev: +0.65}（其余参数 100% 锁定）复拍（g4-8），目标裁切区平均亮度由 115.37 提升至 135.58，高光层次显著改善且无死白。
+  - 性能基线与峰值内存（Linux x86_64 / AMD Radeon 880M/890M / WGPU 离屏 debug）：
+    - 交互预览 1280×720 1 SPP：16.52 ms（render 3.11 ms / readback 13.40 ms）
+    - 日光 4K 3840×2160 8 SPP：365.45 ms GPU+回读（wall 621.0 ms，含 PNG 编码）
+    - 棚拍 4K 3840×2160 8 SPP：363.75 ms GPU+回读（wall 610.1 ms，含 PNG 编码）
+    - 透明底 1080p 4 SPP：65.44 ms
+    - quickagent-iced 进程峰值 RSS（VmHWM）：285.4 MiB（GPU 独立 VRAM 峰值在 Linux 无特权进程内未直接采样，记为无法测量项）
+测试结果 / 证据图：
+  - qa-3d-core: 72 passed；qa-3d-renderer: 16 passed（含 glass_transmission_agx_exposure_and_transparent_export_work）；codex-workspace-mcp studio3d_native_tools: 2 passed；qa-iced-office: 9 passed；qa-iced-state (studio3d): 31 passed；quickagent-iced (studio3d): 8 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 10 张证据图均已逐张目视核验：scratch/g4-evidence/g4-{1..9}-*.png
+已知限制 / 未测范围：
+  - (1) 后处理景深 DoF 读取不透明 G-Buffer 深度，透明玻璃杯顶部贴近天空背景的边缘会借用背景深度产生轻微额外柔化（玻璃主体叠加在桌板与红陶杯前方区域保持锐利）；(2) 透明背景多采样累加采用 G-Buffer 深度+亮度阈值重建边缘 alpha，半透明边缘抗锯齿略硬于不透明天空合成；(3) 当前玻璃折射采样 IBL 与混合底色而非多跳光线追踪焦散（焦散将在 5.1 离线路径追踪补齐）；(4) Windows / macOS 与真实桌面窗口交互未实测。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：第 4 轮（4.1 表面、4.2 光照与摄影、4.3 可配置 4K 出图）与 G4 双套 4K 验收已全部通过；可提交第 4 轮成果，随后进入第 5 轮（5.1 离线路径追踪）。
 ```

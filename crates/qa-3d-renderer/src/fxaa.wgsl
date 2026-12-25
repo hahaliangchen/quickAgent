@@ -9,6 +9,8 @@ struct FxaaParams {
     prev_vp: mat4x4<f32>,
     eye: vec4<f32>,
     prev_eye: vec4<f32>,
+    photo: vec4<f32>, // .x = exposure_mul, .y = tone_mapping (0=ACES, 1=AgX, 2=Neutral), .z = transparent_bg
+    dof: vec4<f32>,   // .x = focus_distance, .y = coc_scale_px, .z = max_blur_px
 };
 
 @group(0) @binding(0) var<uniform> params: FxaaParams;
@@ -126,6 +128,103 @@ fn aces_tonemap(color: vec3<f32>) -> vec3<f32> {
                  vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Troy Sobotka / Blender AgX display transform (column-major matrices).
+fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
+    let inset = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297)
+    );
+    let outset = mat3x3<f32>(
+        vec3<f32>(1.19687900, -0.05289685, -0.05297164),
+        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118, 1.15107367)
+    );
+    var v = max(inset * max(color, vec3<f32>(0.0)), vec3<f32>(1e-10));
+    v = clamp((log2(v) - (-12.47393)) / (4.026069 - (-12.47393)), vec3<f32>(0.0), vec3<f32>(1.0));
+    v = agx_default_contrast(v);
+    v = clamp(outset * v, vec3<f32>(0.0), vec3<f32>(1.0));
+    // AgX contrast output is ~2.2-encoded; convert back to linear before sRGB display curve.
+    return pow(v, vec3<f32>(2.2));
+}
+
+// Khronos PBR Neutral tone mapper for color-accurate product visualization.
+fn pbr_neutral_tonemap(color: vec3<f32>) -> vec3<f32> {
+    let x = max(color, vec3<f32>(0.0));
+    let start_comp = 0.8 - 0.04;
+    let desat = 0.15;
+    let x_min = min(x.r, min(x.g, x.b));
+    let offset = select(0.04, x_min - 6.25 * x_min * x_min, x_min < 0.08);
+    var c = x - vec3<f32>(offset);
+    let peak = max(c.r, max(c.g, c.b));
+    if peak < start_comp {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = 1.0 - start_comp;
+    let new_peak = 1.0 - d * d / (peak + d - start_comp);
+    c *= new_peak / max(peak, 1e-6);
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return clamp(mix(c, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap(color: vec3<f32>) -> vec3<f32> {
+    let exposed = max(color * params.photo.x, vec3<f32>(0.0));
+    let mode = u32(params.photo.y + 0.5);
+    if mode == 1u {
+        return agx_tonemap(exposed);
+    }
+    if mode == 2u {
+        return pbr_neutral_tonemap(exposed);
+    }
+    return aces_tonemap(exposed);
+}
+
+fn apply_dof(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec3<f32> {
+    if params.dof.y <= 0.001 {
+        return center_rgb;
+    }
+    let dims = vec2<f32>(textureDimensions(positions));
+    let xy = clamp(vec2<i32>(uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let d_raw = textureLoad(positions, xy, 0).w;
+    let d0 = select(80.0, d_raw, d_raw > 0.001);
+    let focus = max(params.dof.x, 0.05);
+    let coc0 = clamp(abs(d0 - focus) / max(d0, 0.1) * params.dof.y, 0.0, params.dof.z);
+    if coc0 < 0.45 {
+        return center_rgb;
+    }
+    let step = vec2<f32>(params.inv_output_w, params.inv_output_h);
+    var accum = center_rgb;
+    var wsum = 1.0;
+    for (var i = 0; i < 16; i++) {
+        let fi = f32(i);
+        let r = sqrt((fi + 0.5) / 16.0) * coc0;
+        let ang = fi * 2.3999632 + params.gi.y;
+        let suv = clamp(uv + vec2<f32>(cos(ang), sin(ang)) * r * step, vec2<f32>(0.001), vec2<f32>(0.999));
+        let sxy = clamp(vec2<i32>(suv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+        let sd_raw = textureLoad(positions, sxy, 0).w;
+        let sd = select(80.0, sd_raw, sd_raw > 0.001);
+        let scoc = clamp(abs(sd - focus) / max(sd, 0.1) * params.dof.y, 0.0, params.dof.z);
+        // Prevent crisp foreground edges from bleeding into blurred background
+        let weight = select(clamp(scoc / max(coc0, 0.1), 0.0, 1.0), 1.0, sd >= d0 - 0.08);
+        let tap = unpack_light(textureSampleLevel(resolved_tex, resolved_sampler, suv, 0.0).rgb);
+        accum += tap * weight;
+        wsum += weight;
+    }
+    return accum / max(wsum, 1.0);
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = clamped * 12.92;
@@ -223,20 +322,26 @@ fn reconstruct(in: FxaaOut) -> vec3<f32> {
     // Inverse of pack_radiance, after filtering in the same space as MSAA.
     let peak = max(max(linear.r, linear.g), linear.b);
     let lit = linear / max(1.0 - 6.0 * peak, 0.001) + bounce(uv);
-    return screen_reflection(uv, lit);
+    let refl = screen_reflection(uv, lit);
+    return apply_dof(uv, refl);
 }
 
-fn display(rgb: vec3<f32>) -> vec4<f32> {
-    let graded_lin = aces_tonemap(rgb);
+fn display(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let graded_lin = tonemap(rgb);
     if params.target_is_srgb > 0.5 {
-        return vec4<f32>(graded_lin, 1.0);
+        return vec4<f32>(graded_lin, alpha);
     }
-    return vec4<f32>(linear_to_srgb(graded_lin), 1.0);
+    return vec4<f32>(linear_to_srgb(graded_lin), alpha);
 }
 
 @fragment
 fn fs_fxaa(in: FxaaOut) -> @location(0) vec4<f32> {
-    return display(reconstruct(in));
+    let rgb = reconstruct(in);
+    var alpha = 1.0;
+    if params.photo.z > 0.5 {
+        alpha = clamp(textureSampleLevel(resolved_tex, resolved_sampler, in.uv, 0.0).a, 0.0, 1.0);
+    }
+    return display(rgb, alpha);
 }
 
 // Fixed-function blending computes old + (sample - old) / N in RGBA16F.
@@ -248,7 +353,16 @@ fn fs_accumulate(in: FxaaOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_present(in: FxaaOut) -> @location(0) vec4<f32> {
-    return display(textureSampleLevel(resolved_tex, resolved_sampler, in.uv, 0.0).rgb);
+    let rgb = textureSampleLevel(resolved_tex, resolved_sampler, in.uv, 0.0).rgb;
+    var alpha = 1.0;
+    if params.photo.z > 0.5 {
+        let dims = vec2<f32>(textureDimensions(positions));
+        let xy = clamp(vec2<i32>(in.uv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+        let has_opaque = textureLoad(positions, xy, 0).w > 0.001;
+        let peak = max(rgb.r, max(rgb.g, rgb.b));
+        alpha = select(select(0.0, clamp(peak * 3.0 + 0.15, 0.12, 1.0), peak > 0.0005), 1.0, has_opaque);
+    }
+    return display(rgb, alpha);
 }
 
 // Reproject world position through the previous camera. A geometry or

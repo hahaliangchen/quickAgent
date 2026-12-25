@@ -10,5 +10,7 @@ mod shadow;
 
 pub use sampling::{EXPORT_SAMPLES, PREVIEW_SAMPLES};
 
-pub use offscreen::{Offscreen3DRenderer, render_scene_offscreen_rgba};
+pub use offscreen::{
+    ExportRenderOptions, ExportRenderReport, Offscreen3DRenderer, render_scene_offscreen_rgba,
+};
 pub use pipeline::Studio3DPipeline;

@@ -9,6 +9,7 @@ mod modifiers;
 mod elements;
 mod authoring;
 mod diagnostics;
+mod photography;
 use super::edit;
 
 use crate::state::{AppRuntime, Message, Studio3DMessage, Studio3DState};
@@ -256,6 +257,7 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             body=body.push(name_row).push(ops).push(transform_card);
             if !node.is_group { body = body.push(modifiers::card(st, node, p)).push(diagnostics::card(st, node, p)); }
             body = body.push(spatial::card(st, p)).push(mat_card);
+            if !node.is_group { body = body.push(photography::surface_card(st, node, p)); }
         } else if !node.is_group {
             body = body.push(diagnostics::card(st, node, p));
         }
@@ -324,6 +326,7 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
     .width(Length::Fill)
     .style(move |_| flat_surface(p.bg_paper, 10.0.into()));
 
+    body = body.push(photography::camera_export_card(st, p));
     body = body.push(light_card);
     let scene = &st.scene;
     let action = |msg| Message::Studio3D(msg);

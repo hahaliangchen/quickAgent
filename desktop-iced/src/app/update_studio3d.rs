@@ -10,7 +10,7 @@ use qa_3d_core::{
     Edit, Transform3D, default_cube_scene, export_scene_glb, export_scene_obj_mtl,
     import_glb_scene_assets, import_obj_meshes,
 };
-use qa_3d_renderer::{EXPORT_SAMPLES, Offscreen3DRenderer, render_scene_offscreen_rgba};
+use qa_3d_renderer::{ExportRenderOptions, Offscreen3DRenderer, render_scene_offscreen_rgba};
 
 use crate::QuickAgentApp;
 use crate::kernel::{pick_local_file_dialog_with_filter, strip_verbatim_prefix};
@@ -577,6 +577,26 @@ impl QuickAgentApp {
                     }).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|format!("{e:#}")))
                 }, move |r| Message::Studio3D(Studio3DMessage::PngFinished(label.into(),r)));
             }
+            Studio3DMessage::SetExportResolution(w, h) => {
+                self.state.studio3d.export_width = w.clamp(64, 3840);
+                self.state.studio3d.export_height = h.clamp(64, 2160);
+                return Task::none();
+            }
+            Studio3DMessage::SetExportSamples(s) => {
+                self.state.studio3d.export_samples = s.clamp(1, 64);
+                return Task::none();
+            }
+            Studio3DMessage::SetExportBackground(bg) => {
+                self.state.studio3d.export_background = bg;
+                return Task::none();
+            }
+            Studio3DMessage::CancelExportPng => {
+                if let Some(flag) = self.state.studio3d.export_cancel.take() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    self.state.studio3d.notice = Some("正在取消 PNG 出图…".into());
+                }
+                return Task::none();
+            }
             Studio3DMessage::ExportPng => {
                 if self.state.studio3d.exporting_png {
                     return Task::none();
@@ -586,38 +606,62 @@ impl QuickAgentApp {
                 scene.show_grid = false;
                 scene.select_one(None);
                 let dir = self.state.effective_download_dir();
+                let opts = ExportRenderOptions {
+                    width: self.state.studio3d.export_width,
+                    height: self.state.studio3d.export_height,
+                    samples: self.state.studio3d.export_samples,
+                    background: self.state.studio3d.export_background,
+                };
                 let png_name = if self.state.studio3d.project.path.is_some() {
                     format!("{}-render.png", self.studio3d_export_stem("quickagent-3d"))
                 } else {
                     "quickagent-3d-render.png".to_owned()
                 };
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.state.studio3d.export_cancel = Some(cancel.clone());
                 self.state.studio3d.exporting_png = true;
                 self.state.studio3d.error = None;
-                self.state.studio3d.notice = Some(format!("正在后台渲染 PNG · {EXPORT_SAMPLES} 次采样…"));
+                self.state.studio3d.notice = Some(format!(
+                    "正在后台渲染 {}×{} PNG · {} 次采样…",
+                    opts.width, opts.height, opts.samples
+                ));
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
                             let scene = scene.export_geometry()?;
                             let out = dir.join(png_name);
-                            let (w, h) = (1600, 900);
-                            // A private renderer keeps the software preview mutex free.
-                            let rgba = Offscreen3DRenderer::new()?.render_samples(&scene, w, h, EXPORT_SAMPLES)?;
+                            let report = Offscreen3DRenderer::new()?
+                                .render_export(&scene, opts, Some(cancel.as_ref()))?;
                             image::save_buffer_with_format(
-                                &out, &rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png,
+                                &out,
+                                &report.rgba,
+                                report.width,
+                                report.height,
+                                image::ColorType::Rgba8,
+                                image::ImageFormat::Png,
                             )?;
-                            Ok(out)
+                            Ok((out, report.width, report.height, report.samples, report.total_ms, report.degraded_reason))
                         })
                         .await
                         .map_err(|e| e.to_string())
                         .and_then(|r| r.map_err(|e| format!("{e:#}")))
                     },
-                    |r| Message::Studio3D(Studio3DMessage::PngFinished(
-                        format!("1600×900 渲染图（{EXPORT_SAMPLES} 次采样）"), r)),
+                    |r| match r {
+                        Ok((out, w, h, samples, total_ms, degraded)) => {
+                            let extra = degraded.map(|d| format!(" · {d}")).unwrap_or_default();
+                            Message::Studio3D(Studio3DMessage::PngFinished(
+                                format!("{w}×{h} 渲染图（{samples} 采样 · {total_ms:.0} ms{extra}）"),
+                                Ok(out),
+                            ))
+                        }
+                        Err(e) => Message::Studio3D(Studio3DMessage::PngFinished("渲染图".into(), Err(e))),
+                    },
                 );
             }
             Studio3DMessage::PngFinished(label, result) => {
                 self.state.studio3d.exporting_png = false;
+                self.state.studio3d.export_cancel = None;
                 return match result {
                     Ok(out) => {
                         let saved = strip_verbatim_prefix(&out.to_string_lossy()).replace('\\', "/");

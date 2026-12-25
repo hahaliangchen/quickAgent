@@ -77,6 +77,11 @@ pub struct Studio3DState {
     pub offscreen_frame: Option<iced::widget::image::Handle>,
     pub offscreen_sig: u64,
     pub exporting_png: bool,
+    pub export_width: u32,
+    pub export_height: u32,
+    pub export_samples: u32,
+    pub export_background: qa_3d_core::ExportBackground,
+    pub export_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub action_seq: u64,
     pub action_polling: bool,
 }
@@ -119,6 +124,11 @@ impl Default for Studio3DState {
             offscreen_frame: None,
             offscreen_sig: 0,
             exporting_png: false,
+            export_width: 1920,
+            export_height: 1080,
+            export_samples: 16,
+            export_background: qa_3d_core::ExportBackground::Sky,
+            export_cancel: None,
             action_seq: 0,
             action_polling: false,
         };
@@ -254,11 +264,16 @@ impl Studio3DState {
         }
         for v in [
             self.scene.camera.fov_y_deg,
+            self.scene.camera.focal_length_mm,
+            self.scene.camera.focus_distance,
+            self.scene.camera.f_stop,
             self.scene.ambient_intensity,
             self.scene.sun_diameter_deg,
+            self.scene.exposure_ev,
         ] {
             v.to_bits().hash(&mut h);
         }
+        self.scene.tone_mapping.as_u32().hash(&mut h);
         self.scene.environment.as_ref().map(|e| e.id).hash(&mut h);
         self.scene.environment_yaw.to_bits().hash(&mut h);
         self.scene.bounce_strength.to_bits().hash(&mut h);
@@ -311,6 +326,17 @@ impl Studio3DState {
             n.material.normal_scale.to_bits().hash(&mut h);
             n.material.occlusion_strength.to_bits().hash(&mut h);
             n.material.uv_scale.to_bits().hash(&mut h);
+            n.material.uv_offset[0].to_bits().hash(&mut h);
+            n.material.uv_offset[1].to_bits().hash(&mut h);
+            n.material.uv_rotation_deg.to_bits().hash(&mut h);
+            n.material.transmission.to_bits().hash(&mut h);
+            n.material.ior.to_bits().hash(&mut h);
+            n.material.anisotropy.to_bits().hash(&mut h);
+            n.material.anisotropy_rotation_deg.to_bits().hash(&mut h);
+            n.material.sheen.to_bits().hash(&mut h);
+            for c in n.material.sheen_tint {
+                c.to_bits().hash(&mut h);
+            }
             for c in n.material.emissive {
                 c.to_bits().hash(&mut h);
             }
@@ -367,6 +393,10 @@ pub enum Studio3DMessage {
     ExportGlb,
     ExportObj,
     ExportPng,
+    CancelExportPng,
+    SetExportResolution(u32, u32),
+    SetExportSamples(u32),
+    SetExportBackground(qa_3d_core::ExportBackground),
     ViewportAspect(f32),
     Capture { multi: bool, selection_only: bool },
     PngFinished(String, Result<std::path::PathBuf, String>),

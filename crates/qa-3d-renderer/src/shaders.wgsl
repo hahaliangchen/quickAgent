@@ -19,6 +19,7 @@ struct FrameUniforms {
     panel_center: vec4<f32>,
     panel_normal: vec4<f32>,
     panel_emission: vec4<f32>,
+    photo_flags: vec4<f32>, // .x = transparent_bg, .y = exposure_mul, .z = tone_mapping, .w = reserved
 };
 
 struct ObjectUniforms {
@@ -28,6 +29,9 @@ struct ObjectUniforms {
     pbr_params: vec4<f32>,      // .x = metallic, .y = roughness, .z = tex_id, .w = uv_scale
     emissive_sel: vec4<f32>,    // .xyz = emissive, .w = selected (0.0 or 1.0)
     map_params: vec4<f32>,      // normal scale (0 if absent), AO strength, presence bits, reserved
+    surface_params: vec4<f32>,  // .x = transmission, .y = ior, .z = anisotropy, .w = sheen
+    uv_xform: vec4<f32>,        // .xy = uv_offset, .z = cos(rot), .w = sin(rot)
+    sheen_aniso: vec4<f32>,     // .xyz = sheen_tint, .w = aniso_rot_rad
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -125,6 +129,9 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    if frame.photo_flags.x > 0.5 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
     let mode = u32(frame.camera_pos.w + 0.5);
     if mode == 0u {
         return vec4<f32>(display_to_scene(vec3<f32>(0.11, 0.13, 0.16)), 1.0);
@@ -501,6 +508,52 @@ fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
     return a2 / max(3.14159265 * denom * denom, 0.0001);
 }
 
+fn distribution_ggx_aniso(ndoth: f32, tdoth: f32, bdoth: f32, ax: f32, ay: f32) -> f32 {
+    let a2 = ax * ay;
+    let f = vec3<f32>(ay * tdoth, ax * bdoth, a2 * ndoth);
+    let w2 = a2 / max(dot(f, f), 1e-6);
+    return a2 * w2 * w2 / 3.14159265;
+}
+
+fn distribution_charlie(ndoth: f32, roughness: f32) -> f32 {
+    let inv_r = 1.0 / max(roughness * roughness, 0.06);
+    let cos2h = ndoth * ndoth;
+    let sin2h = max(1.0 - cos2h, 0.0078125);
+    return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / 6.2831853;
+}
+
+fn xform_uv(uv_in: vec2<f32>, scale: f32, xf: vec4<f32>) -> vec2<f32> {
+    let c = uv_in - vec2<f32>(0.5);
+    let rot = vec2<f32>(c.x * xf.z - c.y * xf.w, c.x * xf.w + c.y * xf.z) + vec2<f32>(0.5);
+    return rot * scale + xf.xy;
+}
+
+fn tangent_frame(n: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, rot_rad: f32) -> array<vec3<f32>, 2> {
+    let px = dpdx(pos);
+    let py = dpdy(pos);
+    let ux = dpdx(uv);
+    let uy = dpdy(uv);
+    let det = ux.x * uy.y - uy.x * ux.y;
+    var t: vec3<f32>;
+    if abs(det) > 1e-6 * length(ux) * length(uy) {
+        let du = (px * uy.y - py * ux.y) * sign(det);
+        let cand = du - n * dot(n, du);
+        if dot(cand, cand) > 1e-12 {
+            t = normalize(cand);
+        } else {
+            let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+            t = normalize(cross(up, n));
+        }
+    } else {
+        let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        t = normalize(cross(up, n));
+    }
+    let b0 = normalize(cross(n, t));
+    let cs = cos(rot_rad);
+    let sn = sin(rot_rad);
+    return array<vec3<f32>, 2>(normalize(t * cs + b0 * sn), normalize(-t * sn + b0 * cs));
+}
+
 fn geometry_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
     let r = roughness + 1.0;
     let k = (r * r) / 8.0;
@@ -532,10 +585,11 @@ fn mapped_normal(n: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, scale: f32) -> vec
 }
 
 @fragment
-fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
+fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let obj = objects[in.obj_idx];
     let mode = u32(frame.camera_pos.w + 0.5);
-    let geom_n = normalize(in.world_normal);
+    let raw_n = normalize(in.world_normal);
+    let geom_n = select(-raw_n, raw_n, is_front);
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let geom_ndotv = max(dot(geom_n, v), 0.001);
 
@@ -553,7 +607,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let ssao = textureSample(ssao_tex, ssao_sampler, screen_uv).r;
 
     // Combine base color with imported GLB image texture (1×1 white when unused) & procedural surface
-    let uv = in.uv * obj.pbr_params.w;
+    let uv = xform_uv(in.uv, obj.pbr_params.w, obj.uv_xform);
     let ux = dpdx(uv);
     let uy = dpdy(uv);
     let maps = u32(obj.map_params.z);
@@ -578,7 +632,7 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let mapped_n = mapped_normal(geom_n, in.world_pos, uv, obj.map_params.x);
     let base_rgb = obj.base_color.xyz;
     let tex_id = u32(obj.pbr_params.z + 0.5);
-    let surf = eval_procedural_surface(tex_id, base_rgb, in.uv, in.world_pos, obj.pbr_params.w);
+    let surf = eval_procedural_surface(tex_id, base_rgb, uv, in.world_pos, 1.0);
 
     let albedo_srgb = select(surf.albedo_srgb, vec3<f32>(0.76, 0.77, 0.79), mode == 1u);
     let albedo = srgb_to_linear(albedo_srgb) * select(tex_sample.rgb, vec3<f32>(1.0), mode == 1u);
@@ -608,7 +662,19 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     let metallic = select(obj.pbr_params.x * mr.b, 0.0, mode == 1u);
     let base_rough = select(clamp(obj.pbr_params.y * mr.g + surf.roughness_delta, 0.06, 0.98), 0.62, mode == 1u);
     let roughness = clamp(sqrt(base_rough * base_rough + geom_var * 0.30), 0.06, 0.99);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let transmission = select(clamp(obj.surface_params.x, 0.0, 1.0), 0.0, mode == 1u);
+    let ior = clamp(obj.surface_params.y, 1.0, 2.5);
+    let aniso = select(clamp(obj.surface_params.z, -1.0, 1.0), 0.0, mode == 1u);
+    let mat_sheen = select(clamp(obj.surface_params.w, 0.0, 1.0), 0.0, mode == 1u);
+    let total_sheen = max(surf.sheen, mat_sheen);
+    let sheen_tint_lin = srgb_to_linear(obj.sheen_aniso.xyz);
+    let f0_dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let f0 = mix(vec3<f32>(f0_dielectric), albedo, metallic);
+    let tb = tangent_frame(n, in.world_pos, uv, obj.sheen_aniso.w);
+    let aniso_aspect = sqrt(max(1.0 - 0.9 * abs(aniso), 0.05));
+    let rough_a = roughness * roughness;
+    let ax = select(max(rough_a * aniso_aspect, 0.004), max(rough_a / aniso_aspect, 0.004), aniso >= 0.0);
+    let ay = select(max(rough_a / aniso_aspect, 0.004), max(rough_a * aniso_aspect, 0.004), aniso >= 0.0);
 
     let light_count = min(u32(frame.sky_horizon.w + 0.5), 4u);
     var lo = vec3<f32>(0.0);
@@ -657,20 +723,30 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         let h = normalize(v + l_dir);
         let ndoth = max(dot(n, h), 0.0);
         let hdotv = max(dot(h, v), 0.0);
-        let ndf = distribution_ggx(ndoth, roughness);
+        var ndf: f32;
+        if abs(aniso) > 0.01 {
+            ndf = distribution_ggx_aniso(ndoth, dot(tb[0], h), dot(tb[1], h), ax, ay);
+        } else {
+            ndf = distribution_ggx(ndoth, roughness);
+        }
         let g = geometry_smith(ndotv, ndotl, roughness);
         let fresnel = f0 + (1.0 - f0) * pow(1.0 - hdotv, 5.0);
         let spec = (ndf * g * fresnel) / max(4.0 * ndotv * ndotl, 0.001);
-        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * (1.0 - transmission);
         // Micro-shadowing from SSAO softly attenuates direct light inside tight crevices
         let micro_shadow = mix(0.65, 1.0, ssao);
-        lo += (kd * albedo / 3.14159265 + spec) * radiance * ndotl * micro_shadow;
+        var direct_sheen = vec3<f32>(0.0);
+        if total_sheen > 0.01 {
+            let charlie = distribution_charlie(ndoth, max(roughness, 0.25));
+            direct_sheen = sheen_tint_lin * charlie * total_sheen * 0.22;
+        }
+        lo += (kd * albedo / 3.14159265 + spec + direct_sheen) * radiance * ndotl * micro_shadow;
     }
 
     // Physical Indoor Studio Window IBL (Diffuse Irradiance + Glossy Specular Reflection)
     let refl_dir = reflect(-v, n);
     let fresnel_ibl = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
-    let kd_ibl = (vec3<f32>(1.0) - fresnel_ibl) * (1.0 - metallic);
+    let kd_ibl = (vec3<f32>(1.0) - fresnel_ibl) * (1.0 - metallic) * (1.0 - transmission);
 
     var irr_env: vec3<f32>;
     var spec_env: vec3<f32>;
@@ -684,14 +760,31 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
     // Specular occlusion (Lagarde formula) prevents glossy corners from glowing unrealistically
     let spec_ao = clamp(pow(ndotv + ssao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ssao, 0.0, 1.0);
 
-    // Subtle velvet/fabric grazing sheen for carpet, mesh backrest, and terracotta
-    let sheen_col = vec3<f32>(0.90, 0.92, 0.95) * pow(1.0 - ndotv, 4.0) * surf.sheen * ssao * 0.35;
+    // Physical grazing sheen for fabrics, mesh backrest, velvet & carpet
+    let sheen_col = sheen_tint_lin * pow(1.0 - ndotv, 3.2) * total_sheen * ssao * 0.48;
+
+    // Glass refraction & Beer-Lambert optical tinting when transmission > 0
+    var glass_refr = vec3<f32>(0.0);
+    if transmission > 0.01 {
+        let eta = 1.0 / ior;
+        var refr_dir = refract(-v, n, eta);
+        if dot(refr_dir, refr_dir) < 1e-4 {
+            refr_dir = refl_dir;
+        }
+        var refr_env: vec3<f32>;
+        if frame.env.z >= 0.0 {
+            refr_env = hdr(refr_dir, roughness * 0.65);
+        } else {
+            refr_env = sample_room_ibl(refr_dir, roughness * 0.65);
+        }
+        glass_refr = refr_env * albedo * transmission * (1.0 - fresnel_ibl.x) * 0.30;
+    }
 
     // Both the fallback studio and the imported panorama are fully
     // controlled by ambient intensity, including reflections and fabric sheen.
     let ibl_diffuse = kd_ibl * albedo * irr_env * ssao * 1.18;
     let ibl_spec = fresnel_ibl * spec_env * spec_ao * mix(0.95, 0.25, roughness);
-    let indirect = (ibl_diffuse + ibl_spec + sheen_col) * max(frame.sky_top.w, 0.0);
+    let indirect = (ibl_diffuse + ibl_spec + sheen_col + glass_refr) * max(frame.sky_top.w, 0.0);
     var color = indirect * material_ao + lo + emissive;
 
     if obj.emissive_sel.w > 0.5 {
@@ -699,7 +792,11 @@ fn fs_main(in: MainOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(1.0, 0.48, 0.06) * 1.30, rim * 0.72);
     }
 
-    return vec4<f32>(pack_radiance(color), obj.base_color.w * select(tex_sample.a, 1.0, mode == 1u));
+    let base_alpha = obj.base_color.w * select(tex_sample.a, 1.0, mode == 1u);
+    let rim_fresnel = f0_dielectric + (1.0 - f0_dielectric) * pow(1.0 - ndotv, 4.0);
+    let glass_alpha = clamp(max(1.0 - transmission, rim_fresnel * 0.82 + 0.05), 0.05, 0.92);
+    let out_alpha = select(base_alpha, base_alpha * glass_alpha, transmission > 0.01);
+    return vec4<f32>(pack_radiance(color), out_alpha);
 }
 
 // ── 4. 3D Grid, Wireframe & Transform Gizmo Line Pass (4× MSAA) ──────────────
