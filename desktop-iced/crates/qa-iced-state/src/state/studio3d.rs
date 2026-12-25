@@ -82,6 +82,14 @@ pub struct Studio3DState {
     pub export_samples: u32,
     pub export_background: qa_3d_core::ExportBackground,
     pub export_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub offline_rendering: bool,
+    pub offline_samples: u32,
+    pub offline_bounces: u32,
+    pub offline_denoise: bool,
+    pub offline_exr: bool,
+    pub offline_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Non-destructive deterministic rigid-body preview snapshot; NEVER overwrites rest pose in `scene`.
+    pub physics_preview: Option<qa_3d_core::PhysicsSnapshot>,
     pub action_seq: u64,
     pub action_polling: bool,
 }
@@ -129,6 +137,13 @@ impl Default for Studio3DState {
             export_samples: 16,
             export_background: qa_3d_core::ExportBackground::Sky,
             export_cancel: None,
+            offline_rendering: false,
+            offline_samples: 16,
+            offline_bounces: 5,
+            offline_denoise: true,
+            offline_exr: true,
+            offline_cancel: None,
+            physics_preview: None,
             action_seq: 0,
             action_polling: false,
         };
@@ -290,6 +305,41 @@ impl Studio3DState {
         for c in self.scene.sky_top.into_iter().chain(self.scene.sky_horizon) {
             c.to_bits().hash(&mut h);
         }
+        self.scene.textures.len().hash(&mut h);
+        for tex in &self.scene.textures {
+            tex.width.hash(&mut h);
+            tex.height.hash(&mut h);
+            // Fast deterministic stride sample so UV texture painting always invalidates cache/clean_stamp
+            let step = (tex.rgba.len() / 64).max(1);
+            for b in tex.rgba.iter().step_by(step) {
+                b.hash(&mut h);
+            }
+        }
+        self.scene.material_graphs.len().hash(&mut h);
+        self.scene.geometry_graphs.len().hash(&mut h);
+        self.scene.timeline.current_frame.hash(&mut h);
+        self.scene.timeline.node_tracks.len().hash(&mut h);
+        self.scene.timeline.camera_track.len().hash(&mut h);
+        self.scene.timeline.lighting_track.len().hash(&mut h);
+        if let Some(snap) = &self.physics_preview {
+            snap.frame.hash(&mut h);
+            snap.seed.hash(&mut h);
+            for (&id, t) in &snap.poses {
+                id.hash(&mut h);
+                for v in t.position.into_iter().chain(t.rotation_deg) {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+        }
+        for n in &self.scene.nodes {
+            if let Some(skel) = &n.skeleton {
+                for b in &skel.bones {
+                    for v in b.pose_rotation_deg.into_iter().chain(b.pose_translation) {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+            }
+        }
         for light in self.scene.lights.iter().take(4) {
             std::mem::discriminant(&light.kind).hash(&mut h);
             light.cast_shadows.hash(&mut h);
@@ -397,6 +447,14 @@ pub enum Studio3DMessage {
     SetExportResolution(u32, u32),
     SetExportSamples(u32),
     SetExportBackground(qa_3d_core::ExportBackground),
+    RenderOffline,
+    CancelOfflineRender,
+    SetOfflineSamples(u32),
+    ToggleOfflineDenoise,
+    ToggleOfflineExr,
+    OfflineRenderFinished(String, Result<std::path::PathBuf, String>),
+    SimulatePhysicsPreview(u32),
+    ResetPhysicsPreview,
     ViewportAspect(f32),
     Capture { multi: bool, selection_only: bool },
     PngFinished(String, Result<std::path::PathBuf, String>),

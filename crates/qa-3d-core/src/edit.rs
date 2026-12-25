@@ -300,8 +300,101 @@ pub enum Edit {
     RepairMesh {
         repair: crate::RepairOp,
     },
+    SetMaterialGraph {
+        name: String,
+        graph: crate::MaterialGraph,
+        #[serde(default)]
+        resolution: Option<u32>,
+    },
+    AssignMaterialGraph {
+        name: String,
+        #[serde(default)]
+        resolution: Option<u32>,
+    },
+    DetachMaterialGraph {},
+    SetGeometryGraph {
+        name: String,
+        graph: crate::GeometryGraph,
+    },
+    AssignGeometryGraph {
+        name: String,
+    },
+    DetachGeometryGraph {},
+    PaintTexture {
+        uv: [f32; 2],
+        radius: f32,
+        color: [f32; 4],
+        #[serde(default = "default_paint_strength")]
+        strength: f32,
+        #[serde(default)]
+        resolution: Option<u32>,
+    },
+    SetTimelineRange {
+        #[serde(default)]
+        fps: Option<u32>,
+        #[serde(default)]
+        frame_start: Option<u32>,
+        #[serde(default)]
+        frame_end: Option<u32>,
+    },
+    SetFrame {
+        frame: u32,
+    },
+    SetKeyframe {
+        frame: u32,
+        #[serde(default)]
+        interpolation: Option<crate::Interpolation>,
+        #[serde(default = "default_keyframe_target")]
+        target: String,
+        #[serde(default)]
+        transform: Option<Transform3D>,
+        #[serde(default)]
+        camera: Option<crate::CameraKeyframe>,
+        #[serde(default)]
+        lighting: Option<crate::LightingKeyframe>,
+    },
+    RemoveKeyframe {
+        frame: u32,
+        #[serde(default = "default_keyframe_target")]
+        target: String,
+        #[serde(default)]
+        node_id: Option<u64>,
+    },
+    BindSkeleton {
+        bones: Vec<crate::Bone>,
+    },
+    SetBonePose {
+        bone_index: usize,
+        #[serde(default)]
+        rotation_deg: Option<[f32; 3]>,
+        #[serde(default)]
+        translation: Option<[f32; 3]>,
+    },
+    ResetSkeletonPose {},
+    SetRigidBody {
+        #[serde(default)]
+        rigid_body: Option<crate::RigidBody>,
+    },
+    SetPhysicsConfig {
+        #[serde(default)]
+        gravity: Option<[f32; 3]>,
+        #[serde(default)]
+        substeps: Option<u32>,
+        #[serde(default)]
+        seed: Option<u64>,
+        #[serde(default)]
+        ground_y: Option<f32>,
+    },
     Undo {},
     Redo {},
+}
+
+fn default_keyframe_target() -> String {
+    "node".into()
+}
+
+fn default_paint_strength() -> f32 {
+    1.0
 }
 
 fn default_uv_unwrap_scale() -> f32 {
@@ -857,6 +950,230 @@ impl Edit {
                         std::sync::Arc::new(crate::Topology::build(&base)?)
                     };
                     m.remap_to_topology(next, repair.label());
+                }
+                scene.bump_revision();
+            }
+            Self::SetMaterialGraph {
+                name,
+                graph,
+                resolution,
+            } => {
+                let key = name.trim().to_owned();
+                ensure!(!key.is_empty() && key.len() <= 80, "材质节点图名称无效");
+                graph.validate()?;
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个网格对象");
+                scene.material_graphs.insert(key.clone(), graph);
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material_graph = Some(key.clone());
+                    }
+                }
+                scene.apply_material_graph(&key, resolution.unwrap_or(128))?;
+                scene.bump_revision();
+            }
+            Self::AssignMaterialGraph { name, resolution } => {
+                let key = name.trim().to_owned();
+                ensure!(
+                    scene.material_graphs.contains_key(&key),
+                    "材质节点图不存在：{key}"
+                );
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个网格对象");
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material_graph = Some(key.clone());
+                    }
+                }
+                scene.apply_material_graph(&key, resolution.unwrap_or(128))?;
+                scene.bump_revision();
+            }
+            Self::DetachMaterialGraph {} => {
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个对象");
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) {
+                        n.material_graph = None;
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::SetGeometryGraph { name, graph } => {
+                let key = name.trim().to_owned();
+                ensure!(!key.is_empty() && key.len() <= 80, "几何节点图名称无效");
+                graph.validate()?;
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个网格对象");
+                scene.geometry_graphs.insert(key.clone(), graph);
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.geometry_graph = Some(key.clone());
+                    }
+                }
+                scene.apply_geometry_graph(&key)?;
+                scene.bump_revision();
+            }
+            Self::AssignGeometryGraph { name } => {
+                let key = name.trim().to_owned();
+                ensure!(
+                    scene.geometry_graphs.contains_key(&key),
+                    "几何节点图不存在：{key}"
+                );
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个网格对象");
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.geometry_graph = Some(key.clone());
+                    }
+                }
+                scene.apply_geometry_graph(&key)?;
+                scene.bump_revision();
+            }
+            Self::DetachGeometryGraph {} => {
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中至少一个对象");
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) {
+                        n.geometry_graph = None;
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::PaintTexture {
+                uv,
+                radius,
+                color,
+                strength,
+                resolution,
+            } => {
+                crate::nodes::paint_texture_dab(scene, uv, radius, color, strength, resolution)?;
+            }
+            Self::SetTimelineRange {
+                fps,
+                frame_start,
+                frame_end,
+            } => {
+                scene.timeline.set_range(fps, frame_start, frame_end)?;
+                scene.bump_revision();
+            }
+            Self::SetFrame { frame } => {
+                scene.timeline.set_current_frame(frame)?;
+                scene.bump_revision();
+            }
+            Self::SetKeyframe {
+                frame,
+                interpolation,
+                target,
+                transform,
+                camera,
+                lighting,
+            } => {
+                let interp = interpolation.unwrap_or_default();
+                match target.as_str() {
+                    "node" => {
+                        let node = selected(scene)?;
+                        let nid = node.id;
+                        let val = transform.unwrap_or(node.transform);
+                        scene.timeline.set_node_keyframe(nid, frame, val, interp)?;
+                    }
+                    "camera" => {
+                        let val = camera.unwrap_or_else(|| crate::CameraKeyframe::from_camera(&scene.camera));
+                        scene.timeline.set_camera_keyframe(frame, val, interp)?;
+                    }
+                    "lighting" => {
+                        let val = lighting.unwrap_or_else(|| crate::LightingKeyframe::from_scene(scene));
+                        scene.timeline.set_lighting_keyframe(frame, val, interp)?;
+                    }
+                    other => anyhow::bail!("未知关键帧目标：{other}（支持 node / camera / lighting）"),
+                }
+                scene.bump_revision();
+            }
+            Self::RemoveKeyframe {
+                frame,
+                target,
+                node_id,
+            } => {
+                match target.as_str() {
+                    "node" => {
+                        let nid = node_id
+                            .or(scene.selected_id)
+                            .context("删除对象关键帧前请先选中对象或传 node_id")?;
+                        scene.timeline.remove_node_keyframe(nid, frame);
+                    }
+                    "camera" => {
+                        scene.timeline.remove_camera_keyframe(frame);
+                    }
+                    "lighting" => {
+                        scene.timeline.remove_lighting_keyframe(frame);
+                    }
+                    other => anyhow::bail!("未知关键帧目标：{other}"),
+                }
+                scene.bump_revision();
+            }
+            Self::BindSkeleton { bones } => {
+                let node = selected(scene)?;
+                ensure!(!node.is_group, "组合容器不能绑定骨骼");
+                let skel = crate::Skeleton::bind_auto(&node.mesh, bones)?;
+                node.skeleton = Some(skel);
+                scene.bump_revision();
+            }
+            Self::SetBonePose {
+                bone_index,
+                rotation_deg,
+                translation,
+            } => {
+                let node = selected(scene)?;
+                let skel = node.skeleton.as_mut().context("选中对象未绑定骨骼")?;
+                let bone = skel
+                    .bones
+                    .get_mut(bone_index)
+                    .with_context(|| format!("骨骼索引越界：{bone_index}"))?;
+                if let Some(rot) = rotation_deg {
+                    ensure!(rot.iter().all(|v| v.is_finite()), "骨骼旋转包含非有限值");
+                    bone.pose_rotation_deg = rot;
+                }
+                if let Some(tr) = translation {
+                    ensure!(tr.iter().all(|v| v.is_finite()), "骨骼位移包含非有限值");
+                    bone.pose_translation = tr;
+                }
+                scene.bump_revision();
+            }
+            Self::ResetSkeletonPose {} => {
+                let node = selected(scene)?;
+                let skel = node.skeleton.as_mut().context("选中对象未绑定骨骼")?;
+                skel.reset_pose();
+                scene.bump_revision();
+            }
+            Self::SetRigidBody { rigid_body } => {
+                let targets = scene.selected_subtrees();
+                ensure!(!targets.is_empty(), "请先选中对象再配置刚体");
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.rigid_body = rigid_body;
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::SetPhysicsConfig {
+                gravity,
+                substeps,
+                seed,
+                ground_y,
+            } => {
+                if let Some(g) = gravity {
+                    ensure!(g.iter().all(|v| v.is_finite() && v.abs() <= 100.0), "重力向量无效");
+                    scene.physics.gravity = g;
+                }
+                if let Some(s) = substeps {
+                    ensure!((1..=32).contains(&s), "物理子步需在 1..=32 之间");
+                    scene.physics.substeps = s;
+                }
+                if let Some(sd) = seed {
+                    scene.physics.seed = sd;
+                }
+                if let Some(gy) = ground_y {
+                    ensure!(gy.is_finite() && gy.abs() <= 1e4, "地面高度无效");
+                    scene.physics.ground_y = gy;
                 }
                 scene.bump_revision();
             }

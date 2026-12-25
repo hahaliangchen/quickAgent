@@ -31,7 +31,18 @@ impl Studio3DState {
     }
 
     pub fn viewport_scene(&self) -> qa_3d_core::Scene3D {
-        let mut scene = self.scene.clone();
+        let needs_eval = self.scene.timeline.has_keyframes()
+            || self.scene.nodes.iter().any(|n| n.skeleton.is_some());
+        let mut scene = if needs_eval {
+            self.scene
+                .timeline
+                .evaluate_scene(&self.scene, self.scene.timeline.current_frame)
+        } else {
+            self.scene.clone()
+        };
+        if let Some(snap) = &self.physics_preview {
+            scene = scene.with_physics_snapshot(snap);
+        }
         // Handles are drawn by the interactive canvas, not the old depth-tested world lines.
         scene.show_gizmo = false;
         if !self.preview.is_empty() {
@@ -70,6 +81,7 @@ impl Studio3DState {
         self.rename_draft = None;
         self.modifier_input = None;
         self.repair_preview = None;
+        self.physics_preview = None;
     }
 
     pub fn commit_number(
@@ -347,6 +359,13 @@ impl Studio3DState {
                 result["exposure_ev"] = json!(s.exposure_ev);
                 result["tone_mapping"] = json!(s.tone_mapping);
                 result["shared_materials"] = json!(s.shared_materials.keys().collect::<Vec<_>>());
+                result["material_graphs"] = json!(s.material_graphs.keys().collect::<Vec<_>>());
+                result["geometry_graphs"] = json!(s.geometry_graphs.keys().collect::<Vec<_>>());
+                result["export_node_warnings"] = json!(s.export_node_warnings());
+                result["textures_count"] = json!(s.textures.len());
+                result["timeline"] = json!(s.timeline);
+                result["physics"] = json!(s.physics);
+                result["physics_preview"] = json!(self.physics_preview);
                 result["stats"] =
                     json!({"visible":visible,"vertices":vertices,"triangles":triangles});
                 let rows = s.tree_rows();
@@ -373,6 +392,9 @@ impl Studio3DState {
                         "is_group":n.is_group, "depth":row.depth, "visible":n.visible,
                         "effective_visible":row.visible, "selectable":n.selectable,
                         "transform":n.transform, "material":n.material, "material_slot":n.material_slot,
+                        "material_graph":n.material_graph, "geometry_graph":n.geometry_graph, "asset_source":n.asset_source,
+                        "skeleton":n.skeleton.as_ref().map(|sk| json!({"bones": sk.bones, "rest_pose": sk.is_rest_pose()})),
+                        "rigid_body":n.rigid_body,
                         "curve":n.model.curve,"primitive":n.model.primitive,"boolean":n.model.boolean,"bevel_edges":n.model.bevel_edges,
                         "polygons":n.model.cage.as_ref().map(|c|c.faces.len()),
                         "creases":n.model.cage.as_ref().map(|c|&c.creases),

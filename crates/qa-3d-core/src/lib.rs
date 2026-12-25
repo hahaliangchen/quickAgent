@@ -27,6 +27,21 @@ pub mod modifier;
 pub use modifier::{Modifier, StackItem};
 pub mod lighting;
 pub use lighting::{Environment, RectLight};
+pub mod pathtracer;
+pub use pathtracer::{PathTraceOptions, PathTraceOutput, render_pathtrace};
+pub mod nodes;
+pub use nodes::{
+    GeometryGraph, GeometryNode, GeometryNodeKind, MaterialGraph, MaterialNode, MaterialNodeKind,
+    paint_texture_dab,
+};
+pub mod assets;
+pub use assets::{AssetDiagnostics, AssetEntry, AssetLibrary, AssetLink, validate_asset_id};
+pub mod animation;
+pub use animation::{CameraKeyframe, Interpolation, Keyframe, LightingKeyframe, Timeline};
+pub mod rig;
+pub use rig::{Bone, Skeleton};
+pub mod physics;
+pub use physics::{PhysicsConfig, PhysicsSnapshot, RigidBody, RigidBodyKind, simulate_rigid_bodies};
 pub mod presets;
 pub mod scene;
 pub mod uv;

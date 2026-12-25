@@ -1,8 +1,13 @@
 //! Elm update controller for the standalone Pure-Rust WGPU 3D Studio (`ActiveDock::Studio3D`).
 
+mod assets;
 mod capture;
+mod offline;
 mod project;
-use quickagent_bridge::studio3d::{CAPTURE, Reply};
+mod sequence;
+use quickagent_bridge::studio3d::{
+    ASSET_LIBRARY, CAPTURE, RENDER_OFFLINE, RENDER_SEQUENCE, Reply, SIMULATE_PHYSICS,
+};
 use std::path::Path;
 
 use iced::Task;
@@ -373,6 +378,24 @@ impl QuickAgentApp {
                         let snapshot = capture::Snapshot::new(st, args)?;
                         return Ok(Reply::Capture(Box::new(move || snapshot.render())));
                     }
+                    if name == RENDER_OFFLINE {
+                        let job = offline::OfflineJob::new(st, args)?;
+                        return Ok(Reply::Capture(Box::new(move || job.render())));
+                    }
+                    if name == ASSET_LIBRARY {
+                        let revision = st.edit_revision;
+                        let result = assets::handle_asset_library(st, args)?;
+                        changed = revision != st.edit_revision;
+                        return Ok(Reply::Data(result));
+                    }
+                    if name == RENDER_SEQUENCE {
+                        let job = sequence::SequenceJob::new(st, args)?;
+                        return Ok(Reply::Capture(Box::new(move || job.render())));
+                    }
+                    if name == SIMULATE_PHYSICS {
+                        let result = sequence::handle_simulate_physics(st, args)?;
+                        return Ok(Reply::Data(result));
+                    }
                     let revision = st.edit_revision;
                     let result = st.agent_tool(name, args)?;
                     changed = revision != st.edit_revision;
@@ -589,6 +612,134 @@ impl QuickAgentApp {
             Studio3DMessage::SetExportBackground(bg) => {
                 self.state.studio3d.export_background = bg;
                 return Task::none();
+            }
+            Studio3DMessage::SetOfflineSamples(s) => {
+                self.state.studio3d.offline_samples = s.clamp(1, 256);
+                return Task::none();
+            }
+            Studio3DMessage::ToggleOfflineDenoise => {
+                self.state.studio3d.offline_denoise = !self.state.studio3d.offline_denoise;
+                return Task::none();
+            }
+            Studio3DMessage::ToggleOfflineExr => {
+                self.state.studio3d.offline_exr = !self.state.studio3d.offline_exr;
+                return Task::none();
+            }
+            Studio3DMessage::SimulatePhysicsPreview(frame) => {
+                let st = &mut self.state.studio3d;
+                let snap = qa_3d_core::simulate_rigid_bodies(&st.scene, frame, st.scene.timeline.fps);
+                st.notice = Some(format!("已预览刚体模拟第 {frame} 帧（种子 {}）", snap.seed));
+                st.physics_preview = Some(snap);
+            }
+            Studio3DMessage::ResetPhysicsPreview => {
+                self.state.studio3d.physics_preview = None;
+                self.state.studio3d.notice = Some("已复位刚体模拟预览，恢复原始姿态".into());
+            }
+            Studio3DMessage::CancelOfflineRender => {
+                if let Some(flag) = self.state.studio3d.offline_cancel.take() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                    self.state.studio3d.notice = Some("正在取消离线路径追踪…".into());
+                }
+                return Task::none();
+            }
+            Studio3DMessage::RenderOffline => {
+                if self.state.studio3d.offline_rendering {
+                    return Task::none();
+                }
+                let mut scene = self.state.studio3d.scene.clone();
+                scene.show_gizmo = false;
+                scene.show_grid = false;
+                scene.select_one(None);
+                let dir = self.state.effective_download_dir();
+                let opts = qa_3d_core::PathTraceOptions {
+                    width: self.state.studio3d.export_width.min(1920),
+                    height: self.state.studio3d.export_height.min(1080),
+                    samples: self.state.studio3d.offline_samples,
+                    max_bounces: self.state.studio3d.offline_bounces,
+                    seed: 42,
+                    denoise: self.state.studio3d.offline_denoise,
+                    background: self.state.studio3d.export_background,
+                };
+                let write_exr = self.state.studio3d.offline_exr;
+                let stem = self.studio3d_export_stem("quickagent-3d-pathtrace");
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.state.studio3d.offline_cancel = Some(cancel.clone());
+                self.state.studio3d.offline_rendering = true;
+                self.state.studio3d.error = None;
+                self.state.studio3d.notice = Some(format!(
+                    "正在后台离线路径追踪 {}×{} · {} spp{}…",
+                    opts.width,
+                    opts.height,
+                    opts.samples,
+                    if opts.denoise { " · 降噪" } else { "" }
+                ));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                            std::fs::create_dir_all(&dir)?;
+                            let evaluated = scene.export_geometry()?;
+                            let rendered =
+                                qa_3d_core::render_pathtrace(&evaluated, opts, Some(cancel.as_ref()))?;
+                            let png_out = dir.join(format!("{stem}-pathtrace.png"));
+                            rendered.write_png(&png_out)?;
+                            if write_exr {
+                                let exr_out = dir.join(format!("{stem}-pathtrace.exr"));
+                                rendered.write_exr(&exr_out)?;
+                            }
+                            Ok((
+                                png_out,
+                                rendered.width,
+                                rendered.height,
+                                rendered.samples,
+                                rendered.total_ms,
+                                rendered.denoised,
+                                write_exr,
+                            ))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                    },
+                    |r| match r {
+                        Ok((out, w, h, samples, total_ms, denoised, exr)) => {
+                            let flags = format!(
+                                "{}{}",
+                                if denoised { " · 降噪" } else { "" },
+                                if exr { " · +EXR" } else { "" }
+                            );
+                            Message::Studio3D(Studio3DMessage::OfflineRenderFinished(
+                                format!("离线路径追踪 {w}×{h}（{samples} spp{flags} · {total_ms:.0} ms）"),
+                                Ok(out),
+                            ))
+                        }
+                        Err(e) => Message::Studio3D(Studio3DMessage::OfflineRenderFinished(
+                            "离线路径追踪".into(),
+                            Err(e),
+                        )),
+                    },
+                );
+            }
+            Studio3DMessage::OfflineRenderFinished(label, result) => {
+                self.state.studio3d.offline_rendering = false;
+                self.state.studio3d.offline_cancel = None;
+                return match result {
+                    Ok(out) => {
+                        let saved = strip_verbatim_prefix(&out.to_string_lossy()).replace('\\', "/");
+                        let msg = format!("已完成{label}：{saved}");
+                        self.state.studio3d.notice = Some(msg.clone());
+                        self.state.studio3d.error = None;
+                        self.notify_toast_with_dir(
+                            msg,
+                            out.parent().unwrap_or(Path::new(".")).to_owned(),
+                        )
+                    }
+                    Err(err) => {
+                        let msg = format!("离线路径追踪未完成：{err}");
+                        self.state.studio3d.notice = None;
+                        self.state.studio3d.error = Some(msg.clone());
+                        self.notify_toast(msg, true)
+                    }
+                };
             }
             Studio3DMessage::CancelExportPng => {
                 if let Some(flag) = self.state.studio3d.export_cancel.take() {

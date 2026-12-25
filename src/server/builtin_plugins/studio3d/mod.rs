@@ -41,6 +41,10 @@ pub fn enable() {
 }
 
 pub const CAPTURE: &str = "studio3d__capture_viewport";
+pub const RENDER_OFFLINE: &str = "studio3d__render_offline";
+pub const ASSET_LIBRARY: &str = "studio3d__asset_library";
+pub const RENDER_SEQUENCE: &str = "studio3d__render_sequence";
+pub const SIMULATE_PHYSICS: &str = "studio3d__simulate_physics";
 use crate::media::visual_artifacts::{self, VisualContext};
 
 tokio::task_local! {
@@ -109,17 +113,13 @@ pub const OPEN_PROJECT: &str = "studio3d__open_project";
 
 // Agent files are deliberately restricted to a single filename in the invoking workspace.
 // Neither a path remembered by the desktop nor a path embedded in a Q3D file grants access.
-fn project_args(root: &std::path::Path, name: &str, args: Value) -> Result<Value> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Options {
-        path: String,
-        expected_revision: u64,
-        overwrite: Option<bool>,
-        discard_unsaved: Option<bool>,
-    }
-    let o: Options = serde_json::from_value(args)?;
-    let path = &o.path;
+fn validate_workspace_filename(
+    root: &std::path::Path,
+    path: &str,
+    ext: &str,
+    allow_existing: bool,
+    require_existing: bool,
+) -> Result<std::path::PathBuf> {
     let stem = path
         .split('.')
         .next()
@@ -130,7 +130,7 @@ fn project_args(root: &std::path::Path, name: &str, args: Value) -> Result<Value
         path.len() <= 240
             && path.trim() == path
             && !stem.is_empty()
-            && path.to_ascii_lowercase().ends_with(".q3d")
+            && path.to_ascii_lowercase().ends_with(ext)
             && !path.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
             && !path.chars().any(char::is_control)
             && !matches!(
@@ -140,25 +140,121 @@ fn project_args(root: &std::path::Path, name: &str, args: Value) -> Result<Value
             && !["COM", "LPT"].iter().any(|p| stem
                 .strip_prefix(p)
                 .is_some_and(|v| { v.chars().count() == 1 && v.chars().all(|c| c.is_numeric()) })),
-        "expected a plain .q3d filename in the workspace root"
+        "expected a plain {ext} filename in the workspace root"
     );
     let full = root.join(path);
     match full.symlink_metadata() {
         Ok(m) => {
-            anyhow::ensure!(m.is_file(), "expected a regular project file (no links)");
+            anyhow::ensure!(m.is_file(), "expected a regular file (no links)");
             anyhow::ensure!(
-                name == OPEN_PROJECT || o.overwrite == Some(true),
+                allow_existing,
                 "file exists; overwrite requires explicit consent"
             );
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == SAVE_PROJECT => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => {}
         Err(e) => return Err(e.into()),
     }
+    Ok(full)
+}
+
+fn project_args(root: &std::path::Path, name: &str, args: Value) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Options {
+        path: String,
+        expected_revision: u64,
+        overwrite: Option<bool>,
+        discard_unsaved: Option<bool>,
+    }
+    let o: Options = serde_json::from_value(args)?;
+    let full = validate_workspace_filename(
+        root,
+        &o.path,
+        ".q3d",
+        name == OPEN_PROJECT || o.overwrite == Some(true),
+        name == OPEN_PROJECT,
+    )?;
     Ok(
         serde_json::json!({"path":full.to_str().context("workspace path is not Unicode")?,
         "expected_revision":o.expected_revision,"overwrite":o.overwrite.unwrap_or(false),
         "discard_unsaved":o.discard_unsaved.unwrap_or(false)}),
     )
+}
+
+fn offline_render_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
+    if let Some(obj) = args.as_object_mut()
+        && let Some(exr_val) = obj.get("exr_path").and_then(|v| v.as_str()).map(str::to_owned)
+    {
+        let overwrite = obj
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let full = validate_workspace_filename(root, &exr_val, ".exr", overwrite, false)?;
+        let full_str = full
+            .to_str()
+            .context("workspace path is not Unicode")?
+            .to_owned();
+        obj.insert("exr_path".to_owned(), serde_json::json!(full_str));
+    }
+    Ok(args)
+}
+
+fn sequence_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
+    if let Some(obj) = args.as_object_mut()
+        && let Some(dir_name) = obj.get("output_dir").and_then(|v| v.as_str()).map(str::to_owned)
+    {
+        let upper = dir_name.trim().to_ascii_uppercase();
+        anyhow::ensure!(
+            !dir_name.is_empty()
+                && dir_name.len() <= 80
+                && dir_name.trim() == dir_name
+                && !dir_name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*', '.'])
+                && !dir_name.chars().any(char::is_control)
+                && !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
+            "output_dir 需为工作区根目录下的单个纯目录名"
+        );
+        let full = root.join(&dir_name);
+        let full_str = full
+            .to_str()
+            .context("workspace path is not Unicode")?
+            .to_owned();
+        obj.insert("output_dir".to_owned(), serde_json::json!(full_str));
+    }
+    Ok(args)
+}
+
+fn asset_library_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
+    let lib_dir = root.join(".studio3d-assets");
+    let lib_str = lib_dir
+        .to_str()
+        .context("workspace path is not Unicode")?
+        .to_owned();
+    let obj = args
+        .as_object_mut()
+        .context("asset_library arguments must be a JSON object")?;
+    obj.insert("library_dir".to_owned(), serde_json::json!(lib_str));
+    if let Some(ep) = obj
+        .get("export_path")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+    {
+        let overwrite = obj
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ext = if ep.to_ascii_lowercase().ends_with(".glb") {
+            ".glb"
+        } else {
+            ".obj"
+        };
+        let full = validate_workspace_filename(root, &ep, ext, overwrite, false)?;
+        let full_str = full
+            .to_str()
+            .context("workspace path is not Unicode")?
+            .to_owned();
+        obj.insert("export_path".to_owned(), serde_json::json!(full_str));
+    }
+    Ok(args)
 }
 
 impl Request {
@@ -230,10 +326,16 @@ pub(super) fn package() -> Result<Option<Package>> {
             let direct = DIRECT.try_with(|v| *v).unwrap_or(false);
             let args = if matches!(name.as_str(), SAVE_PROJECT | OPEN_PROJECT) {
                 project_args(workspace.root(), &name, args)?
+            } else if name == RENDER_OFFLINE {
+                offline_render_args(workspace.root(), args)?
+            } else if name == ASSET_LIBRARY {
+                asset_library_args(workspace.root(), args)?
+            } else if name == RENDER_SEQUENCE {
+                sequence_args(workspace.root(), args)?
             } else {
                 args
             };
-            if name == CAPTURE {
+            if name == CAPTURE || name == RENDER_OFFLINE || name == RENDER_SEQUENCE {
                 let (root, visual) = VISUAL
                     .try_with(Clone::clone)
                     .context("missing visual context")?;
@@ -242,13 +344,18 @@ pub(super) fn package() -> Result<Option<Package>> {
                     "3D capture belongs to another task"
                 );
                 let permit = CAPTURE_SLOT.try_acquire().context("3D capture busy")?;
+                let source = match name.as_str() {
+                    RENDER_OFFLINE => "studio3d.render_offline",
+                    RENDER_SEQUENCE => "studio3d.render_sequence",
+                    _ => "studio3d.capture_viewport",
+                };
                 let Reply::Capture(render) = dispatch(task, direct, name, args).await? else {
                     bail!("missing 3D render job");
                 };
                 return tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let (mut out, bytes) = render()?;
-                    let meta = serde_json::json!({"source":"studio3d.capture_viewport",
+                    let meta = serde_json::json!({"source":source,
                         "scene_revision":out["revision"], "views":out["views"]});
                     let artifact = visual_artifacts::save(&root, &visual, meta, &bytes)?;
                     if direct
@@ -278,10 +385,17 @@ pub(super) fn package() -> Result<Option<Package>> {
             .context("missing 3D tool name")?
             .to_owned();
         let permission = match name.as_str() {
-            "studio3d__get_scene" | CAPTURE | "studio3d__measure" | "studio3d__diagnose" => {
-                ToolPermission::ReadOnly
-            }
-            "studio3d__edit" | SAVE_PROJECT | OPEN_PROJECT => ToolPermission::WorkspaceWrite,
+            "studio3d__get_scene"
+            | CAPTURE
+            | "studio3d__measure"
+            | "studio3d__diagnose"
+            | SIMULATE_PHYSICS => ToolPermission::ReadOnly,
+            "studio3d__edit"
+            | SAVE_PROJECT
+            | OPEN_PROJECT
+            | RENDER_OFFLINE
+            | ASSET_LIBRARY
+            | RENDER_SEQUENCE => ToolPermission::WorkspaceWrite,
             _ => bail!("unsupported 3D tool {name}"),
         };
         native.tools.insert(

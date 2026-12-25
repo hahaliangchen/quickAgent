@@ -6,6 +6,7 @@ mod elements;
 mod inspector;
 mod navigation;
 mod orientation_cube;
+mod timeline;
 mod viewport;
 
 use iced::widget::{button, column, container, row, space, text};
@@ -326,6 +327,7 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             .padding(8)
             .width(Length::Fill)
             .height(Length::Fill),
+        timeline::view_timeline_bar(app, p),
     ]
     .width(Length::Fill)
     .height(Length::Fill)

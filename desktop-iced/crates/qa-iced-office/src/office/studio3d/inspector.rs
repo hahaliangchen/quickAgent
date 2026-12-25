@@ -10,6 +10,7 @@ mod elements;
 mod authoring;
 mod diagnostics;
 mod photography;
+mod nodes;
 use super::edit;
 
 use crate::state::{AppRuntime, Message, Studio3DMessage, Studio3DState};
@@ -257,7 +258,11 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             body=body.push(name_row).push(ops).push(transform_card);
             if !node.is_group { body = body.push(modifiers::card(st, node, p)).push(diagnostics::card(st, node, p)); }
             body = body.push(spatial::card(st, p)).push(mat_card);
-            if !node.is_group { body = body.push(photography::surface_card(st, node, p)); }
+            if !node.is_group {
+                body = body
+                    .push(photography::surface_card(st, node, p))
+                    .push(nodes::card(st, node, p));
+            }
         } else if !node.is_group {
             body = body.push(diagnostics::card(st, node, p));
         }

@@ -415,6 +415,48 @@ pub(super) fn camera_export_card<'a>(st: &'a Studio3DState, p: Palette) -> Eleme
         } else {
             mini_btn("渲染并导出 PNG", false, p, act(Studio3DMessage::ExportPng))
         },
+        section_title("离线路径追踪 · 降噪 / EXR", p),
+        row![
+            mini_btn(
+                "8 spp",
+                st.offline_samples == 8,
+                p,
+                act(Studio3DMessage::SetOfflineSamples(8)),
+            ),
+            mini_btn(
+                "16 spp",
+                st.offline_samples == 16,
+                p,
+                act(Studio3DMessage::SetOfflineSamples(16)),
+            ),
+            mini_btn(
+                "32 spp",
+                st.offline_samples == 32,
+                p,
+                act(Studio3DMessage::SetOfflineSamples(32)),
+            ),
+        ]
+        .spacing(4),
+        row![
+            mini_btn(
+                if st.offline_denoise { "降噪: 开" } else { "降噪: 关" },
+                st.offline_denoise,
+                p,
+                act(Studio3DMessage::ToggleOfflineDenoise),
+            ),
+            mini_btn(
+                if st.offline_exr { "同时存 EXR" } else { "仅 PNG" },
+                st.offline_exr,
+                p,
+                act(Studio3DMessage::ToggleOfflineExr),
+            ),
+        ]
+        .spacing(4),
+        if st.offline_rendering {
+            mini_btn("取消离线追踪", true, p, act(Studio3DMessage::CancelOfflineRender))
+        } else {
+            mini_btn("离线路径追踪成片", false, p, act(Studio3DMessage::RenderOffline))
+        },
     ]
     .spacing(6);
 

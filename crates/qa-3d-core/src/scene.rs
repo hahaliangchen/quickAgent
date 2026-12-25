@@ -539,6 +539,21 @@ pub struct SceneNode {
     /// Optional shared material slot name in `Scene3D::shared_materials`; per-node `material` allows instance overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_slot: Option<String>,
+    /// Optional procedural MaterialGraph reference in `Scene3D::material_graphs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_graph: Option<String>,
+    /// Optional parametric GeometryGraph reference in `Scene3D::geometry_graphs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_graph: Option<String>,
+    /// Optional local AssetLibrary provenance (shared linked instance vs independent copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_source: Option<crate::AssetLink>,
+    /// Optional skeletal rig for non-destructive Linear Blend Skinning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton: Option<crate::Skeleton>,
+    /// Optional rigid-body simulation parameters (rest transform stays untouched by preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_body: Option<crate::RigidBody>,
     /// Evaluated mesh for every renderer, exporter and spatial query.
     pub mesh: MeshData,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -601,6 +616,18 @@ pub struct Scene3D {
     /// Reusable named PBR materials shared across instances (nodes may still override locally).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub shared_materials: std::collections::BTreeMap<String, PbrMaterial>,
+    /// Reusable procedural material node graphs shared across linked instances.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub material_graphs: std::collections::BTreeMap<String, crate::MaterialGraph>,
+    /// Reusable parametric geometry node graphs shared across linked instances.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub geometry_graphs: std::collections::BTreeMap<String, crate::GeometryGraph>,
+    /// Shared animation timeline (node transforms, camera, lighting keyframes).
+    #[serde(default, skip_serializing_if = "crate::Timeline::is_default_empty")]
+    pub timeline: crate::Timeline,
+    /// Deterministic rigid-body simulation settings.
+    #[serde(default, skip_serializing_if = "crate::PhysicsConfig::is_default")]
+    pub physics: crate::PhysicsConfig,
     #[serde(skip)]
     pub mesh_edit: Option<crate::MeshSelection>,
     pub selected_id: Option<u64>,
@@ -658,6 +685,10 @@ impl Scene3D {
             tone_mapping: ToneMapping::default(),
             transparent_background: false,
             shared_materials: std::collections::BTreeMap::new(),
+            material_graphs: std::collections::BTreeMap::new(),
+            geometry_graphs: std::collections::BTreeMap::new(),
+            timeline: crate::Timeline::default(),
+            physics: crate::PhysicsConfig::default(),
             mesh_edit: None,
             selected_id: None,
             secondary_ids: Vec::new(),
@@ -772,6 +803,11 @@ impl Scene3D {
             transform,
             material,
             material_slot: None,
+            material_graph: None,
+            geometry_graph: None,
+            asset_source: None,
+            skeleton: None,
+            rigid_body: None,
             mesh,
             modifiers: Vec::new(),
             model: Default::default(),

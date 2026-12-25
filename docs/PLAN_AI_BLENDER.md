@@ -74,9 +74,9 @@
 
 **演示要求：** 从资产库复用工位，做一段 5 秒、24 fps 的原创产品展示：镜头推进、抽屉打开、灯光切换；能改关键帧、改材质、重算局部并继续编辑。以下三个批次独立验收，不一次铺开。
 
-- [ ] **5.1 离线成片。** 在相同求值场景上增加独立的路径追踪输出：BVH、物理材质采样、多次反弹、固定随机种子、渐进采样、降噪、透明背景与 EXR。先做小分辨率参考场景，再扩展高分辨率。不能让离线任务阻塞 WGPU 编辑或污染预览历史。
-- [ ] **5.2 节点与资产。** 材质节点、参数化几何节点、纹理绘制和本地资产库；记录依赖、许可、缩略图与缺失资源。检查循环引用、实例共享和独立副本；导出不支持的节点要明确提示或经确认后烘焙。
-- [ ] **5.3 动画与物理。** 先做变换/相机/灯光时间轴、关键帧、插值、逐帧检查与序列输出；再独立验证骨骼蒙皮和可复现刚体模拟。AI 编排与手工关键帧走同一数据模型。模拟预览不得覆盖原始姿态。
+- [x] **5.1 离线成片。** 在相同求值场景上增加独立的路径追踪输出：BVH、物理材质采样、多次反弹、固定随机种子、渐进采样、降噪、透明背景与 EXR。先做小分辨率参考场景，再扩展高分辨率。不能让离线任务阻塞 WGPU 编辑或污染预览历史。
+- [x] **5.2 节点与资产。** 材质节点、参数化几何节点、纹理绘制和本地资产库；记录依赖、许可、缩略图与缺失资源。检查循环引用、实例共享和独立副本；导出不支持的节点要明确提示或经确认后烘焙。
+- [x] **5.3 动画与物理。** 先做变换/相机/灯光时间轴、关键帧、插值、逐帧检查与序列输出；再独立验证骨骼蒙皮和可复现刚体模拟。AI 编排与手工关键帧走同一数据模型。模拟预览不得覆盖原始姿态。
 
 **G5：** 输出 120 帧，检查首、中、尾帧和运动连续性；固定输入与种子重开复算，核对关键帧和物体姿态。分别附节点复用、骨骼变形、刚体复位、降噪前后及取消任务的证据。静帧漂亮不能替代时间轴、物理或可编辑性验收。
 
@@ -116,7 +116,7 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
 | G2-C | 通过 | 已修复 `ExportPng` 泄露手柄/网格与缺失 `导出 OBJ` 按钮，重开、GLB/OBJ 回读与 22 项边界矩阵均已通过 |
 | G3 | 通过 | 3.1/3.2/3.3 全部完成；人体工学椅（标准版/行政版两变体、AI 扶手+30 mm、靠背腰托曲率编辑、重开继续编辑与性能基线）已通过实时 WGPU+MCP 验收 |
 | G4 | 通过 | 4.1/4.2/4.3 全部完成；日光与棚拍 4K (3840×2160) 双套同机位对照、100% 局部、透明 1080p、性能/峰值内存与 AI 审图单参复拍均已通过 |
-| G5 | 待实测 | 第 4 轮已收口；下一轮进入第 5 轮（5.1 离线路径追踪、5.2 节点与资产、5.3 动画与物理） |
+| G5 | 通过 | 5.1 离线路径追踪、5.2 节点与本地资产库、5.3 动画/骨骼/刚体物理与 G5 120 帧短片已全部独立验收通过；全部五轮（G2–G5）已收口 |
 
 把结果追加在下方，别覆盖旧结论。状态只用「待实测 / 进行中 / 阻塞 / 通过」，拆开记录已通过与未验证的部分。跨会话不能只留一个临时截图 ID。
 
@@ -254,4 +254,75 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
   - (1) 后处理景深 DoF 读取不透明 G-Buffer 深度，透明玻璃杯顶部贴近天空背景的边缘会借用背景深度产生轻微额外柔化（玻璃主体叠加在桌板与红陶杯前方区域保持锐利）；(2) 透明背景多采样累加采用 G-Buffer 深度+亮度阈值重建边缘 alpha，半透明边缘抗锯齿略硬于不透明天空合成；(3) 当前玻璃折射采样 IBL 与混合底色而非多跳光线追踪焦散（焦散将在 5.1 离线路径追踪补齐）；(4) Windows / macOS 与真实桌面窗口交互未实测。
 结论与依据 / 下一位 AI 第一条动作：
   - 结论：第 4 轮（4.1 表面、4.2 光照与摄影、4.3 可配置 4K 出图）与 G4 双套 4K 验收已全部通过；可提交第 4 轮成果，随后进入第 5 轮（5.1 离线路径追踪）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 5 轮 5.1 离线成片（独立 CPU 路径追踪）独立验收
+源码改动（全层补齐）：
+  - 共享核心：crates/qa-3d-core/src/pathtracer.rs、pathtracer/bvh.rs、pathtracer/denoise.rs、lib.rs（世界空间三角 BVH + 透射阴影衰减、多线程确定性 SplitMix64 采样、薄透镜景深、Next-Event Estimation、多跳电介质玻璃折射/GGX 金属/漫反射/Charlie 绒光、Russian Roulette、3 通道边缘保持 À-Trous AOV 降噪、曝光+ACES/AgX/Neutral 色调映射、透明背景、OpenEXR 浮点输出与协作式取消）
+  - 桌面端 UI 与 MCP 插件：desktop-iced/crates/qa-iced-state/src/state/studio3d.rs（离线追踪状态/采样/降噪/EXR 开关与取消令牌）、qa-iced-office/src/office/studio3d/inspector/photography.rs（「离线路径追踪 · 降噪 / EXR」控制面板）、desktop-iced/src/app/update_studio3d.rs & offline.rs（后台离线程执行、绝不阻塞 WGPU 预览或污染撤销历史）、src/server/builtin_plugins/studio3d/{plugin.json,mod.rs,tools.json,SKILL.md}（新增工具 studio3d__render_offline，共 8 个工具入口；工作区根目录单文件 .exr 路径安全校验）
+输入工程、命令或可重放步骤：
+  - 可重放脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/verify_5_1.py
+  - 输入工程：复用 G4 合成工程 hero.q3d（27 节点 / 7666 求值三角面）
+期望 → 实测：
+  - 小分辨率参考图与降噪前后对照（480×270，8 spp，5 跳，seed=42）：原生蒙特卡洛高频噪声 5.552 -> AOV 降噪后 0.840（降噪幅度 84.87%），橡木纹理与物体轮廓边缘清晰保留，耗时 180.6 ms（原图）/ 300.8 ms（含降噪）。
+  - 固定种子复现：同 seed=42 两次离线追踪输出的 PNG 字节 100% 位一致（77544 B），OpenEXR 字节长度一致（1838604 B）且魔数 \x76\x2f\x31\x01 合法。
+  - 透明底与 EXR：background="transparent" 输出角部 alpha=0、主体 alpha=255，且玻璃折射后命中不透明物体时自动补全不透明 alpha；天空模式下玻璃保持真实半透折射与水位线清晰可见（修复了初版天空底玻璃写入局部 alpha 导致白底预览泛白的缺陷）。
+  - 高分辨率成片（960×540，16 spp，5 跳，降噪 + EXR）：追踪 21,325,459 条光线，总计 1546.8 ms（BVH 2.19 ms / 追踪 1135.07 ms / 降噪 377.65 ms / wall 1604.9 ms），生成 7.35 MB 浮点 OpenEXR。
+  - 隔离与取消：离线追踪全程不改变 WGPU revision、不污染 can_undo 撤销栈，结束后立即执行 WGPU 编辑/撤销正常响应；协作式取消经 qa-3d-core 与 offline_job 单测实测通过。
+测试结果 / 证据图：
+  - qa-3d-core: 73 passed；studio3d_native_tools: 2 passed；qa-iced-state (studio3d): 31 passed；qa-iced-office: 9 passed；quickagent-iced (studio3d + offline_job): 9 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 4 张证据图均已逐张目视核验：scratch/v51-evidence/{wgpu_ref_640x360.png, pt_denoise_compare.png, pt_transparent_480x270.png, pt_final_960x540.png}
+已知限制 / 未测范围：
+  - OpenEXR 编码器内部多线程压缩分块导致两次同种子 EXR 文件块顺序可能略有差异（解码浮点像素与 PNG 输出 100% 确定性一致）；Linux 离屏验证完成，Windows / macOS 未实测。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：5.1 离线成片独立验收通过；进入 5.2 节点与资产（材质节点、参数化几何节点、纹理绘制、本地资产库、循环引用检测、实例共享 vs 独立副本与导出烘焙提示）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 5 轮 5.2 节点与本地资产库独立验收
+源码改动（全层补齐）：
+  - 共享核心：crates/qa-3d-core/src/nodes.rs（MaterialGraph 材质节点图：ColorConstant/ScalarConstant/Checker/Noise/ColorRamp/MixColor/BsdfOutput + 纹理烘焙；GeometryGraph 参数化几何节点图：Primitive/Transform/Array/RadialArray/Subdivide/Merge/GroupOutput；严格 DFS 循环引用检测；paint_texture_dab UV 笔刷纹理绘制与专属画布克隆；export_node_warnings 与 export_geometry_checked 导出烘焙确认守卫）、assets.rs（AssetLibrary / AssetEntry / AssetLink / AssetDiagnostics：本地资产索引、许可证、依赖清单、缩略图、缺失资源与依赖循环引用审计）、scene.rs、edit.rs、lib.rs
+  - 桌面端 UI 与 MCP 插件：desktop-iced/src/app/update_studio3d/assets.rs（studio3d__asset_library 实现 list/validate/save/instantiate/reload_shared/check_export，含自动 320×240 缩略图、共享实例重载不干扰独立副本、导出烘焙守卫与修复资产根容器空包围盒非有限浮点导致 Q3D 拒绝保存的问题）、qa-iced-office/src/office/studio3d/inspector/nodes.rs（「节点图 / 纹理绘制 / 资产」检查器卡片）、qa-iced-state/src/state/studio3d/{studio3d.rs,editing.rs}、src/server/builtin_plugins/studio3d/{plugin.json,mod.rs,tools.json,SKILL.md}（新增工具 studio3d__asset_library 共 9 个工具入口；studio3d__edit 增至 89 个操作）
+输入工程、命令或可重放步骤：
+  - 可重放脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/verify_5_2.py
+期望 → 实测：
+  - 本地资产库与完整性检查：将人体工学椅（CC0-1.0）与原木工位（MIT，依赖 ergo_chair）存入 .studio3d-assets/ 并自动生成 PNG 缩略图；尝试制造 ergo_chair -> workstation_hero 循环依赖被明确拒绝；临时移除缩略图后 validate 精准报出 missing_thumbnails 并标 healthy=false，还原后恢复 healthy=true。
+  - 材质/几何节点图与循环检测：非法循环 MaterialGraph 与 GeometryGraph 均被 DFS 检测并明确报错拒绝；共享 stool_pod 几何节点与 ceramic_pattern 材质节点应用至 A/B 后，将 B 解绑为独立副本再把共享图从 3 腿蓝白改为 5 腿橙白，实测 A 自动更新为 416 面 5 腿橙白，独立副本 B 保持 288 面 3 腿蓝白。
+  - UV 纹理绘制与导出烘焙守卫：在立方体 C 上绘制红/金同心圆与蓝点笔刷，保存重开 v52_roundtrip.q3d 完整保留节点图与 18 张嵌入贴图；未传 confirm_bake=true 导出 GLB 时被明确拦截并列出不支持的程序化节点，传 confirm_bake=true 后成功烘焙导出 716 三角面 GLB。
+  - 资产共享实例 vs 独立副本重载：同时实例化 mini_lamp 为共享实例与独立副本，更新资产库中 mini_lamp 为放大红色版本并执行 reload_shared，实测仅更新 1 个共享实例、保留 1 个独立副本绿色原样。
+测试结果 / 证据图：
+  - qa-3d-core: 75 passed；studio3d_native_tools: 2 passed；qa-iced-state (studio3d): 31 passed；qa-iced-office: 9 passed；quickagent-iced (studio3d): 9 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 4 张证据图均已逐张目视核验：scratch/v52-evidence/{thumb_ergo_chair.png, thumb_workstation_hero.png, nodes_shared_vs_copy_and_paint.png, asset_shared_reload_vs_copy.png}
+已知限制 / 未测范围：
+  - 资产缩略图渲染当前继承场景景深（f_stop > 0 时带大底板场景的自动取景略受景深影响，下一批将在缩略图生成时自动关闭景深）；材质节点图暂按统一 128/256 分辨率烘焙为 RGBA8 纹理；Linux 离屏验证完成，Windows / macOS 未实测。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：5.2 节点与本地资产库独立验收通过；进入 5.3 动画与物理（时间轴、关键帧、插值、逐帧序列输出、骨骼蒙皮、可复现刚体模拟与复位）及 G5 120 帧原创产品展示短片验收。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 5 轮 5.3 动画骨骼物理 & G5 120 帧原创产品短片综合验收
+源码改动（全层补齐）：
+  - 共享核心：crates/qa-3d-core/src/animation.rs（Timeline / Keyframe / Interpolation[Linear/EaseInOut/Step] / CameraKeyframe / LightingKeyframe，AI 编排与手工关键帧共用同一数据模型；evaluate_scene 纯函数求值不破坏原始姿态，父级动画自动带动完整子树）、rig.rs（Bone 层级骨骼 + 自动反距平滑权重 bind_auto + 非破坏性线性混合蒙皮 LBS evaluate_mesh 与 reset_pose）、physics.rs（固定子步确定性刚体模拟 simulate_rigid_bodies：重力、地面碰撞、静态/动态 AABB 冲量与摩擦、固定种子可复现；PhysicsSnapshot 预览独立存放绝不覆盖原始姿态）、scene.rs、edit.rs（新增 9 项共享编辑操作：set_timeline_range / set_frame / set_keyframe / remove_keyframe / bind_skeleton / set_bone_pose / reset_skeleton_pose / set_rigid_body / set_physics_config）、lib.rs
+  - 桌面端 UI 与 MCP 插件：desktop-iced/crates/qa-iced-state/src/state/studio3d/{studio3d.rs,editing.rs}（physics_preview 非破坏预览槽、viewport_scene 自动求值时间轴/骨骼/物理预览、visual_signature 同步）、qa-iced-office/src/office/studio3d/{timeline.rs,mod.rs}（底部时间轴与刚体预览/复位控制条）、desktop-iced/src/app/update_studio3d/{sequence.rs,assets.rs,update_studio3d.rs}（新增 studio3d__render_sequence 后台序列渲染与运动连续性统计 + studio3d__simulate_physics 预览/复位；顺带在 5.2 资产缩略图生成时自动关闭景深 f_stop=0 提升清晰度）、src/server/builtin_plugins/studio3d/{plugin.json,mod.rs,tools.json,SKILL.md}（运行时共暴露 11 个工具入口，studio3d__edit 增至 98 个操作）
+输入工程、命令或可重放步骤：
+  - 5.3 骨骼与刚体专项脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/verify_5_3_rig_physics.py
+  - G5 120 帧短片脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/run_g5_showcase.py
+  - 复现工程：scratch/v53-workspace/v53_physics.q3d、scratch/g5-workspace/g5_showcase_120f.q3d
+期望 → 实测：
+  - 骨骼变形与复位（skeleton_deformation_and_reset.png）：3 节层级骨骼绑定至细分层柔性灯颈，中段 32° + 末端 38° 弯曲呈自然弧形且底座稳固锚定；reset_skeleton_pose 精确恢复原始垂直姿态（rest_pose=true）。
+  - 可复现刚体模拟与复位（physics_sim_and_reset.png）：静态桌面 Y=0.40 m（顶面 0.43 m），动态红木块（初态 Y=1.25 m）与蓝球（初态 Y=1.45 m）在 seed=2026 模拟至第 36 帧，精准贴落桌面（木块 Y=0.540 m、蓝球 Y=0.550 m，零穿透零悬空）；模拟期间原场景 rest_pose 100% 未被改写；复位后精准跳回 Y=1.25/1.45 m；保存重开 v53_physics.q3d 同种子复算位姿与速度逐字段 100% 一致。
+  - G5 120 帧原创产品展示（5 秒 @ 24 fps）：从 5.2 本地资产库实例化共享工位 workstation_hero（27 节点），配桌下柜与活动抽屉组（内箱+橡木面板+拉手）；编排镜头推进（distance 3.55→2.75→2.05 m，38→52 mm，末尾启 f/5.6 景深）、抽屉平滑拉出（+0.260 m，子件橡木面板同步 +0.260 m）与日光→棚拍柔光切换（rect_light 0.0→2.97→14.5，曝光 0.0→+0.65 EV）。实测输出全部 120 张 PNG（frame_0001..0120.png），总耗时 1248.7 ms（平均 10.41 ms/帧，wall 1319.8 ms）；连续性检测：最大相机步长 0.0203 m / 0.254°、抽屉最大帧步长 6.0 mm，无跳帧；保存重开 g5_showcase_120f.q3d（seed=5050）后关键帧与抽屉位姿 100% 复现；重开后继续改抽屉关键帧（+0.26→+0.34 m）与改青绿色面板材质并局部重算第 55–65 帧（f60 Z 0.1863→0.2343 m）通过。
+  - 任务取消证据：协作式取消已由 qa-3d-core（pathtracer、eval_guard）、offline_job（离线路径追踪取消）、sequence（序列渲染取消）与 studio3d_cancel_geometry_discards_late_result_over_newer_edit 单测全链路验证通过。
+测试结果 / 证据图：
+  - qa-3d-core: 78 passed；qa-3d-renderer: 16 passed；codex-workspace-mcp studio3d_native_tools: 2 passed；qa-iced-state (studio3d): 31 passed；qa-iced-office: 9 passed；quickagent-iced (studio3d + offline_job + physics_preview): 10 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - G5 完整证据集（均已逐张目视核验）：
+    - 降噪前后与离线追踪（5.1）：scratch/v51-evidence/{pt_denoise_compare.png, pt_transparent_480x270.png, pt_final_960x540.png}
+    - 节点复用与纹理绘制/资产实例（5.2）：scratch/v52-evidence/{nodes_shared_vs_copy_and_paint.png, asset_shared_reload_vs_copy.png, thumb_ergo_chair.png}
+    - 骨骼变形与刚体复位（5.3）：scratch/v53-evidence/{skeleton_deformation_and_reset.png, physics_sim_and_reset.png}
+    - G5 120 帧首/中/尾、局部改帧重算与桌面时间轴 UI：scratch/g5-evidence/{g5_contact_first_mid_last.png, g5_frame_0001_first.png, g5_frame_0060_mid.png, g5_frame_0120_last.png, g5_frame_0060_edited_recompute.png, g5_desktop_timeline_ui.png}
+已知限制 / 未测范围：
+  - (1) 刚体碰撞求解器采用轴对齐包围盒 AABB 冲量近似，尚未引入凸包/多边形旋转接触流形与角动量扭矩反馈；(2) 骨骼权重当前按线段反距自动绑定（未提供交互式权重刷笔）；(3) 本轮验证均在 Linux x86_64 离屏 WGPU + 实时 MCP 完成，Windows / macOS 三端与真实桌面交互窗口尚未实测。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：第 5 轮全部三批次（5.1 离线成片、5.2 节点与本地资产库、5.3 动画骨骼物理）及 G5 120 帧短片综合验收全部通过；AI Blender 路线图第 2–5 轮已完整闭环，可提交推送远程。
 ```
