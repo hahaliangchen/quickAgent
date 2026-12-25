@@ -21,7 +21,7 @@
 #>
 param(
   [string]$OutDir = "",
-  [string]$WorkRoot = "C:\build-quickagent",
+  [string]$WorkRoot = "",
   [string]$Version = "0.2.1",
   [string]$SmartSearchEngineBin = "D:\project\bert-simple\dist_engine\dist\smart-search-engine.exe",
   [string]$SmartSearchSeedDir = "D:\project\bert-simple\outputs\big_chinese_tree",
@@ -85,6 +85,15 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path (Split-Path -Parent $ScriptRepoRoot) "quickagent-win-out"
   } else {
     $OutDir = Join-Path $ScriptRepoRoot "dist"
+  }
+}
+
+if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+  if ($IsSlowShare) {
+    $WorkRoot = "C:\build-quickagent"
+  } else {
+    $RepoDrive = [System.IO.Path]::GetPathRoot($ScriptRepoRoot)
+    $WorkRoot = Join-Path $RepoDrive "build-quickagent"
   }
 }
 
