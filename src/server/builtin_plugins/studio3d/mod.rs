@@ -55,7 +55,7 @@ tokio::task_local! {
 // closure cross back; no render or image encoding may block the event loop.
 pub enum Reply {
     Data(Value),
-    Capture(Box<dyn FnOnce() -> Result<(Value, Vec<u8>)> + Send>),
+    Capture(Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(Value, Vec<u8>)> + Send>),
 }
 
 impl std::fmt::Debug for Reply {
@@ -352,9 +352,18 @@ pub(super) fn package() -> Result<Option<Package>> {
                 let Reply::Capture(render) = dispatch(task, direct, name, args).await? else {
                     bail!("missing 3D render job");
                 };
+                struct CancelOnDrop(Arc<AtomicBool>);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                let _cancel_guard = CancelOnDrop(cancel.clone());
+                let worker_cancel = cancel.clone();
                 return tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let (mut out, bytes) = render()?;
+                    let (mut out, bytes) = render(worker_cancel)?;
                     let meta = serde_json::json!({"source":source,
                         "scene_revision":out["revision"], "views":out["views"]});
                     let artifact = visual_artifacts::save(&root, &visual, meta, &bytes)?;
@@ -516,7 +525,7 @@ mod tests {
         let request = rx.recv().await.unwrap();
         request.respond(|_, name, _| {
             assert_eq!(name, CAPTURE);
-            Ok(Reply::Capture(Box::new(|| {
+            Ok(Reply::Capture(Box::new(|_cancel| {
                 let mut bytes = std::io::Cursor::new(Vec::new());
                 image::RgbaImage::new(8, 4).write_to(&mut bytes, image::ImageFormat::Png)?;
                 Ok((
@@ -558,7 +567,7 @@ mod tests {
         assert!(direct_req.is_direct());
         direct_req.respond(|_, name, _| {
             assert_eq!(name, CAPTURE);
-            Ok(Reply::Capture(Box::new(|| {
+            Ok(Reply::Capture(Box::new(|_cancel| {
                 let mut bytes = std::io::Cursor::new(Vec::new());
                 image::RgbaImage::new(4, 4).write_to(&mut bytes, image::ImageFormat::Png)?;
                 Ok((json!({"revision":10,"views":["current"]}), bytes.into_inner()))
@@ -566,5 +575,37 @@ mod tests {
         });
         let direct_out = direct_job.await.unwrap().unwrap();
         assert!(direct_out["saved_path"].as_str().is_some_and(|p| p.ends_with(".png")));
+
+        // Aborting an in-flight offline render immediately trips the cooperative cancellation flag
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_clone = observed_cancel.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let offline_call = (tools[RENDER_OFFLINE].handler)(workspace.clone(), RENDER_OFFLINE.into(), json!({}));
+        let offline_job = tokio::spawn(scope_direct(tmp.path().to_owned(), offline_call));
+        let offline_req = rx.recv().await.unwrap();
+        offline_req.respond(move |_, name, _| {
+            assert_eq!(name, RENDER_OFFLINE);
+            Ok(Reply::Capture(Box::new(move |cancel| {
+                let _ = started_tx.send(());
+                for _ in 0..200 {
+                    if cancel.load(Ordering::Acquire) {
+                        observed_clone.store(true, Ordering::Release);
+                        bail!("cancelled");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                bail!("did not cancel in time")
+            })))
+        });
+        started_rx.await.unwrap();
+        offline_job.abort();
+        let _ = offline_job.await;
+        for _ in 0..50 {
+            if observed_cancel.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(observed_cancel.load(Ordering::Acquire), "aborting in-flight render must trip cancel flag");
     }
 }

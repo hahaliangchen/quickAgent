@@ -39,10 +39,7 @@ impl OfflineJob {
             "scene changed; read studio3d.get_scene again"
         );
         ensure!(!st.dragging(), "finish the current drag before offline rendering");
-        let mut scene = st.viewport_scene();
-        scene.show_gizmo = false;
-        scene.show_grid = false;
-        scene.select_one(None);
+        let scene = st.render_scene();
         Ok(Self {
             scene,
             revision: st.edit_revision,
@@ -128,6 +125,7 @@ impl OfflineJob {
         Ok((meta, png))
     }
 
+    #[cfg(test)]
     pub(super) fn render(self) -> Result<(Value, Vec<u8>)> {
         self.render_with_cancel(None)
     }

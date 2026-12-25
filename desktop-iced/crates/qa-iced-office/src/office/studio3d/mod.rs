@@ -1,10 +1,12 @@
 //! Pure-Rust WGPU 3D Studio (`ActiveDock::Studio3D`) — Blender-inspired viewport, Outliner,
 //! primitive creator, PBR Material & Lighting Inspector, and `.glb` / `.obj` asset I/O.
 
+mod asset_browser;
 mod gizmo;
 mod elements;
 mod inspector;
 mod navigation;
+mod node_editor;
 mod orientation_cube;
 mod timeline;
 mod viewport;
@@ -205,8 +207,31 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     .height(Length::Fill)
     .style(move |_| flat_surface(p.bg_paper, 10.0.into()));
 
-    container(column![create_card, outliner_card].spacing(8).height(Length::Fill))
-        .width(Length::Fixed(236.0))
+    let tabs = row![
+        toolbar_pill(
+            "场景大纲",
+            st.left_tab == crate::state::LeftSidebarTab::Outliner,
+            p,
+            Message::Studio3D(Studio3DMessage::SetLeftTab(crate::state::LeftSidebarTab::Outliner)),
+        ),
+        toolbar_pill(
+            "资产库",
+            st.left_tab == crate::state::LeftSidebarTab::Assets,
+            p,
+            Message::Studio3D(Studio3DMessage::SetLeftTab(crate::state::LeftSidebarTab::Assets)),
+        ),
+    ]
+    .spacing(5);
+
+    let panel_body: Element<'a, Message> = match st.left_tab {
+        crate::state::LeftSidebarTab::Outliner => {
+            column![create_card, outliner_card].spacing(8).height(Length::Fill).into()
+        }
+        crate::state::LeftSidebarTab::Assets => asset_browser::view_asset_browser(app, p),
+    };
+
+    container(column![tabs, panel_body].spacing(8).height(Length::Fill))
+        .width(Length::Fixed(242.0))
         .height(Length::Fill)
         .padding([8, 8])
         .style(move |_| flat_surface(p.bg_tint_panel, 10.0.into()))
@@ -316,19 +341,72 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
     if st.show_outliner {
         body_row = body_row.push(view_outliner(app, p));
     }
-    body_row = body_row.push(viewport::view_studio3d_viewport(app, p));
+    let center_area: Element<'a, Message> = if st.node_editor_open {
+        column![
+            viewport::view_studio3d_viewport(app, p),
+            node_editor::view_node_editor(app, p),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        viewport::view_studio3d_viewport(app, p)
+    };
+    body_row = body_row.push(center_area);
     if st.show_inspector {
         body_row = body_row.push(inspector::view_studio3d_inspector(app, p));
     }
 
-    column![
-        top_bar,
+    let mut page = column![top_bar];
+    if let Some((fmt, warnings)) = &st.pending_export_bake {
+        let fmt_label = match fmt {
+            crate::state::ExportMeshFormat::Glb => "GLB",
+            crate::state::ExportMeshFormat::Obj => "OBJ",
+        };
+        let detail = warnings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "包含程序化节点或共享实例".into());
+        let bake_bar = container(
+            row![
+                text(format!(
+                    "导出 {fmt_label} 需烘焙 {} 项程序化节点/共享实例（{detail}）",
+                    warnings.len()
+                ))
+                .size(11.0)
+                .font(ui_font())
+                .shaping(text::Shaping::Advanced)
+                .color(Color::from_rgb8(146, 64, 14)),
+                space::horizontal(),
+                toolbar_pill(
+                    "确认烘焙并导出",
+                    true,
+                    p,
+                    Message::Studio3D(Studio3DMessage::ConfirmExportBake),
+                ),
+                toolbar_pill(
+                    "取消",
+                    false,
+                    p,
+                    Message::Studio3D(Studio3DMessage::CancelExportBake),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(|_| flat_surface(Color::from_rgba8(245, 158, 11, 0.16), 0.0.into()));
+        page = page.push(bake_bar);
+    }
+    page.push(
         container(body_row)
             .padding(8)
             .width(Length::Fill)
             .height(Length::Fill),
-        timeline::view_timeline_bar(app, p),
-    ]
+    )
+    .push(timeline::view_timeline_bar(app, p))
     .width(Length::Fill)
     .height(Length::Fill)
     .into()

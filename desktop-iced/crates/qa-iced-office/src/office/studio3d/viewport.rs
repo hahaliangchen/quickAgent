@@ -184,6 +184,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         tool("平移", ViewportTool::Pan),
         tool("缩放", ViewportTool::Zoom),
         tool("框选", ViewportTool::BoxSelect),
+        tool("3D 画笔", ViewportTool::TexturePaint),
     ];
     if st.scene.mesh_edit.is_none(){
         for (label,channel) in [("移动物体",Channel::Position),("旋转物体",Channel::Rotation),("缩放物体",Channel::Scale)]{
@@ -194,6 +195,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         tools=tools.push(super::toolbar_pill("返回物体模式",true,p,super::edit(qa_3d_core::Edit::MeshMode{mode:None})));
     }
     tools=tools.push(super::toolbar_pill("初始视角", false, p, Message::Studio3D(Studio3DMessage::InitialView)));
+    tools=tools.push(super::toolbar_pill("节点编辑器", st.node_editor_open, p, Message::Studio3D(Studio3DMessage::ToggleNodeEditor)));
     if !software && rendered {
         tools = tools.push(super::toolbar_pill(quality, false, p,
             Message::Studio3D(Studio3DMessage::SetPreviewQuality(next))));
@@ -203,6 +205,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     }
     let tool_label = if st.scene.mesh_edit.is_some() { "基础网格 · 点选元素 / 拖轴移动" } else { match st.tool {
         ViewportTool::BoxSelect => "拖框选中心点",
+        ViewportTool::TexturePaint => "3D 表面画笔 · 左键按下并拖动直接在模型表面手绘纹理",
         ViewportTool::Orbit => "空白处拖动旋转",
         ViewportTool::Pan => "左拖平移",
         ViewportTool::Zoom => "左键上下拖动缩放",
@@ -297,8 +300,10 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     .height(Length::Fill);
 
     let gizmo = st.scene.transform_target().filter(|node| {
-        st.scene.show_gizmo && st.tool != ViewportTool::BoxSelect &&
-            st.scene.tree_rows().iter().any(|r| r.node.id == node.id && r.visible)
+        st.scene.show_gizmo
+            && st.tool != ViewportTool::BoxSelect
+            && st.tool != ViewportTool::TexturePaint
+            && st.scene.tree_rows().iter().any(|r| r.node.id == node.id && r.visible)
     }).map(|node| {
         let mut transform = st.preview.get(&node.id).copied().unwrap_or(node.transform);
         if let Some(mut center) = st.scene.common_center() {

@@ -310,10 +310,6 @@ impl SequenceJob {
             png,
         ))
     }
-
-    pub(super) fn render(self) -> Result<(Value, Vec<u8>)> {
-        self.render_with_cancel(None)
-    }
 }
 
 #[cfg(test)]

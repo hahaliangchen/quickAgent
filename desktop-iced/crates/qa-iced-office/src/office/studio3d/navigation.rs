@@ -160,8 +160,29 @@ impl canvas::Program<Message> for Navigation {
                 // Both the press and every motion use WINDOW coordinates, even outside
                 // the image. Only picking and zoom anchors need image-local positions.
                 if state.is_none() {
+                    if *button == mouse::Button::Left && tool == ViewportTool::TexturePaint {
+                        let norm_x = ((start.x - image.x) / width).clamp(0.0, 1.0);
+                        let norm_y = ((start.y - image.y) / height).clamp(0.0, 1.0);
+                        *state = Some(Drag {
+                            button: *button,
+                            tool,
+                            start,
+                            last: start,
+                            moved: true,
+                            handle: None,
+                            revision: self.revision,
+                            extend: false,
+                        });
+                        return publish(Msg::PaintSurfaceAt {
+                            norm_x,
+                            norm_y,
+                            aspect,
+                            begin_stroke: true,
+                        });
+                    }
                     let handle = if *button == mouse::Button::Left
                         && tool != ViewportTool::BoxSelect
+                        && tool != ViewportTool::TexturePaint
                         && !self.extend
                     {
                         self.gizmo.and_then(|g| g.hit(image, start))
@@ -183,11 +204,28 @@ impl canvas::Program<Message> for Navigation {
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let Some(drag) = state.as_mut() else {
-                    if self.gizmo.is_some() || OrientationCube::contains_region(image, *position) {
+                    if self.gizmo.is_some()
+                        || self.tool == ViewportTool::TexturePaint
+                        || OrientationCube::contains_region(image, *position)
+                    {
                         return Some(Action::request_redraw());
                     }
                     return None;
                 };
+                if drag.tool == ViewportTool::TexturePaint {
+                    if position.distance(drag.last) >= 3.0 {
+                        drag.last = *position;
+                        let norm_x = ((position.x - image.x) / width).clamp(0.0, 1.0);
+                        let norm_y = ((position.y - image.y) / height).clamp(0.0, 1.0);
+                        return publish(Msg::PaintSurfaceAt {
+                            norm_x,
+                            norm_y,
+                            aspect,
+                            begin_stroke: false,
+                        });
+                    }
+                    return Some(Action::request_redraw().and_capture());
+                }
                 if drag.revision != self.revision {
                     *state = None;
                     return Some(Action::request_redraw());
@@ -207,6 +245,7 @@ impl canvas::Program<Message> for Navigation {
                 }
                 match drag.tool {
                     ViewportTool::BoxSelect => Some(Action::request_redraw().and_capture()),
+                    ViewportTool::TexturePaint => Some(Action::request_redraw().and_capture()),
                     ViewportTool::Orbit => publish(Msg::OrbitDelta { dx, dy }),
                     ViewportTool::Pan => publish(Msg::PanDelta { dx, dy, height }),
                     ViewportTool::Zoom => publish(zoom(-dy / 32.0, drag.start)),
@@ -218,6 +257,9 @@ impl canvas::Program<Message> for Navigation {
                     return None;
                 }
                 let drag = state.take()?;
+                if drag.tool == ViewportTool::TexturePaint {
+                    return publish(Msg::EndPaintStroke);
+                }
                 if drag.revision != self.revision {
                     return Some(Action::capture());
                 }

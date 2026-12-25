@@ -75,6 +75,11 @@ impl MeshData {
     }
 
     pub fn intersect_ray_world(&self, ray: &Ray3, model: Mat4) -> Option<f32> {
+        self.intersect_ray_world_uv(ray, model).map(|(t, _)| t)
+    }
+
+    /// Exact Möller–Trumbore ray-mesh hit returning `(t_world, interpolated_uv)` for 3D surface painting.
+    pub fn intersect_ray_world_uv(&self, ray: &Ray3, model: Mat4) -> Option<(f32, [f32; 2])> {
         let world_aabb = self.aabb.transformed(model);
         world_aabb.intersect_ray(ray)?;
         let inv = model.inverse();
@@ -85,17 +90,45 @@ impl MeshData {
             return None;
         }
         let local_ray = Ray3::new(local_origin, local_dir / dir_len);
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, [f32; 2])> = None;
         for tri in self.indices.chunks_exact(3) {
-            let v0 = Vec3::from_array(self.vertices[tri[0] as usize].pos);
-            let v1 = Vec3::from_array(self.vertices[tri[1] as usize].pos);
-            let v2 = Vec3::from_array(self.vertices[tri[2] as usize].pos);
-            if let Some(t_local) = local_ray.intersect_triangle(v0, v1, v2) {
-                let hit_world = model.transform_point3(local_ray.origin + local_ray.dir * t_local);
-                let t_world = (hit_world - ray.origin).dot(ray.dir);
-                if t_world > 0.0 && best.is_none_or(|b| t_world < b) {
-                    best = Some(t_world);
-                }
+            let a = &self.vertices[tri[0] as usize];
+            let b = &self.vertices[tri[1] as usize];
+            let c = &self.vertices[tri[2] as usize];
+            let v0 = Vec3::from_array(a.pos);
+            let v1 = Vec3::from_array(b.pos);
+            let v2 = Vec3::from_array(c.pos);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let h = local_ray.dir.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-7 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let s = local_ray.origin - v0;
+            let u = inv_det * s.dot(h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = inv_det * local_ray.dir.dot(q);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t_local = inv_det * e2.dot(q);
+            if t_local <= 1e-5 {
+                continue;
+            }
+            let hit_world = model.transform_point3(local_ray.origin + local_ray.dir * t_local);
+            let t_world = (hit_world - ray.origin).dot(ray.dir);
+            if t_world > 0.0 && best.is_none_or(|(bt, _)| t_world < bt) {
+                let w = 1.0 - u - v;
+                let uv = [
+                    w * a.uv[0] + u * b.uv[0] + v * c.uv[0],
+                    w * a.uv[1] + u * b.uv[1] + v * c.uv[1],
+                ];
+                best = Some((t_world, uv));
             }
         }
         best

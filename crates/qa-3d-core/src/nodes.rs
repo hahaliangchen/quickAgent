@@ -677,6 +677,21 @@ pub fn paint_texture_dab(
     strength: f32,
     resolution: Option<u32>,
 ) -> Result<u32> {
+    let active_id = scene
+        .selected_id
+        .context("请先选中一个网格对象再进行纹理绘制")?;
+    paint_texture_dab_on_node(scene, active_id, uv, radius, color, strength, resolution)
+}
+
+pub fn paint_texture_dab_on_node(
+    scene: &mut Scene3D,
+    target_id: u64,
+    uv: [f32; 2],
+    radius: f32,
+    color: [f32; 4],
+    strength: f32,
+    resolution: Option<u32>,
+) -> Result<u32> {
     ensure!(
         uv[0].is_finite()
             && uv[1].is_finite()
@@ -692,14 +707,11 @@ pub fn paint_texture_dab(
         strength.is_finite() && (0.01..=1.0).contains(&strength),
         "笔刷强度需在 0.01..=1.0 之间"
     );
-    let active_id = scene
-        .selected_id
-        .context("请先选中一个网格对象再进行纹理绘制")?;
     let active_idx = scene
         .nodes
         .iter()
-        .position(|n| n.id == active_id)
-        .context("选中对象不存在")?;
+        .position(|n| n.id == target_id)
+        .context("目标对象不存在")?;
     ensure!(!scene.nodes[active_idx].is_group, "组合容器不能直接进行纹理绘制");
 
     // Ensure the active node owns a dedicated writable texture slot (never mutate a texture shared by another node).
@@ -828,6 +840,8 @@ impl Scene3D {
                 node.model.curve = None;
                 node.model.primitive = None;
                 node.model.bevel_edges.clear();
+                node.modifiers
+                    .retain(|m| !matches!(m.modifier, Modifier::Bevel { .. }));
                 node.mesh = base_mesh.clone();
                 node.source_mesh = None;
                 node.set_modifiers(node.modifiers.clone())?;

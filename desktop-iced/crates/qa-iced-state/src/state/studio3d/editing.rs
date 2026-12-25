@@ -55,6 +55,17 @@ impl Studio3DState {
         scene
     }
 
+    /// Unified WYSIWYG evaluated scene for desktop PNG, offline path tracing, AI capture, and mesh exports.
+    /// Applies current timeline frame, skeletal skinning, and rigid-body preview without mutating rest state,
+    /// while stripping interactive viewport overlays (gizmo, grid, selection highlight).
+    pub fn render_scene(&self) -> qa_3d_core::Scene3D {
+        let mut scene = self.viewport_scene();
+        scene.show_gizmo = false;
+        scene.show_grid = false;
+        scene.select_one(None);
+        scene
+    }
+
     fn selection_changed(&mut self, object_changed: bool) {
         let old = self.clean_stamp();
         self.clear_transients();
@@ -82,6 +93,7 @@ impl Studio3DState {
         self.modifier_input = None;
         self.repair_preview = None;
         self.physics_preview = None;
+        self.pending_export_bake = None;
     }
 
     pub fn commit_number(

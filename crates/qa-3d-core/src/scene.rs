@@ -940,20 +940,26 @@ impl Scene3D {
     }
 
     pub fn pick_node(&self, nx: f32, ny: f32, aspect: f32) -> Option<u64> {
+        self.pick_surface_uv(nx, ny, aspect).map(|(id, _)| id)
+    }
+
+    /// Pick the nearest visible mesh surface under normalized viewport `(nx, ny)` and return `(node_id, [u, v])`.
+    pub fn pick_surface_uv(&self, nx: f32, ny: f32, aspect: f32) -> Option<(u64, [f32; 2])> {
         let ray = self.camera.screen_ray(nx, ny, aspect);
-        let mut best: Option<(f32, u64)> = None;
+        let mut best: Option<(f32, u64, [f32; 2])> = None;
         for node in self.visible_meshes() {
             if !node.selectable {
                 continue;
             }
             let model = node.transform.matrix();
-            if let Some(t) = node.mesh.intersect_ray_world(&ray, model) {
-                if best.is_none_or(|(bt, _)| t < bt) {
-                    best = Some((t, node.id));
+            if let Some((t, uv)) = node.mesh.intersect_ray_world_uv(&ray, model) {
+                if best.is_none_or(|(bt, _, _)| t < bt) {
+                    let wrapped = [uv[0].rem_euclid(1.0), uv[1].rem_euclid(1.0)];
+                    best = Some((t, node.id, wrapped));
                 }
             }
         }
-        best.map(|(_, id)| id)
+        best.map(|(_, id, uv)| (id, uv))
     }
 
     pub fn total_stats(&self) -> (usize, usize, usize) {

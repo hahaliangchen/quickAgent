@@ -71,7 +71,10 @@ impl Snapshot {
         })
     }
 
-    pub(super) fn render(mut self) -> Result<(Value, Vec<u8>)> {
+    pub(super) fn render_with_cancel(
+        mut self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Value, Vec<u8>)> {
         let multi = self.options.mode == Mode::Multiview;
         let (w, h) = match (self.options.width, self.options.height) {
             (Some(rw), Some(rh)) => {
@@ -134,7 +137,7 @@ impl Snapshot {
                     samples,
                     background,
                 },
-                None,
+                cancel,
             )?;
             total_prepare_ms += report.prepare_ms;
             total_render_ms += report.render_ms;
@@ -185,6 +188,10 @@ impl Snapshot {
             }),
             png,
         ))
+    }
+
+    pub(super) fn render(self) -> Result<(Value, Vec<u8>)> {
+        self.render_with_cancel(None)
     }
 }
 

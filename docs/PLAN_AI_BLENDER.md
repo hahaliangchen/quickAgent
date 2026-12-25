@@ -1,8 +1,8 @@
-# AI Blender｜第二阶段验收与后三轮开发计划
+# AI Blender｜五轮核心建设（已收口）与桌面产品化计划
 
-**接手位置：G2 待验收。先验证，后开发。** 下一位 AI 先用当前源码复现一套可编辑的办公桌，验证「AI 建模 → 人工接管 → AI 局部修改 → 保存重开 → 导出」。先记录失败，再修复；没有通过 G2，不要开始下一轮功能开发。
+**当前进度：第 2–5 轮（G2-A / G2-B / G2-C / G3 / G4 / G5）核心建模、渲染、节点资产、动画物理与 AI 接管底座已全部实测收口（`c0bc6a0`）。当前转入「P0 可靠性收口 + P1 桌面交互产品化」阶段**（统一视口/导出求值、桌面导出保护与真实任务取消、3D 表面纹理手绘、专业可拖动播放时间轴、可视化资产浏览器、交互式节点编辑器）。
 
-本文是建模工厂的执行计划。早期按五轮排期，后来把几何建模提前到了第二阶段。下文按已交付内容重新归并：**第 3 轮把建模做扎实，第 4 轮做写实画面，第 5 轮做离线出图与高级创作**。这是建议的实施顺序，不是已完成清单。[原 3D 引擎路线图](studio-3d-engine-roadmap.md)的 M1–M5 还涉及游戏运行态，编号不一一对应，不据此启动 Play Mode。
+本文记录建模工厂的执行计划与全过程交接日志。第 3 轮把建模做扎实，第 4 轮做写实画面，第 5 轮做离线出图与高级创作；[原 3D 引擎路线图](studio-3d-engine-roadmap.md)的 M1–M5 还涉及游戏运行态，编号不一一对应，不据此启动 Play Mode。
 
 ## 1. 先弄清楚当前版本
 
@@ -325,4 +325,28 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
   - (1) 刚体碰撞求解器采用轴对齐包围盒 AABB 冲量近似，尚未引入凸包/多边形旋转接触流形与角动量扭矩反馈；(2) 骨骼权重当前按线段反距自动绑定（未提供交互式权重刷笔）；(3) 本轮验证均在 Linux x86_64 离屏 WGPU + 实时 MCP 完成，Windows / macOS 三端与真实桌面交互窗口尚未实测。
 结论与依据 / 下一位 AI 第一条动作：
   - 结论：第 5 轮全部三批次（5.1 离线成片、5.2 节点与本地资产库、5.3 动画骨骼物理）及 G5 120 帧短片综合验收全部通过；AI Blender 路线图第 2–5 轮已完整闭环，可提交推送远程。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / P0 可靠性收口 + P1 桌面交互产品化验收
+源码改动（全层补齐）：
+  - P0 可靠性收口：
+    1) 统一场景求值：Studio3DState::render_scene() 基于 viewport_scene() 求值当前时间轴帧、骨骼 LBS 变形与物理预览，并剥离 gizmo/网格/选中态；桌面 ExportPng、桌面 RenderOffline（同步放宽至最高 4K 3840×2160）、AI OfflineJob 与桌面 GLB/OBJ 导出全部切齐 render_scene()，实现所见即所得。
+    2) 桌面导出烘焙保护：ExportGlb / ExportObj 先调用 export_node_warnings()，含程序化节点或共享实例时在顶部弹出非阻塞琥珀色确认条（pending_export_bake / ConfirmExportBake / CancelExportBake），经用户确认后执行 export_geometry_checked(true)。
+    3) AI 真实任务取消：src/server/builtin_plugins/studio3d/mod.rs 将 Reply::Capture 升级为携带 Arc<AtomicBool> 与 CancelOnDrop RAII 守卫，capture_viewport / render_offline / render_sequence 任一请求被中止时立即置位协作取消标志（新增中止取消单测验证）。
+    4) 同步更新 PLAN_AI_BLENDER.md 顶部过时状态说明。
+  - P1 桌面交互产品化：
+    1) P1-1 真实 3D 表面纹理画笔：qa-3d-core 新增 MeshData::intersect_ray_world_uv（Möller–Trumbore 重心 UV 插值）、Scene3D::pick_surface_uv 与 paint_texture_dab_on_node；视口工具栏新增「3D 画笔」(ViewportTool::TexturePaint)，支持左键按下拖拽直接在 3D 模型表面连续手绘（整笔拖拽合并为 1 步撤销），右侧检查器提供 8 色笔刷、半径与强度调节。
+    2) P1-2 专业可拖动播放动画时间轴：desktop-iced/crates/qa-iced-office/src/office/studio3d/timeline.rs 升级为多轨 Canvas 时间轴（刻度尺、可拖动红色播放头、物体/相机/灯光三色关键帧菱形与区间条、线性/缓入缓出/阶跃插值切换、增删关键帧），并在 main.rs 接入真实 fps 定时播放订阅（ToggleTimelinePlay / TimelineTick / ScrubFrame）。
+    3) P1-3 可视化本地资产浏览器：新增 asset_browser.rs 与左侧「场景大纲 | 资产库」双标签页，展示 .studio3d-assets/ 真实 PNG 缩略图、许可证、面数、依赖与健康度审计，支持桌面一键存整场/存选中、以共享实例或独立副本插入及重载共享实例。
+    4) P1-4 交互式节点图编辑器：新增 node_editor.rs（可开关分屏面板，含可拖拽节点卡片、输入/输出插槽、三次贝塞尔连线与左右拓扑自动排布）及右侧实时参数与连线编辑区，覆盖材质节点（噪声/棋盘/混合/BSDF）与几何节点（基元/阵列/圆周阵列/细分/输出），所有编辑走共享 Edit 命令并受循环引用检测与撤销保护。
+    5) 修复对含旧 box-only Bevel 修改器的默认立方体绑定几何节点图时因面数变化被旧倒角拦截的问题（apply_geometry_graph 自动剥离不兼容的旧立方体倒角）。
+验证结果 / 证据图：
+  - qa-3d-core: 78 passed；qa-3d-renderer: 16 passed；codex-workspace-mcp studio3d_native_tools: 2 passed（含中止离线渲染触发协作取消单测）；qa-iced-state (studio3d): 31 passed；qa-iced-office: 9 passed；quickagent-iced (studio3d + p0 + p1): 12 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 实时无窗口 WGPU 桌面交互验收（scratch/verify_p0_p1.py）全部通过，3 张 1440×900 实景截图已逐张目视核验：
+    - scratch/p0p1-evidence/p1_timeline_and_asset_browser.png（多轨关键帧菱形时间轴 + 左侧缩略图资产浏览器）
+    - scratch/p0p1-evidence/p1_node_editor_and_bake_guard.png（交互式贝塞尔连线节点编辑器 + 顶部 GLB 烘焙确认条）
+    - scratch/p0p1-evidence/p1_3d_surface_paint_ui.png（3D 画笔直接拖拽在立方体表面手绘纹理）
+结论与依据：
+  - 结论：评审提出的 P0 全部缺陷与 P1 四大桌面产品化能力已全部落地、单测回归通过并经无窗口 WGPU 实景截图核验；可提交推送。
 ```

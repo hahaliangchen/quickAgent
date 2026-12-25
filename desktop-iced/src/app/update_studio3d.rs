@@ -3,6 +3,7 @@
 mod assets;
 mod capture;
 mod offline;
+mod p1_handlers;
 mod project;
 mod sequence;
 use quickagent_bridge::studio3d::{
@@ -25,6 +26,71 @@ const OFFSCREEN_W: u32 = 960;
 const OFFSCREEN_H: u32 = 540;
 
 impl QuickAgentApp {
+    fn execute_desktop_mesh_export(
+        &mut self,
+        format: crate::state::ExportMeshFormat,
+        confirm_bake: bool,
+    ) -> Task<Message> {
+        let dir = self.state.effective_download_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let evaluated = self.state.studio3d.render_scene();
+        match format {
+            crate::state::ExportMeshFormat::Glb => {
+                let fallback = if self.state.studio3d.active_preset == "default_cube" {
+                    "quickagent-cube"
+                } else {
+                    "quickagent-workstation-3d"
+                };
+                let slug = self.studio3d_export_stem(fallback);
+                let out = dir.join(format!("{slug}.glb"));
+                match evaluated
+                    .export_geometry_checked(confirm_bake)
+                    .and_then(|(s, _)| export_scene_glb(&s, &out))
+                {
+                    Ok(saved) => {
+                        let msg = if confirm_bake {
+                            format!("已确认烘焙并导出 GLB 模型：{saved}")
+                        } else {
+                            format!("已导出 GLB 模型：{saved}")
+                        };
+                        self.state.studio3d.notice = Some(msg.clone());
+                        self.state.studio3d.error = None;
+                        self.notify_toast_with_dir(msg, dir)
+                    }
+                    Err(err) => {
+                        let msg = format!("导出 GLB 失败：{err:#}");
+                        self.state.studio3d.error = Some(msg.clone());
+                        self.notify_toast(msg, true)
+                    }
+                }
+            }
+            crate::state::ExportMeshFormat::Obj => {
+                let slug = self.studio3d_export_stem("quickagent-scene-3d");
+                let out = dir.join(format!("{slug}.obj"));
+                match evaluated
+                    .export_geometry_checked(confirm_bake)
+                    .and_then(|(s, _)| export_scene_obj_mtl(&s, &out))
+                {
+                    Ok((obj_p, _)) => {
+                        let msg = if confirm_bake {
+                            format!("已确认烘焙并导出 OBJ/MTL：{obj_p}")
+                        } else {
+                            format!("已导出 OBJ/MTL：{obj_p}")
+                        };
+                        self.state.studio3d.notice = Some(msg.clone());
+                        self.state.studio3d.error = None;
+                        self.notify_toast_with_dir(msg, dir)
+                    }
+                    Err(err) => {
+                        let msg = format!("导出 OBJ 失败：{err:#}");
+                        self.state.studio3d.error = Some(msg.clone());
+                        self.notify_toast(msg, true)
+                    }
+                }
+            }
+        }
+    }
+
     fn studio3d_export_stem(&self, fallback: &str) -> String {
         self.state
             .studio3d
@@ -376,11 +442,15 @@ impl QuickAgentApp {
                     let st = &mut self.state.studio3d;
                     if name == CAPTURE {
                         let snapshot = capture::Snapshot::new(st, args)?;
-                        return Ok(Reply::Capture(Box::new(move || snapshot.render())));
+                        return Ok(Reply::Capture(Box::new(move |cancel| {
+                            snapshot.render_with_cancel(Some(cancel.as_ref()))
+                        })));
                     }
                     if name == RENDER_OFFLINE {
                         let job = offline::OfflineJob::new(st, args)?;
-                        return Ok(Reply::Capture(Box::new(move || job.render())));
+                        return Ok(Reply::Capture(Box::new(move |cancel| {
+                            job.render_with_cancel(Some(cancel.as_ref()))
+                        })));
                     }
                     if name == ASSET_LIBRARY {
                         let revision = st.edit_revision;
@@ -390,7 +460,9 @@ impl QuickAgentApp {
                     }
                     if name == RENDER_SEQUENCE {
                         let job = sequence::SequenceJob::new(st, args)?;
-                        return Ok(Reply::Capture(Box::new(move || job.render())));
+                        return Ok(Reply::Capture(Box::new(move |cancel| {
+                            job.render_with_cancel(Some(cancel.as_ref()))
+                        })));
                     }
                     if name == SIMULATE_PHYSICS {
                         let result = sequence::handle_simulate_physics(st, args)?;
@@ -528,47 +600,42 @@ impl QuickAgentApp {
                 }
             }
             Studio3DMessage::ExportGlb => {
-                let dir = self.state.effective_download_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let fallback = if self.state.studio3d.active_preset == "default_cube" {
-                    "quickagent-cube"
-                } else {
-                    "quickagent-workstation-3d"
-                };
-                let slug = self.studio3d_export_stem(fallback);
-                let out = dir.join(format!("{slug}.glb"));
-                match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_glb(&s, &out)) {
-                    Ok(saved) => {
-                        let msg = format!("已导出 GLB 模型：{saved}");
-                        self.state.studio3d.notice = Some(msg.clone());
-                        self.state.studio3d.error = None;
-                        task = self.notify_toast_with_dir(msg, dir);
-                    }
-                    Err(err) => {
-                        let msg = format!("导出 GLB 失败：{err:#}");
-                        self.state.studio3d.error = Some(msg.clone());
-                        task = self.notify_toast(msg, true);
-                    }
+                let warnings = self.state.studio3d.scene.export_node_warnings();
+                if !warnings.is_empty() {
+                    self.state.studio3d.pending_export_bake =
+                        Some((crate::state::ExportMeshFormat::Glb, warnings.clone()));
+                    self.state.studio3d.notice = Some(format!(
+                        "检测到 {} 项程序化节点/共享实例，请在顶部确认栏点击「确认烘焙并导出」",
+                        warnings.len()
+                    ));
+                    self.state.studio3d.error = None;
+                    return Task::none();
                 }
+                task = self.execute_desktop_mesh_export(crate::state::ExportMeshFormat::Glb, false);
             }
             Studio3DMessage::ExportObj => {
-                let dir = self.state.effective_download_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let slug = self.studio3d_export_stem("quickagent-scene-3d");
-                let out = dir.join(format!("{slug}.obj"));
-                match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_obj_mtl(&s, &out)) {
-                    Ok((obj_p, _)) => {
-                        let msg = format!("已导出 OBJ/MTL：{obj_p}");
-                        self.state.studio3d.notice = Some(msg.clone());
-                        self.state.studio3d.error = None;
-                        task = self.notify_toast_with_dir(msg, dir);
-                    }
-                    Err(err) => {
-                        let msg = format!("导出 OBJ 失败：{err:#}");
-                        self.state.studio3d.error = Some(msg.clone());
-                        task = self.notify_toast(msg, true);
-                    }
+                let warnings = self.state.studio3d.scene.export_node_warnings();
+                if !warnings.is_empty() {
+                    self.state.studio3d.pending_export_bake =
+                        Some((crate::state::ExportMeshFormat::Obj, warnings.clone()));
+                    self.state.studio3d.notice = Some(format!(
+                        "检测到 {} 项程序化节点/共享实例，请在顶部确认栏点击「确认烘焙并导出」",
+                        warnings.len()
+                    ));
+                    self.state.studio3d.error = None;
+                    return Task::none();
                 }
+                task = self.execute_desktop_mesh_export(crate::state::ExportMeshFormat::Obj, false);
+            }
+            Studio3DMessage::ConfirmExportBake => {
+                if let Some((fmt, _)) = self.state.studio3d.pending_export_bake.take() {
+                    task = self.execute_desktop_mesh_export(fmt, true);
+                }
+            }
+            Studio3DMessage::CancelExportBake => {
+                self.state.studio3d.pending_export_bake = None;
+                self.state.studio3d.notice = Some("已取消烘焙导出".into());
+                return Task::none();
             }
             Studio3DMessage::ViewportAspect(aspect) => {
                 self.state.studio3d.viewport_aspect = aspect;
@@ -646,14 +713,11 @@ impl QuickAgentApp {
                 if self.state.studio3d.offline_rendering {
                     return Task::none();
                 }
-                let mut scene = self.state.studio3d.scene.clone();
-                scene.show_gizmo = false;
-                scene.show_grid = false;
-                scene.select_one(None);
+                let scene = self.state.studio3d.render_scene();
                 let dir = self.state.effective_download_dir();
                 let opts = qa_3d_core::PathTraceOptions {
-                    width: self.state.studio3d.export_width.min(1920),
-                    height: self.state.studio3d.export_height.min(1080),
+                    width: self.state.studio3d.export_width.clamp(64, 3840),
+                    height: self.state.studio3d.export_height.clamp(64, 2160),
                     samples: self.state.studio3d.offline_samples,
                     max_bounces: self.state.studio3d.offline_bounces,
                     seed: 42,
@@ -752,10 +816,7 @@ impl QuickAgentApp {
                 if self.state.studio3d.exporting_png {
                     return Task::none();
                 }
-                let mut scene = self.state.studio3d.scene.clone();
-                scene.show_gizmo = false;
-                scene.show_grid = false;
-                scene.select_one(None);
+                let scene = self.state.studio3d.render_scene();
                 let dir = self.state.effective_download_dir();
                 let opts = ExportRenderOptions {
                     width: self.state.studio3d.export_width,
@@ -892,6 +953,11 @@ impl QuickAgentApp {
                     self.state.studio3d.error = Some(format!("拉取建模工厂场景失败：{err}"));
                 }
             },
+            other => {
+                if let Some(p1_task) = self.handle_p1_studio3d(other) {
+                    return p1_task;
+                }
+            }
         }
 
         self.refresh_studio3d_offscreen_if_needed();
@@ -1104,5 +1170,79 @@ mod tests {
         assert_eq!(app.studio3d_export_stem("quickagent-cube"), "quickagent-cube");
         app.state.studio3d.project.path = Some(std::path::PathBuf::from("C:/work/办公桌:v2.q3d"));
         assert_eq!(app.studio3d_export_stem("quickagent-cube"), "办公桌_v2");
+    }
+
+    #[test]
+    fn studio3d_p0_render_scene_matches_animated_frame_and_desktop_export_guards_procedural_nodes() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let node_id = app.state.studio3d.scene.nodes[0].id;
+        let rest_t = app.state.studio3d.scene.nodes[0].transform;
+        let mut end_t = rest_t;
+        end_t.position[2] += 0.40;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::SetKeyframe {
+            frame: 1,
+            interpolation: Some(qa_3d_core::Interpolation::Linear),
+            target: "node".into(),
+            transform: Some(rest_t),
+            camera: None,
+            lighting: None,
+        })));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::SetKeyframe {
+            frame: 120,
+            interpolation: Some(qa_3d_core::Interpolation::Linear),
+            target: "node".into(),
+            transform: Some(end_t),
+            camera: None,
+            lighting: None,
+        })));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::SetFrame { frame: 60 })));
+
+        // Unified render_scene() evaluates frame 60 (~+0.20m) and strips gizmo/grid/selection
+        let evaluated = app.state.studio3d.render_scene();
+        let z60 = evaluated.nodes.iter().find(|n| n.id == node_id).unwrap().transform.position[2];
+        assert!((z60 - (rest_t.position[2] + 0.20)).abs() < 0.01, "expected evaluated f60 Z, got {z60}");
+        assert!(!evaluated.show_gizmo && !evaluated.show_grid && evaluated.selected_id.is_none());
+        // Rest pose stays completely untouched!
+        assert_eq!(app.state.studio3d.scene.nodes[0].transform.position[2], rest_t.position[2]);
+
+        // Attach a procedural material graph -> desktop ExportGlb must pause for bake confirmation
+        let graph = qa_3d_core::MaterialGraph {
+            nodes: vec![
+                qa_3d_core::MaterialNode {
+                    id: 1,
+                    kind: qa_3d_core::MaterialNodeKind::Checker {
+                        scale: 4.0,
+                        color_a: [0.2, 0.3, 0.5],
+                        color_b: [0.9, 0.9, 0.9],
+                    },
+                },
+                qa_3d_core::MaterialNode {
+                    id: 2,
+                    kind: qa_3d_core::MaterialNodeKind::BsdfOutput {
+                        base_color_node: Some(1),
+                        base_color: [1.0; 3],
+                        metallic: 0.0,
+                        roughness: 0.5,
+                        transmission: 0.0,
+                        ior: 1.5,
+                        sheen: 0.0,
+                    },
+                },
+            ],
+        };
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::SetMaterialGraph {
+            name: "p0_test_mat".into(),
+            graph,
+            resolution: Some(64),
+        })));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ExportGlb));
+        assert!(
+            app.state.studio3d.pending_export_bake.is_some(),
+            "desktop ExportGlb must ask for bake confirmation when procedural nodes exist"
+        );
+        let _ = app.update(Message::Studio3D(Studio3DMessage::CancelExportBake));
+        assert!(app.state.studio3d.pending_export_bake.is_none());
     }
 }

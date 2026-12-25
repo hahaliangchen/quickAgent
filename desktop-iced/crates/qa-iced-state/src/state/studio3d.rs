@@ -8,6 +8,12 @@ use qa_3d_core::{Axis, Channel, Edit, Transform3D, Camera3D, Scene3D, ShadingMod
 
 const MAX_HISTORY: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportMeshFormat {
+    Glb,
+    Obj,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportTool {
     #[default]
@@ -15,6 +21,21 @@ pub enum ViewportTool {
     Pan,
     Zoom,
     BoxSelect,
+    TexturePaint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeftSidebarTab {
+    #[default]
+    Outliner,
+    Assets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeEditorTab {
+    #[default]
+    Material,
+    Geometry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -90,6 +111,28 @@ pub struct Studio3DState {
     pub offline_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Non-destructive deterministic rigid-body preview snapshot; NEVER overwrites rest pose in `scene`.
     pub physics_preview: Option<qa_3d_core::PhysicsSnapshot>,
+    /// Pending desktop GLB/OBJ export confirmation when procedural nodes or shared assets require baking.
+    pub pending_export_bake: Option<(ExportMeshFormat, Vec<String>)>,
+    /// P1-1: Real 3D surface texture painting brush settings.
+    pub paint_color: [f32; 4],
+    pub paint_radius: f32,
+    pub paint_strength: f32,
+    pub painting_stroke: bool,
+    /// P1-2: Interactive animation timeline playback & keyframe defaults.
+    pub timeline_playing: bool,
+    pub timeline_loop: bool,
+    pub timeline_interp: qa_3d_core::Interpolation,
+    /// P1-3: Visual local asset library browser state.
+    pub left_tab: LeftSidebarTab,
+    pub asset_entries: Vec<qa_3d_core::AssetEntry>,
+    pub asset_diagnostics: Option<qa_3d_core::AssetDiagnostics>,
+    pub asset_thumbs: std::collections::HashMap<String, iced::widget::image::Handle>,
+    pub asset_save_name: String,
+    /// P1-4: Interactive visual Node Graph editor state.
+    pub node_editor_open: bool,
+    pub node_editor_tab: NodeEditorTab,
+    pub node_editor_selected_id: Option<u32>,
+    pub node_editor_positions: std::collections::BTreeMap<u32, [f32; 2]>,
     pub action_seq: u64,
     pub action_polling: bool,
 }
@@ -144,6 +187,23 @@ impl Default for Studio3DState {
             offline_exr: true,
             offline_cancel: None,
             physics_preview: None,
+            pending_export_bake: None,
+            paint_color: [0.90, 0.28, 0.14, 1.0],
+            paint_radius: 0.06,
+            paint_strength: 0.90,
+            painting_stroke: false,
+            timeline_playing: false,
+            timeline_loop: true,
+            timeline_interp: qa_3d_core::Interpolation::EaseInOut,
+            left_tab: LeftSidebarTab::Outliner,
+            asset_entries: Vec::new(),
+            asset_diagnostics: None,
+            asset_thumbs: std::collections::HashMap::new(),
+            asset_save_name: String::new(),
+            node_editor_open: false,
+            node_editor_tab: NodeEditorTab::Material,
+            node_editor_selected_id: None,
+            node_editor_positions: std::collections::BTreeMap::new(),
             action_seq: 0,
             action_polling: false,
         };
@@ -442,6 +502,8 @@ pub enum Studio3DMessage {
     ImportAssetPath(Option<String>),
     ExportGlb,
     ExportObj,
+    ConfirmExportBake,
+    CancelExportBake,
     ExportPng,
     CancelExportPng,
     SetExportResolution(u32, u32),
@@ -455,6 +517,35 @@ pub enum Studio3DMessage {
     OfflineRenderFinished(String, Result<std::path::PathBuf, String>),
     SimulatePhysicsPreview(u32),
     ResetPhysicsPreview,
+    /// P1-1: Real 3D surface texture painting messages
+    PaintSurfaceAt { norm_x: f32, norm_y: f32, aspect: f32, begin_stroke: bool },
+    EndPaintStroke,
+    SetPaintColor([f32; 4]),
+    SetPaintRadius(f32),
+    SetPaintStrength(f32),
+    /// P1-2: Interactive timeline playback & scrubbing messages
+    ToggleTimelinePlay,
+    TimelineTick,
+    ScrubFrame(u32),
+    SetTimelineInterp(qa_3d_core::Interpolation),
+    DeleteKeyframeAtCurrent(String),
+    /// P1-3: Visual local asset browser messages
+    SetLeftTab(LeftSidebarTab),
+    RefreshAssetBrowser,
+    AssetBrowserLoaded(Result<(Vec<qa_3d_core::AssetEntry>, qa_3d_core::AssetDiagnostics, Vec<(String, Vec<u8>)>), String>),
+    AssetSaveNameChanged(String),
+    SaveCurrentToAssetLibrary { selection_only: bool },
+    InstantiateLibraryAsset { id: String, shared: bool },
+    ReloadLibraryAsset(String),
+    /// P1-4: Interactive Node Graph editor messages
+    ToggleNodeEditor,
+    SetNodeEditorTab(NodeEditorTab),
+    SelectGraphNode(Option<u32>),
+    MoveGraphNode(u32, [f32; 2]),
+    AddGraphNode(String),
+    RemoveGraphNode(u32),
+    WireGraphNode { target_id: u32, slot: String, source_id: Option<u32> },
+    AdjustGraphParam { node_id: u32, param: String, delta: f32 },
     ViewportAspect(f32),
     Capture { multi: bool, selection_only: bool },
     PngFinished(String, Result<std::path::PathBuf, String>),

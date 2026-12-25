@@ -32,7 +32,7 @@ pub use pathtracer::{PathTraceOptions, PathTraceOutput, render_pathtrace};
 pub mod nodes;
 pub use nodes::{
     GeometryGraph, GeometryNode, GeometryNodeKind, MaterialGraph, MaterialNode, MaterialNodeKind,
-    paint_texture_dab,
+    paint_texture_dab, paint_texture_dab_on_node,
 };
 pub mod assets;
 pub use assets::{AssetDiagnostics, AssetEntry, AssetLibrary, AssetLink, validate_asset_id};

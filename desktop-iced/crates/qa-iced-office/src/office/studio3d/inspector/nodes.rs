@@ -1,13 +1,14 @@
-//! Batch 5.2 Inspector card: Procedural Material/Geometry Nodes, Texture Painting,
-//! Asset Library Instance link status, and Unsupported-Export Bake Warning.
+//! P1-1 & P1-4 Inspector card: Real 3D Surface Texture Brush Controls,
+//! Procedural Material/Geometry Nodes Entry, Asset Instance status, and Export Bake Warning.
 
 use super::{
-    Message, Palette, Studio3DState, edit, flat_surface, mini_btn, mono_font, rgba, section_title,
-    ui_font,
+    Message, Palette, Studio3DMessage, Studio3DState, edit, flat_surface, mini_btn, mono_font,
+    rgba, section_title, ui_font,
 };
-use iced::widget::{column, container, row, text};
-use iced::{Color, Element, Length};
-use qa_3d_core::{Edit, MaterialGraph, MaterialNode, MaterialNodeKind, SceneNode};
+use crate::state::{NodeEditorTab, ViewportTool};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Border, Color, Element, Length};
+use qa_3d_core::{Edit, SceneNode};
 
 pub(super) fn card<'a>(
     st: &'a Studio3DState,
@@ -16,6 +17,7 @@ pub(super) fn card<'a>(
 ) -> Element<'a, Message> {
     let ink2 = rgba(p.ink_2);
     let ink3 = rgba(p.ink_3);
+    let act = |m| Message::Studio3D(m);
 
     let mg_label = node
         .material_graph
@@ -33,34 +35,104 @@ pub(super) fn card<'a>(
         None => "资产来源：场景内建".into(),
     };
 
-    let sample_noise = MaterialGraph {
-        nodes: vec![
-            MaterialNode {
-                id: 1,
-                kind: MaterialNodeKind::Noise {
-                    scale: 6.0,
-                    detail: 4,
-                    color_a: [0.22, 0.34, 0.48],
-                    color_b: [0.84, 0.72, 0.56],
-                },
-            },
-            MaterialNode {
-                id: 2,
-                kind: MaterialNodeKind::BsdfOutput {
-                    base_color_node: Some(1),
-                    base_color: [0.76, 0.78, 0.80],
-                    metallic: 0.05,
-                    roughness: 0.42,
-                    transmission: 0.0,
-                    ior: 1.5,
-                    sheen: 0.15,
-                },
-            },
-        ],
-    };
+    // 3D Surface Texture Brush swatches
+    let brush_swatches: &[[f32; 4]] = &[
+        [0.90, 0.24, 0.14, 1.0],
+        [0.95, 0.72, 0.16, 1.0],
+        [0.18, 0.62, 0.36, 1.0],
+        [0.16, 0.44, 0.82, 1.0],
+        [0.62, 0.26, 0.76, 1.0],
+        [0.95, 0.94, 0.91, 1.0],
+        [0.15, 0.17, 0.20, 1.0],
+        [0.76, 0.56, 0.36, 1.0],
+    ];
+    let mut swatches = row![].spacing(5).align_y(Alignment::Center);
+    for &c in brush_swatches {
+        let col = Color::from_rgb(c[0], c[1], c[2]);
+        let selected = (st.paint_color[0] - c[0]).abs() < 0.02
+            && (st.paint_color[1] - c[1]).abs() < 0.02
+            && (st.paint_color[2] - c[2]).abs() < 0.02;
+        swatches = swatches.push(
+            button(space().width(Length::Fixed(18.0)).height(Length::Fixed(18.0)))
+                .padding(0)
+                .style(move |_, _| button::Style {
+                    background: Some(col.into()),
+                    border: Border {
+                        color: if selected {
+                            Color::from_rgb8(15, 23, 42)
+                        } else {
+                            Color::from_rgba(0.0, 0.0, 0.0, 0.18)
+                        },
+                        width: if selected { 2.0 } else { 1.0 },
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(act(Studio3DMessage::SetPaintColor(c))),
+        );
+    }
+
+    let paint_active = st.tool == ViewportTool::TexturePaint;
 
     let mut body = column![
-        section_title("节点图 / 纹理绘制 / 资产", p),
+        section_title("3D 表面纹理画笔 · 自由绘制", p),
+        row![
+            mini_btn(
+                if paint_active { "退出 3D 画笔" } else { "启用 3D 表面画笔" },
+                paint_active,
+                p,
+                act(Studio3DMessage::SetTool(if paint_active {
+                    ViewportTool::Orbit
+                } else {
+                    ViewportTool::TexturePaint
+                })),
+            ),
+        ]
+        .spacing(4),
+        swatches,
+        row![
+            text(format!("笔刷半径 {:.3}", st.paint_radius))
+                .size(10.3)
+                .font(mono_font())
+                .color(ink2),
+            space::horizontal(),
+            mini_btn(
+                "−",
+                false,
+                p,
+                act(Studio3DMessage::SetPaintRadius((st.paint_radius - 0.015).clamp(0.01, 0.35))),
+            ),
+            mini_btn(
+                "+",
+                false,
+                p,
+                act(Studio3DMessage::SetPaintRadius((st.paint_radius + 0.015).clamp(0.01, 0.35))),
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+        row![
+            text(format!("笔刷强度 {:.0}%", st.paint_strength * 100.0))
+                .size(10.3)
+                .font(mono_font())
+                .color(ink2),
+            space::horizontal(),
+            mini_btn(
+                "−",
+                false,
+                p,
+                act(Studio3DMessage::SetPaintStrength((st.paint_strength - 0.15).clamp(0.1, 1.0))),
+            ),
+            mini_btn(
+                "+",
+                false,
+                p,
+                act(Studio3DMessage::SetPaintStrength((st.paint_strength + 0.15).clamp(0.1, 1.0))),
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+        section_title("节点图 / 资产来源", p),
         text(mg_label).size(10.3).font(mono_font()).color(ink2),
         text(gg_label).size(10.3).font(mono_font()).color(ink2),
         text(asset_label)
@@ -70,26 +142,16 @@ pub(super) fn card<'a>(
             .color(ink3),
         row![
             mini_btn(
-                "噪声材质节点",
-                node.material_graph.is_some(),
+                "编辑材质节点",
+                st.node_editor_open && st.node_editor_tab == NodeEditorTab::Material,
                 p,
-                edit(Edit::SetMaterialGraph {
-                    name: "procedural_noise".into(),
-                    graph: sample_noise,
-                    resolution: Some(128),
-                }),
+                act(Studio3DMessage::SetNodeEditorTab(NodeEditorTab::Material)),
             ),
             mini_btn(
-                "绘笔点绘",
-                false,
+                "编辑几何节点",
+                st.node_editor_open && st.node_editor_tab == NodeEditorTab::Geometry,
                 p,
-                edit(Edit::PaintTexture {
-                    uv: [0.5, 0.5],
-                    radius: 0.12,
-                    color: [0.92, 0.32, 0.14, 1.0],
-                    strength: 0.85,
-                    resolution: Some(256),
-                }),
+                act(Studio3DMessage::SetNodeEditorTab(NodeEditorTab::Geometry)),
             ),
         ]
         .spacing(4),
@@ -121,7 +183,7 @@ pub(super) fn card<'a>(
     if !warnings.is_empty() {
         body = body.push(
             text(format!(
-                "提示：{} 项程序化节点/共享实例导出 GLB/OBJ 需确认烘焙",
+                "提示：{} 项程序化节点/共享实例导出 GLB/OBJ 将请求确认烘焙",
                 warnings.len()
             ))
             .size(10.0)
