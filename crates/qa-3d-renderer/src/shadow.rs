@@ -7,7 +7,7 @@ use qa_3d_core::{Aabb3, LightKind, Scene3D};
 pub(super) fn projection(
     scene: &Scene3D, resolution: u32, sample: Sample,
 ) -> Option<(Mat4, [f32; 4])> {
-    let (slot, toward) = scene.lights.iter().take(4).enumerate().find_map(|(i, l)| {
+    let (slot, toward) = scene.lights.iter().take(8).enumerate().find_map(|(i, l)| {
         if l.kind != LightKind::Directional || !l.cast_shadows || l.intensity <= 0.0 {
             return None;
         }
@@ -22,7 +22,7 @@ pub(super) fn projection(
     for node in scene.visible_meshes().filter(|n| !n.mesh.indices.is_empty()) {
         let bounds = node.mesh.aabb.transformed(view * node.transform.matrix());
         receivers.merge(&bounds);
-        if node.cast_shadow {
+        if node.cast_shadow && node.material.transmission <= 0.55 {
             casters.merge(&bounds);
         }
     }

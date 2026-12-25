@@ -289,6 +289,15 @@ pub(super) fn view_top_menu_overlay<'a>(
                     p,
                     Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())),
                 ),
+                menu_item(
+                    "新建空白场景",
+                    "清空",
+                    false,
+                    p,
+                    edit(Edit::NewScene {
+                        title: Some("空白 3D 场景".into()),
+                    }),
+                ),
                 menu_divider(p),
                 menu_item(
                     "导入外部模型…",

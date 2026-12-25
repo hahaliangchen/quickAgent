@@ -64,6 +64,14 @@ pub enum Modifier {
         #[serde(default = "default_radial_angle")]
         angle_deg: f32,
     },
+    Bend {
+        axis: Axis,
+        angle_deg: f32,
+    },
+    Taper {
+        axis: Axis,
+        factor: f32,
+    },
 }
 
 fn default_radial_angle() -> f32 {
@@ -95,6 +103,8 @@ impl Modifier {
             Self::Mirror { .. } => "镜像",
             Self::Array { .. } => "阵列",
             Self::RadialArray { .. } => "圆周阵列",
+            Self::Bend { .. } => "弯曲形变",
+            Self::Taper { .. } => "锥化形变",
         }
     }
 
@@ -151,6 +161,14 @@ impl Modifier {
                     && (1.0..=360.0).contains(&angle_deg.abs()),
                 "圆周阵列数量需为 2–64，角度 1°–360°"
             ),
+            Self::Bend { angle_deg, .. } => ensure!(
+                angle_deg.is_finite() && (-360.0..=360.0).contains(&angle_deg),
+                "弯曲角度需在 -360° 到 360° 之间"
+            ),
+            Self::Taper { factor, .. } => ensure!(
+                factor.is_finite() && (0.05..=4.0).contains(&factor),
+                "锥化比例需在 0.05 到 4.0 之间"
+            ),
         }
         Ok(())
     }
@@ -206,6 +224,8 @@ impl Modifier {
                 radius,
                 angle_deg,
             } => radial_copies(&mut mesh, axis, count, radius, angle_deg)?,
+            Self::Bend { axis, angle_deg } => bend_mesh(&mut mesh, axis, angle_deg),
+            Self::Taper { axis, factor } => taper_mesh(&mut mesh, axis, factor),
         }
         Ok(mesh)
     }
@@ -289,6 +309,64 @@ fn radial_copies(
     }
     mesh.recompute_aabb();
     Ok(())
+}
+
+fn bend_mesh(mesh: &mut MeshData, axis: Axis, angle_deg: f32) {
+    if angle_deg.abs() < 1e-4 || mesh.vertices.is_empty() {
+        return;
+    }
+    let a = axis as usize;
+    let b = match axis {
+        Axis::Y | Axis::X => Axis::Z as usize,
+        Axis::Z => Axis::Y as usize,
+    };
+    let min = mesh.aabb.min.to_array();
+    let max = mesh.aabb.max.to_array();
+    let span = max[a] - min[a];
+    if span < 1e-5 {
+        return;
+    }
+    let center = mesh.aabb.center().to_array();
+    let theta = angle_deg.to_radians();
+    let r = span / theta;
+    for v in &mut mesh.vertices {
+        let u = v.pos[a] - center[a];
+        let w = v.pos[b] - center[b];
+        let ang = u / r;
+        let (sn, cs) = ang.sin_cos();
+        let rad = r - w;
+        v.pos[a] = center[a] + rad * sn;
+        v.pos[b] = center[b] + (r - rad * cs);
+    }
+    surface::normals(mesh, 1.0, false);
+    mesh.recompute_aabb();
+}
+
+fn taper_mesh(mesh: &mut MeshData, axis: Axis, factor: f32) {
+    if (factor - 1.0).abs() < 1e-5 || mesh.vertices.is_empty() {
+        return;
+    }
+    let a = axis as usize;
+    let (o1, o2) = match axis {
+        Axis::X => (1usize, 2usize),
+        Axis::Y => (0usize, 2usize),
+        Axis::Z => (0usize, 1usize),
+    };
+    let min_a = mesh.aabb.min.to_array()[a];
+    let max_a = mesh.aabb.max.to_array()[a];
+    let span = max_a - min_a;
+    if span < 1e-5 {
+        return;
+    }
+    let center = mesh.aabb.center().to_array();
+    for v in &mut mesh.vertices {
+        let t = ((v.pos[a] - min_a) / span).clamp(0.0, 1.0);
+        let s = 1.0 + (factor - 1.0) * t;
+        v.pos[o1] = center[o1] + (v.pos[o1] - center[o1]) * s;
+        v.pos[o2] = center[o2] + (v.pos[o2] - center[o2]) * s;
+    }
+    surface::normals(mesh, 1.0, false);
+    mesh.recompute_aabb();
 }
 
 fn budget(vertices: usize, faces: usize) -> Result<()> {

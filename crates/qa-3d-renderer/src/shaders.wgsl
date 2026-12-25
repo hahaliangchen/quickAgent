@@ -9,8 +9,8 @@ struct FrameUniforms {
     sky_top: vec4<f32>,         // .xyz = sky top, .w = ambient_intensity
     sky_horizon: vec4<f32>,     // .xyz = sky horizon, .w = light_count
     render_flags: vec4<f32>,    // .x = target_is_srgb, .y = inv_w, .z = inv_h
-    light_pos_dir: array<vec4<f32>, 4>,
-    light_color_int: array<vec4<f32>, 4>,
+    light_pos_dir: array<vec4<f32>, 8>,
+    light_color_int: array<vec4<f32>, 8>,
     shadow_params: vec4<f32>, // light index + 1 (0 = disabled), texel size, depth span, texel / span
     inv_vp: mat4x4<f32>,
     env: vec4<f32>, // cos, sin, last mip (negative if absent), bounce strength
@@ -383,6 +383,65 @@ fn eval_procedural_surface(
         out.sheen = 0.28;
         return out;
     }
+    if tex_id == 10u {
+        // Plaster: architectural limewash / micro-cement wall with soft trowel clouding & mineral grain
+        let p = vec2<f32>(world_pos.x + world_pos.z * 0.73, world_pos.y) * max(uv_scale, 0.25);
+        let trowel = fbm(p * 2.4);
+        let wash = fbm(p * 0.85 + vec2<f32>(7.3, 2.1));
+        let grit = filtered_noise(p * 24.0);
+        let shade = mix(0.92, 1.06, wash * 0.50 + trowel * 0.35 + grit * 0.15);
+        out.albedo_srgb = clamp(base_col * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.height = trowel * 0.60 + grit * 0.40;
+        out.bump_strength = 0.004;
+        out.roughness_delta = (0.5 - trowel) * 0.10;
+        return out;
+    }
+    if tex_id == 11u {
+        // Marble: honed travertine / veined architectural marble with smooth polished variation
+        let p = vec2<f32>(world_pos.x + world_pos.z * 0.65, world_pos.y * 1.15) * 2.8 * max(uv_scale, 0.25);
+        let warp = fbm(p * 1.4) * 3.2;
+        let phase = p.x * 2.1 + warp;
+        let vein = pow(abs(sin(phase)), 0.32);
+        let cloud = fbm(p * 3.1 + vec2<f32>(5.2, 1.7));
+        let shade = mix(0.78, 1.05, vein * 0.68 + cloud * 0.32);
+        out.albedo_srgb = clamp(base_col * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.height = vein * 0.65 + cloud * 0.35;
+        out.bump_strength = 0.003;
+        out.roughness_delta = (1.0 - vein) * 0.12;
+        return out;
+    }
+    if tex_id == 12u {
+        // Leather: fine full-grain pebbled leather with subtle specular pore sheen
+        let p = uv * 28.0;
+        let cell = fbm(p);
+        let pebble = filtered_noise(p * 2.7);
+        let crease = filtered_noise(p * 0.45 + vec2<f32>(3.4, 9.1));
+        let shade = mix(0.89, 1.08, cell * 0.45 + pebble * 0.40 + crease * 0.15);
+        out.albedo_srgb = clamp(base_col * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.height = cell * 0.55 + pebble * 0.45;
+        out.bump_strength = 0.007;
+        out.roughness_delta = (0.5 - pebble) * 0.14;
+        out.sheen = 0.18;
+        return out;
+    }
+    if tex_id == 13u {
+        // LinenWeave: tight woven Scandinavian linen / upholstery textile with warp-weft threads (no polka holes)
+        let p = uv * 36.0;
+        let footprint = max(length(dpdx(p)), length(dpdy(p)));
+        let fade = 1.0 - smoothstep(0.30, 0.95, footprint);
+        let warp = 0.5 + 0.5 * sin(p.x * 6.28318);
+        let weft = 0.5 + 0.5 * sin(p.y * 6.28318);
+        let slub = filtered_noise(vec2<f32>(p.x * 0.15, p.y * 0.85));
+        let weave = mix(0.5, warp * 0.44 + weft * 0.44 + slub * 0.12, fade);
+        let broad = fbm(uv * 3.5);
+        let shade = mix(0.88, 1.09, weave * 0.72 + broad * 0.28);
+        out.albedo_srgb = clamp(base_col * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.height = weave * 0.75 + broad * 0.25;
+        out.bump_strength = 0.006 * fade;
+        out.roughness_delta = 0.04;
+        out.sheen = 0.36;
+        return out;
+    }
     return out;
 }
 
@@ -694,13 +753,13 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     let ax = select(max(rough_a * aniso_aspect, 0.004), max(rough_a / aniso_aspect, 0.004), aniso >= 0.0);
     let ay = select(max(rough_a / aniso_aspect, 0.004), max(rough_a * aniso_aspect, 0.004), aniso >= 0.0);
 
-    let light_count = min(u32(frame.sky_horizon.w + 0.5), 4u);
+    let light_count = min(u32(frame.sky_horizon.w + 0.5), 8u);
     var lo = vec3<f32>(0.0);
 
     let panel_count = select(0u, 1u, frame.panel_center.w > 0.0);
     for (var i = 0u; i < light_count + panel_count; i++) {
         let is_panel = i == light_count;
-        let slot = min(i, 3u);
+        let slot = min(i, 7u);
         let l_pd = select(frame.light_pos_dir[slot], vec4<f32>(frame.panel_center.xyz, 1.0), is_panel);
         let l_ci = select(frame.light_color_int[slot], vec4<f32>(frame.panel_emission.rgb, 1.0), is_panel);
         var l_dir = l_pd.xyz / max(length(l_pd.xyz), 1e-6);

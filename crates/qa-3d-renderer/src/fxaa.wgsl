@@ -323,7 +323,37 @@ fn reconstruct(in: FxaaOut) -> vec3<f32> {
     let peak = max(max(linear.r, linear.g), linear.b);
     let lit = linear / max(1.0 - 6.0 * peak, 0.001) + bounce(uv);
     let refl = screen_reflection(uv, lit);
-    return apply_dof(uv, refl);
+    let bloomed = soft_emissive_bloom(uv, refl);
+    return apply_dof(uv, bloomed);
+}
+
+fn soft_emissive_bloom(uv: vec2<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+    if params.photo.w < 0.5 {
+        return base_rgb;
+    }
+    let dims = vec2<f32>(textureDimensions(positions));
+    let step = vec2<f32>(params.inv_output_w, params.inv_output_h);
+    var glow = vec3<f32>(0.0);
+    var taps = array<vec2<f32>, 8>(
+        vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
+        vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
+        vec2<f32>( 2.2,  2.2), vec2<f32>(-2.2,  2.2),
+        vec2<f32>( 2.2, -2.2), vec2<f32>(-2.2, -2.2),
+    );
+    for (var i = 0; i < 8; i++) {
+        let suv = clamp(uv + taps[i] * step * 2.2, vec2<f32>(0.001), vec2<f32>(0.999));
+        let sxy = clamp(vec2<i32>(suv * dims), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+        if textureLoad(positions, sxy, 0).w <= 0.001 {
+            continue;
+        }
+        let s = unpack_light(textureSampleLevel(resolved_tex, resolved_sampler, suv, 0.0).rgb);
+        let peak = max(s.r, max(s.g, s.b));
+        if peak > 2.2 {
+            let excess = min((peak - 2.2) / max(peak, 0.001), 0.85);
+            glow += min(s * excess, vec3<f32>(3.0));
+        }
+    }
+    return base_rgb + glow * 0.045;
 }
 
 fn display(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {

@@ -266,6 +266,7 @@ mod tests {
             },
             Edit::Add {
                 kind: qa_3d_core::PrimitiveKind::Cube,
+                position: None,
             },
             Edit::Polygonize {},
             Edit::AddModifier {

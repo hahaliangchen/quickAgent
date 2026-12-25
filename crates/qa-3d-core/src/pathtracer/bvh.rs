@@ -46,6 +46,7 @@ pub(super) struct TraceScene {
     tri_indices: Vec<u32>,
     nodes: Vec<BvhNode>,
     pub materials: Vec<PbrMaterial>,
+    pub cast_shadows: Vec<bool>,
     pub textures: Vec<TextureImage>,
 }
 
@@ -53,6 +54,7 @@ impl TraceScene {
     pub fn build(scene: &Scene3D) -> Self {
         let mut tris = Vec::new();
         let mut materials = Vec::new();
+        let mut cast_shadows = Vec::new();
         for row in scene.tree_rows() {
             let n = row.node;
             if !row.visible || n.is_group || n.mesh.indices.is_empty() {
@@ -60,6 +62,7 @@ impl TraceScene {
             }
             let mat_idx = materials.len() as u32;
             materials.push(n.material);
+            cast_shadows.push(n.cast_shadow);
             let m = n.transform.matrix();
             let nm = m.inverse().transpose();
             for tri in n.mesh.indices.chunks_exact(3) {
@@ -123,6 +126,7 @@ impl TraceScene {
             tri_indices,
             nodes,
             materials,
+            cast_shadows,
             textures: scene.textures.clone(),
         }
     }
@@ -210,6 +214,14 @@ impl TraceScene {
                 return trans;
             };
             let mat = &self.materials[hit.mat_idx as usize];
+            if !self.cast_shadows[hit.mat_idx as usize] {
+                remaining -= hit.t + 2e-4;
+                if remaining <= 1e-4 {
+                    return trans;
+                }
+                orig = hit.pos + dir * 2e-4;
+                continue;
+            }
             if mat.transmission <= 0.05 {
                 return 0.0;
             }
@@ -278,6 +290,43 @@ impl TraceScene {
                 let bands = 0.5 + 0.5 * (world_pos.y * 420.0).sin();
                 let speck = noise2(uv * 28.0);
                 base = (base * (0.88 + 0.14 * bands + 0.08 * (speck - 0.5))).clamp(Vec3::ZERO, Vec3::ONE);
+            }
+            ProceduralTex::Plaster => {
+                let p = Vec2::new(world_pos.x + world_pos.z * 0.73, world_pos.y);
+                let trowel = fbm2(p * 2.4);
+                let fine = noise2(p * 22.0);
+                let shade = 0.93 + 0.12 * (trowel * 0.75 + fine * 0.25);
+                base = (base * shade).clamp(Vec3::ZERO, Vec3::ONE);
+                rough = (rough + (0.5 - trowel) * 0.09).clamp(0.15, 0.98);
+            }
+            ProceduralTex::Marble => {
+                let p = Vec2::new(world_pos.x + world_pos.z * 0.65, world_pos.y * 1.15) * 2.8;
+                let warp = fbm2(p * 1.4) * 3.2;
+                let vein = ((p.x * 2.1 + warp).sin().abs()).powf(0.32);
+                let cloud = fbm2(p * 3.1 + Vec2::new(5.2, 1.7));
+                let shade = 0.80 + 0.24 * (vein * 0.68 + cloud * 0.32);
+                base = (base * shade).clamp(Vec3::ZERO, Vec3::ONE);
+                rough = (rough + (1.0 - vein) * 0.12).clamp(0.06, 0.95);
+            }
+            ProceduralTex::Leather => {
+                let p = uv * 28.0;
+                let cell = fbm2(p);
+                let pebble = noise2(p * 2.7);
+                let shade = 0.90 + 0.18 * (cell * 0.55 + pebble * 0.45);
+                base = (base * shade).clamp(Vec3::ZERO, Vec3::ONE);
+                rough = (rough + (0.5 - pebble) * 0.14).clamp(0.18, 0.92);
+                sheen = sheen.max(0.18);
+            }
+            ProceduralTex::LinenWeave => {
+                let p = uv * 36.0;
+                let warp = (p.x * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let weft = (p.y * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let slub = noise2(Vec2::new(p.x * 0.15, p.y * 0.85));
+                let thread = warp * 0.45 + weft * 0.45 + slub * 0.10;
+                let shade = 0.88 + 0.22 * thread;
+                base = (base * shade).clamp(Vec3::ZERO, Vec3::ONE);
+                rough = (rough + 0.05).clamp(0.45, 0.98);
+                sheen = sheen.max(0.34);
             }
             _ => {}
         }

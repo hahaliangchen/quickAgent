@@ -451,8 +451,16 @@ impl QuickAgentApp {
                     Edit::Undo {} => Some("已撤销上一步操作".into()),
                     Edit::Redo {} => Some("已重做操作".into()),
                     Edit::Delete {} => Some("已删除选中对象（可撤销）".into()),
-                    Edit::Select { .. } | Edit::Add { .. } | Edit::Duplicate {} => {
+                    Edit::Select { .. }
+                    | Edit::SelectByName { .. }
+                    | Edit::Add { .. }
+                    | Edit::AddLathe { .. }
+                    | Edit::Duplicate {} => {
                         st.scene.selected_node().map(|n| format!("已选中「{}」", n.name))
+                    }
+                    Edit::NewScene { .. } => {
+                        st.active_preset = "custom".into();
+                        Some("已新建空白场景".into())
                     }
                     _ => None,
                 };
@@ -554,6 +562,33 @@ impl QuickAgentApp {
                 state.scene.environment = None;
                 state.scene.environment_yaw = 0.0;
                 state.notice = Some("已恢复默认环境光".into());
+            }
+            Studio3DMessage::PickImageTexture => {
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            pick_local_file_dialog_with_filter(
+                                "选择自定义贴图 / 壁纸 (.png / .jpg / .webp)",
+                                "Image Textures",
+                                &["png", "jpg", "jpeg", "webp"],
+                            )
+                            .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    |opt| Message::Studio3D(Studio3DMessage::ImageTexturePicked(opt)),
+                );
+            }
+            Studio3DMessage::ImageTexturePicked(opt) => {
+                if let Some(raw_path) = opt {
+                    let clean = strip_verbatim_prefix(raw_path.trim());
+                    return self.update_studio3d(Studio3DMessage::Edit(Edit::SetImageTexture {
+                        path: clean,
+                    }));
+                }
+                return Task::none();
             }
             Studio3DMessage::ImportAssetPick => {
                 return Task::perform(
@@ -1013,6 +1048,7 @@ mod tests {
         let before = app.state.studio3d.scene.nodes.len();
         let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
             kind: PrimitiveKind::Torus,
+            position: None,
         })));
         assert_eq!(app.state.studio3d.scene.nodes.len(), before + 1);
         let sel_id = app.state.studio3d.scene.selected_id.expect("new torus selected");
@@ -1099,6 +1135,7 @@ mod tests {
         let target_id = app.state.studio3d.scene.nodes[0].id;
         let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
             kind: PrimitiveKind::Cube,
+            position: None,
         })));
         let cutter_id = app.state.studio3d.scene.selected_id.unwrap();
         let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Select { id: target_id })));
@@ -1152,7 +1189,7 @@ mod tests {
                     simple: false,
                 },
             },
-            Edit::Add { kind: PrimitiveKind::Cylinder },
+            Edit::Add { kind: PrimitiveKind::Cylinder, position: None },
             Edit::SetVisible { id: cube_id + 1, visible: false },
         ])
         .unwrap();

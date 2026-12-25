@@ -1079,6 +1079,7 @@ mod tests {
         let commands = [
             Edit::Add {
                 kind: qa_3d_core::PrimitiveKind::Sphere,
+                position: None,
             },
             Edit::Translate {
                 delta: [0.25, 0.1, 0.0],

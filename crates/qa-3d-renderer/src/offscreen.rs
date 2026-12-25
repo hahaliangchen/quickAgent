@@ -879,4 +879,56 @@ mod tests {
         let converged = read(&mut r);
         assert_ne!(converged, interactive, "final converged sample should present accumulated history");
     }
+
+    #[test]
+    fn renders_new_materials_emissive_bloom_lathe_deformers_and_eight_lights() {
+        use qa_3d_core::{Axis, Edit, Light3D, LightKind, Modifier, PrimitiveKind, ProceduralTex, Scene3D};
+        let mut s = Scene3D::new("realism_upgrade_test");
+        let cmds = vec![
+            Edit::Add { kind: PrimitiveKind::Plane, position: Some([0.0, 0.0, 0.0]) },
+            Edit::SetTexture { texture: ProceduralTex::Plaster },
+            Edit::AddLathe { profile: None, segments: Some(32), position: Some([-0.4, 0.0, 0.0]) },
+            Edit::SetTexture { texture: ProceduralTex::Marble },
+            Edit::Add { kind: PrimitiveKind::Cube, position: Some([0.4, 0.35, 0.0]) },
+            Edit::AddModifier { modifier: Modifier::Subdivision { levels: 2 } },
+            Edit::AddModifier { modifier: Modifier::Bend { axis: Axis::Y, angle_deg: 30.0 } },
+            Edit::AddModifier { modifier: Modifier::Taper { axis: Axis::Y, factor: 0.7 } },
+            Edit::SetTexture { texture: ProceduralTex::LinenWeave },
+            Edit::Add { kind: PrimitiveKind::Sphere, position: Some([0.0, 0.8, -0.2]) },
+            Edit::SetTexture { texture: ProceduralTex::Leather },
+            Edit::UpdateMaterial {
+                uv_scale: None, uv_offset: None, uv_rotation_deg: None,
+                transmission: None, ior: None, anisotropy: None,
+                anisotropy_rotation_deg: None, sheen: Some(0.35), sheen_tint: None,
+                emissive: Some([4.0, 3.2, 1.8]),
+            },
+            Edit::AddLight {
+                light: Light3D {
+                    name: "暖点光1".into(),
+                    kind: LightKind::Point,
+                    position_or_dir: [0.0, 1.2, 0.4],
+                    color: [1.0, 0.85, 0.65],
+                    intensity: 3.0,
+                    cast_shadows: false,
+                },
+            },
+            Edit::AddLight {
+                light: Light3D {
+                    name: "冷补光2".into(),
+                    kind: LightKind::Point,
+                    position_or_dir: [-1.2, 1.0, 0.6],
+                    color: [0.75, 0.88, 1.0],
+                    intensity: 1.5,
+                    cast_shadows: false,
+                },
+            },
+        ];
+        for c in cmds {
+            c.apply_to_draft(&mut s, false).unwrap();
+        }
+        let rgba = render_scene_offscreen_rgba(&s, 256, 160).expect("WGPU render should succeed");
+        assert_eq!(rgba.len(), 256 * 160 * 4);
+        let bright = rgba.chunks_exact(4).filter(|p| p[0] > 235 && p[1] > 200).count();
+        assert!(bright > 20, "emissive orb + point lights should produce bright lit pixels");
+    }
 }

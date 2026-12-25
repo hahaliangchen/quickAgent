@@ -550,6 +550,8 @@ pub enum Studio3DMessage {
     PickEnvironment,
     EnvironmentLoaded(u64, Result<Option<std::sync::Arc<qa_3d_core::Environment>>, String>),
     ClearEnvironment,
+    PickImageTexture,
+    ImageTexturePicked(Option<String>),
     ImportAssetPick,
     ImportAssetPath(Option<String>),
     ExportGlb,

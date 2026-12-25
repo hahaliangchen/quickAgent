@@ -106,19 +106,19 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
                 CeramicPrimitive::Cube,
                 "立方体",
                 p,
-                edit(Edit::Add { kind: PrimitiveKind::Cube }),
+                edit(Edit::Add { kind: PrimitiveKind::Cube, position: None }),
             ),
             primitive_tile(
                 CeramicPrimitive::Sphere,
                 "球体",
                 p,
-                edit(Edit::Add { kind: PrimitiveKind::Sphere }),
+                edit(Edit::Add { kind: PrimitiveKind::Sphere, position: None }),
             ),
             primitive_tile(
                 CeramicPrimitive::Cylinder,
                 "圆柱",
                 p,
-                edit(Edit::Add { kind: PrimitiveKind::Cylinder }),
+                edit(Edit::Add { kind: PrimitiveKind::Cylinder, position: None }),
             ),
         ]
         .spacing(6)
@@ -128,19 +128,42 @@ fn view_outliner<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
                 CeramicPrimitive::Torus,
                 "圆环",
                 p,
-                edit(Edit::Add { kind: PrimitiveKind::Torus }),
+                edit(Edit::Add { kind: PrimitiveKind::Torus, position: None }),
             ),
             primitive_tile(
                 CeramicPrimitive::Plane,
                 "平面",
                 p,
-                edit(Edit::Add { kind: PrimitiveKind::Plane }),
+                edit(Edit::Add { kind: PrimitiveKind::Plane, position: None }),
             ),
             primitive_tile(
                 CeramicPrimitive::Curve,
                 "曲线",
                 p,
                 edit(Edit::AddCurve { curve: Default::default() }),
+            ),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+        row![
+            subtle_pill(
+                "+ 旋压器皿",
+                false,
+                p,
+                edit(Edit::AddLathe {
+                    profile: None,
+                    segments: None,
+                    position: None,
+                }),
+            ),
+            subtle_pill(
+                "+ 圆锥",
+                false,
+                p,
+                edit(Edit::Add {
+                    kind: PrimitiveKind::Cone,
+                    position: None,
+                }),
             ),
         ]
         .spacing(6)

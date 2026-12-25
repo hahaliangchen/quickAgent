@@ -191,6 +191,7 @@ mod tests {
             anisotropy_rotation_deg: Some(90.0),
             sheen: Some(0.6),
             sheen_tint: Some([0.9, 0.92, 1.0]),
+            emissive: None,
         }
         .apply_to_draft(&mut s, false)
         .unwrap();
@@ -201,6 +202,7 @@ mod tests {
         .unwrap();
         Edit::Add {
             kind: PrimitiveKind::Sphere,
+            position: None,
         }
         .apply_to_draft(&mut s, false)
         .unwrap();

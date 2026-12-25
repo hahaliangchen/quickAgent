@@ -100,6 +100,11 @@ pub enum Edit {
     Select {
         id: u64,
     },
+    SelectByName {
+        name: String,
+        #[serde(default)]
+        extend: bool,
+    },
     ToggleSelect {
         id: u64,
     },
@@ -161,6 +166,20 @@ pub enum Edit {
     Deselect {},
     Add {
         kind: PrimitiveKind,
+        #[serde(default)]
+        position: Option<[f32; 3]>,
+    },
+    AddLathe {
+        #[serde(default)]
+        profile: Option<Vec<[f32; 2]>>,
+        #[serde(default)]
+        segments: Option<u32>,
+        #[serde(default)]
+        position: Option<[f32; 3]>,
+    },
+    NewScene {
+        #[serde(default)]
+        title: Option<String>,
     },
     AddModifier {
         modifier: crate::Modifier,
@@ -186,6 +205,9 @@ pub enum Edit {
     SetVisible {
         id: u64,
         visible: bool,
+    },
+    SetCastShadow {
+        enabled: bool,
     },
     Translate {
         delta: [f32; 3],
@@ -228,7 +250,13 @@ pub enum Edit {
         sheen: Option<f32>,
         #[serde(default)]
         sheen_tint: Option<[f32; 3]>,
+        #[serde(default)]
+        emissive: Option<[f32; 3]>,
     },
+    SetImageTexture {
+        path: String,
+    },
+    ClearImageTexture {},
     UnwrapUv {
         mode: crate::UvProjection,
         #[serde(default = "default_uv_unwrap_scale")]
@@ -297,6 +325,16 @@ pub enum Edit {
         light: RectLight,
     },
     RemoveRectLight {},
+    AddLight {
+        light: crate::Light3D,
+    },
+    UpdateLight {
+        index: usize,
+        light: crate::Light3D,
+    },
+    RemoveLight {
+        index: usize,
+    },
     RepairMesh {
         repair: crate::RepairOp,
     },
@@ -478,6 +516,7 @@ impl Edit {
                 | Self::SelectElements { .. }
                 | Self::ExpandElements { .. }
                 | Self::Select { .. }
+                | Self::SelectByName { .. }
                 | Self::ToggleSelect { .. }
                 | Self::SelectAll {}
                 | Self::SelectBox { .. }
@@ -583,6 +622,30 @@ impl Edit {
                     scene.toggle_selection(id);
                 }
             }
+            Self::SelectByName { name, extend } => {
+                let target = name.trim();
+                ensure!(!target.is_empty(), "节点名称不能为空");
+                let id = scene
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == target)
+                    .or_else(|| {
+                        let lower = target.to_ascii_lowercase();
+                        scene
+                            .nodes
+                            .iter()
+                            .find(|n| n.name.to_ascii_lowercase() == lower)
+                    })
+                    .map(|n| n.id)
+                    .with_context(|| format!("找不到名为「{target}」的对象"))?;
+                if extend {
+                    if !scene.is_selected(id) {
+                        scene.toggle_selection(id);
+                    }
+                } else {
+                    scene.select_one(Some(id));
+                }
+            }
             Self::Align { axis, anchor } => scene.place(Some((axis, anchor)))?,
             Self::Ground {} => scene.place(None)?,
             Self::SnapGrid { step, axis } => scene.snap_grid(step, axis)?,
@@ -641,13 +704,57 @@ impl Edit {
                     (0..2).all(|i| (from[i].min(to[i])..=from[i].max(to[i])).contains(&p[i]))
                 });
             }
-            Self::Add { kind } => {
+            Self::Add { kind, position } => {
                 scene.add_primitive(kind);
-                if workstation {
+                if let Some(pos) = position {
+                    ensure!(
+                        pos.into_iter().all(|v| v.is_finite() && v.abs() <= 1e5),
+                        "position 坐标无效"
+                    );
+                    let transform = &mut selected(scene)?.transform;
+                    transform.position = pos;
+                    transform.scale = [1.0; 3];
+                } else if workstation {
                     let transform = &mut selected(scene)?.transform;
                     transform.position = [0.0, 0.92, -0.34];
                     transform.scale = [0.42; 3];
                 }
+            }
+            Self::AddLathe {
+                profile,
+                segments,
+                position,
+            } => {
+                if let Some(pos) = position {
+                    ensure!(
+                        pos.into_iter().all(|v| v.is_finite() && v.abs() <= 1e5),
+                        "position 坐标无效"
+                    );
+                }
+                let (prof, segs) = match profile {
+                    Some(p) => (p, segments.unwrap_or(36)),
+                    None => match crate::ParametricPrimitive::default_lathe_vase() {
+                        crate::ParametricPrimitive::Lathe {
+                            profile: p,
+                            segments: s,
+                        } => (p, segments.unwrap_or(s)),
+                        _ => unreachable!(),
+                    },
+                };
+                scene.add_lathe(prof, segs, position)?;
+            }
+            Self::NewScene { title } => {
+                let prev_rev = scene.revision;
+                let mut fresh = Scene3D::new(
+                    title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("空白 3D 场景"),
+                );
+                fresh.apply_lighting_preset(crate::LightingPreset::Daylight);
+                fresh.revision = prev_rev.wrapping_add(1);
+                *scene = fresh;
             }
             op @ (Self::AddModifier { .. }
             | Self::UpdateModifier { .. }
@@ -678,6 +785,16 @@ impl Edit {
                     node.visible = visible;
                     scene.bump_revision();
                 }
+            }
+            Self::SetCastShadow { enabled } => {
+                selected(scene)?;
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) {
+                        n.cast_shadow = enabled;
+                    }
+                }
+                scene.bump_revision();
             }
             Self::Translate { .. }
             | Self::Rotate { .. }
@@ -731,6 +848,7 @@ impl Edit {
                 anisotropy_rotation_deg,
                 sheen,
                 sheen_tint,
+                emissive,
             } => {
                 selected(scene)?;
                 if let Some(s) = uv_scale {
@@ -759,6 +877,12 @@ impl Edit {
                 }
                 if let Some(st) = sheen_tint {
                     ensure!(st.into_iter().all(|x| (0.0..=1.0).contains(&x)), "sheen_tint 需在 0..=1");
+                }
+                if let Some(em) = emissive {
+                    ensure!(
+                        em.into_iter().all(|x| x.is_finite() && (0.0..=50.0).contains(&x)),
+                        "emissive 需在 0..=50 之间"
+                    );
                 }
                 let targets = scene.selected_subtrees();
                 for n in &mut scene.nodes {
@@ -792,7 +916,35 @@ impl Edit {
                     if let Some(st) = sheen_tint {
                         n.material.sheen_tint = st;
                     }
+                    if let Some(em) = emissive {
+                        n.material.emissive = em;
+                    }
                 }
+            }
+            Self::SetImageTexture { path } => {
+                selected(scene)?;
+                let clean = path.trim();
+                ensure!(!clean.is_empty(), "贴图路径不能为空");
+                let slot = scene.load_image_texture_from_path(std::path::Path::new(clean))?;
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material.base_color_tex = Some(slot);
+                        n.material.tex = ProceduralTex::None;
+                        n.material.base_color = [1.0, 1.0, 1.0, n.material.base_color[3]];
+                    }
+                }
+                scene.bump_revision();
+            }
+            Self::ClearImageTexture {} => {
+                selected(scene)?;
+                let targets = scene.selected_subtrees();
+                for n in &mut scene.nodes {
+                    if targets.contains(&n.id) && !n.is_group {
+                        n.material.base_color_tex = None;
+                    }
+                }
+                scene.bump_revision();
             }
             Self::UnwrapUv { mode, scale } => {
                 let node = selected(scene)?;
@@ -935,6 +1087,24 @@ impl Edit {
                 scene.rect_light = Some(light);
             }
             Self::RemoveRectLight {} => scene.rect_light = None,
+            Self::AddLight { light } => {
+                ensure!(scene.lights.len() < 8, "场景最多支持 8 盏灯光");
+                validate_light(&light)?;
+                scene.lights.push(light);
+                scene.bump_revision();
+            }
+            Self::UpdateLight { index, light } => {
+                ensure!(index < scene.lights.len(), "灯光索引 {index} 不存在");
+                validate_light(&light)?;
+                scene.lights[index] = light;
+                scene.bump_revision();
+            }
+            Self::RemoveLight { index } => {
+                ensure!(index < scene.lights.len(), "灯光索引 {index} 不存在");
+                ensure!(scene.lights.len() > 1, "至少保留 1 盏主光源");
+                scene.lights.remove(index);
+                scene.bump_revision();
+            }
             Self::RepairMesh { repair } => {
                 let node = selected(scene)?;
                 crate::diagnostics::apply_repair(node, repair)?;
@@ -1183,4 +1353,28 @@ impl Edit {
         }
         Ok(())
     }
+}
+
+fn validate_light(light: &crate::Light3D) -> Result<()> {
+    let name = light.name.trim();
+    ensure!(
+        !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control),
+        "灯光名称需为 1–80 个可见字符"
+    );
+    ensure!(
+        light
+            .position_or_dir
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e5),
+        "灯光位置或方向无效"
+    );
+    ensure!(
+        light.color.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+        "灯光颜色需在 0..=1 之间"
+    );
+    ensure!(
+        light.intensity.is_finite() && (0.0..=50.0).contains(&light.intensity),
+        "灯光强度需在 0..=50 之间"
+    );
+    Ok(())
 }

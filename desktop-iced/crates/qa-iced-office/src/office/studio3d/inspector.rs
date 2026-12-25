@@ -395,6 +395,36 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
                     mini_btn("棋盘", cur_tex == ProceduralTex::Checkerboard, p, edit(Edit::SetTexture { texture: ProceduralTex::Checkerboard })),
                 ]
                 .spacing(4);
+                let tex_row_3 = row![
+                    mini_btn("微水泥", cur_tex == ProceduralTex::Plaster, p, edit(Edit::SetTexture { texture: ProceduralTex::Plaster })),
+                    mini_btn("大理石", cur_tex == ProceduralTex::Marble, p, edit(Edit::SetTexture { texture: ProceduralTex::Marble })),
+                    mini_btn("荔枝皮", cur_tex == ProceduralTex::Leather, p, edit(Edit::SetTexture { texture: ProceduralTex::Leather })),
+                    mini_btn("细亚麻", cur_tex == ProceduralTex::LinenWeave, p, edit(Edit::SetTexture { texture: ProceduralTex::LinenWeave })),
+                ]
+                .spacing(4);
+
+                let em = node.material.emissive;
+                let em_peak = em[0].max(em[1]).max(em[2]);
+                let base_tint = [
+                    node.material.base_color[0].max(0.25),
+                    node.material.base_color[1].max(0.25),
+                    node.material.base_color[2].max(0.25),
+                ];
+                let make_emissive = |level: f32| {
+                    let s = level.clamp(0.0, 20.0);
+                    Edit::UpdateMaterial {
+                        uv_scale: None,
+                        uv_offset: None,
+                        uv_rotation_deg: None,
+                        transmission: None,
+                        ior: None,
+                        anisotropy: None,
+                        anisotropy_rotation_deg: None,
+                        sheen: None,
+                        sheen_tint: None,
+                        emissive: Some([base_tint[0] * s, base_tint[1] * s, base_tint[2] * s]),
+                    }
+                };
 
                 let mat_card = container(
                     column![
@@ -423,9 +453,46 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
+                        row![
+                            text(format!("自发光 {em_peak:.1}")).size(10.8).font(mono_font()).color(ink2),
+                            space::horizontal(),
+                            mini_btn("关", em_peak <= 0.01, p, edit(make_emissive(0.0))),
+                            mini_btn("−", false, p, edit(make_emissive((em_peak - 0.8).max(0.0)))),
+                            mini_btn("+", false, p, edit(make_emissive((em_peak + 0.8).min(20.0)))),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                        row![
+                            mini_btn(
+                                if node.material.base_color_tex.is_some() {
+                                    "更换图片贴图…"
+                                } else {
+                                    "载入图片贴图…"
+                                },
+                                node.material.base_color_tex.is_some(),
+                                p,
+                                Message::Studio3D(Studio3DMessage::PickImageTexture),
+                            ),
+                            mini_btn(
+                                "清除贴图",
+                                false,
+                                p,
+                                edit(Edit::ClearImageTexture {}),
+                            ),
+                            mini_btn(
+                                if node.cast_shadow { "投影:开" } else { "投影:关" },
+                                node.cast_shadow,
+                                p,
+                                edit(Edit::SetCastShadow {
+                                    enabled: !node.cast_shadow,
+                                }),
+                            ),
+                        ]
+                        .spacing(4),
                         text("程序纹理").size(10.2).font(ui_font()).shaping(text::Shaping::Advanced).color(ink3),
                         tex_row_1,
                         tex_row_2,
+                        tex_row_3,
                     ]
                     .spacing(7),
                 )
@@ -577,9 +644,60 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
                     action(set(toggle)),
                 ));
             }
+            let mut local_lights = column![
+                row![
+                    section_title("场景光源 (最多 8 盏)", p),
+                    space::horizontal(),
+                    mini_btn(
+                        "+ 暖点光",
+                        false,
+                        p,
+                        edit(Edit::AddLight {
+                            light: qa_3d_core::Light3D {
+                                name: format!("室内暖光 #{}", scene.lights.len() + 1),
+                                kind: qa_3d_core::LightKind::Point,
+                                position_or_dir: [0.0, 1.5, -0.35],
+                                color: [1.0, 0.86, 0.68],
+                                intensity: 2.0,
+                                cast_shadows: false,
+                            },
+                        }),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5);
+            for (li, l) in scene.lights.iter().enumerate() {
+                let mut dec = l.clone();
+                dec.intensity = (dec.intensity - 0.4).clamp(0.0, 50.0);
+                let mut inc = l.clone();
+                inc.intensity = (inc.intensity + 0.4).clamp(0.0, 50.0);
+                let mut lrow = row![
+                    text(format!("{} {:.1}", l.name, l.intensity))
+                        .size(10.2)
+                        .font(ui_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink2),
+                    space::horizontal(),
+                    mini_btn("−", false, p, edit(Edit::UpdateLight { index: li, light: dec })),
+                    mini_btn("+", false, p, edit(Edit::UpdateLight { index: li, light: inc })),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center);
+                if scene.lights.len() > 1 && li > 0 {
+                    lrow = lrow.push(mini_btn("×", false, p, edit(Edit::RemoveLight { index: li })));
+                }
+                local_lights = local_lights.push(lrow);
+            }
             body = body
                 .push(photography::camera_export_card(st, p))
                 .push(light_card)
+                .push(
+                    container(local_lights)
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(move |_| paper_card(p, 11.0)),
+                )
                 .push(
                     container(env_col)
                         .padding(10)

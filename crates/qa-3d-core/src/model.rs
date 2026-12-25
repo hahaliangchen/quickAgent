@@ -53,9 +53,31 @@ pub enum ParametricPrimitive {
         depth: f32,
         uv_repeat: f32,
     },
+    Lathe {
+        profile: Vec<[f32; 2]>,
+        segments: u32,
+    },
 }
 
 impl ParametricPrimitive {
+    /// Sculpted Nordic ceramic amphora vase profile `(radius, y)` in meters (bottom to top).
+    pub fn default_lathe_vase() -> Self {
+        Self::Lathe {
+            profile: vec![
+                [0.002, 0.0],
+                [0.072, 0.0],
+                [0.088, 0.04],
+                [0.105, 0.11],
+                [0.096, 0.18],
+                [0.062, 0.24],
+                [0.044, 0.29],
+                [0.052, 0.33],
+                [0.046, 0.335],
+                [0.036, 0.28],
+            ],
+            segments: 40,
+        }
+    }
     pub fn from_kind(kind: crate::PrimitiveKind) -> Self {
         match kind {
             crate::PrimitiveKind::Cube => Self::Box {
@@ -98,40 +120,51 @@ impl ParametricPrimitive {
             ensure!(v.is_finite() && (0.001..=1000.0).contains(&v), "{name}需在 0.001 到 1000 m 之间");
             Ok(())
         };
-        match *self {
+        match self {
             Self::Box { width, height, depth } => {
-                dim(width, "宽度")?;
-                dim(height, "高度")?;
-                dim(depth, "深度")?;
+                dim(*width, "宽度")?;
+                dim(*height, "高度")?;
+                dim(*depth, "深度")?;
             }
             Self::Cylinder { radius_top, radius_bottom, height, segments } => {
-                dim(radius_top, "顶半径")?;
-                dim(radius_bottom, "底半径")?;
-                dim(height, "高度")?;
-                ensure!((3..=128).contains(&segments), "分段数需在 3 到 128 之间");
+                dim(*radius_top, "顶半径")?;
+                dim(*radius_bottom, "底半径")?;
+                dim(*height, "高度")?;
+                ensure!((3..=128).contains(segments), "分段数需在 3 到 128 之间");
             }
             Self::Sphere { radius, segments, rings } => {
-                dim(radius, "半径")?;
-                ensure!((6..=128).contains(&segments) && (4..=64).contains(&rings), "球体分段需在 6–128 × 4–64 之间");
+                dim(*radius, "半径")?;
+                ensure!((6..=128).contains(segments) && (4..=64).contains(rings), "球体分段需在 6–128 × 4–64 之间");
             }
             Self::Cone { radius, height, segments } => {
-                dim(radius, "半径")?;
-                dim(height, "高度")?;
-                ensure!((3..=128).contains(&segments), "分段数需在 3 到 128 之间");
+                dim(*radius, "半径")?;
+                dim(*height, "高度")?;
+                ensure!((3..=128).contains(segments), "分段数需在 3 到 128 之间");
             }
             Self::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
-                dim(major_radius, "主半径")?;
-                dim(minor_radius, "管半径")?;
-                ensure!(minor_radius < major_radius * 0.99, "圆环管半径必须小于主半径");
+                dim(*major_radius, "主半径")?;
+                dim(*minor_radius, "管半径")?;
+                ensure!(*minor_radius < *major_radius * 0.99, "圆环管半径必须小于主半径");
                 ensure!(
-                    (6..=128).contains(&major_segments) && (4..=64).contains(&minor_segments),
+                    (6..=128).contains(major_segments) && (4..=64).contains(minor_segments),
                     "圆环分段需在 6–128 × 4–64 之间"
                 );
             }
             Self::Plane { width, depth, uv_repeat } => {
-                dim(width, "宽度")?;
-                dim(depth, "深度")?;
-                ensure!(uv_repeat.is_finite() && (0.01..=1000.0).contains(&uv_repeat), "UV 重复次数无效");
+                dim(*width, "宽度")?;
+                dim(*depth, "深度")?;
+                ensure!(uv_repeat.is_finite() && (0.01..=1000.0).contains(uv_repeat), "UV 重复次数无效");
+            }
+            Self::Lathe { profile, segments } => {
+                ensure!((2..=128).contains(&profile.len()), "旋压轮廓点需在 2 到 128 个之间");
+                ensure!((6..=128).contains(segments), "旋压分段数需在 6 到 128 之间");
+                for &[r, y] in profile {
+                    ensure!(
+                        r.is_finite() && (0.0..=1000.0).contains(&r)
+                            && y.is_finite() && (-1000.0..=1000.0).contains(&y),
+                        "旋压轮廓坐标无效（半径需为 0..=1000 m）"
+                    );
+                }
             }
         }
         Ok(())
@@ -139,22 +172,26 @@ impl ParametricPrimitive {
 
     pub fn build_mesh(&self) -> Result<crate::MeshData> {
         self.validate()?;
-        Ok(match *self {
-            Self::Box { width, height, depth } => crate::mesh::box_mesh(width, height, depth),
+        Ok(match self {
+            Self::Box { width, height, depth } => crate::mesh::box_mesh(*width, *height, *depth),
             Self::Cylinder { radius_top, radius_bottom, height, segments } => {
-                crate::mesh::cylinder_mesh(radius_top, radius_bottom, height, segments)
+                crate::mesh::cylinder_mesh(*radius_top, *radius_bottom, *height, *segments)
             }
             Self::Sphere { radius, segments, rings } => {
-                crate::mesh::sphere_mesh(radius, segments, rings)
+                crate::mesh::sphere_mesh(*radius, *segments, *rings)
             }
             Self::Cone { radius, height, segments } => {
-                crate::mesh::cone_mesh(radius, height, segments)
+                crate::mesh::cone_mesh(*radius, *height, *segments)
             }
             Self::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
-                crate::mesh::torus_mesh(major_radius, minor_radius, major_segments, minor_segments)
+                crate::mesh::torus_mesh(*major_radius, *minor_radius, *major_segments, *minor_segments)
             }
             Self::Plane { width, depth, uv_repeat } => {
-                crate::mesh::plane_mesh(width, depth, uv_repeat)
+                crate::mesh::plane_mesh(*width, *depth, *uv_repeat)
+            }
+            Self::Lathe { profile, segments } => {
+                let pts: Vec<(f32, f32)> = profile.iter().map(|&[r, y]| (r, y)).collect();
+                crate::mesh::lathe_mesh(&pts, *segments)
             }
         })
     }
@@ -187,6 +224,8 @@ impl SceneNode {
                     Modifier::EdgeBevel { .. }
                         | Modifier::CatmullClark { .. }
                         | Modifier::RadialArray { .. }
+                        | Modifier::Bend { .. }
+                        | Modifier::Taper { .. }
                 )
             })
     }

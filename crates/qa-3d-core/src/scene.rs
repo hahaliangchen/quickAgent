@@ -57,6 +57,10 @@ pub enum ProceduralTex {
     BrushedMetal = 7,
     Checkerboard = 8,
     MeshFabric = 9,
+    Plaster = 10,
+    Marble = 11,
+    Leather = 12,
+    LinenWeave = 13,
 }
 
 impl Default for ProceduralTex {
@@ -66,7 +70,7 @@ impl Default for ProceduralTex {
 }
 
 impl ProceduralTex {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::None,
         Self::WoodOak,
         Self::OfficeCarpet,
@@ -77,6 +81,10 @@ impl ProceduralTex {
         Self::BrushedMetal,
         Self::Checkerboard,
         Self::MeshFabric,
+        Self::Plaster,
+        Self::Marble,
+        Self::Leather,
+        Self::LinenWeave,
     ];
 
     pub fn label(self) -> &'static str {
@@ -91,6 +99,10 @@ impl ProceduralTex {
             Self::BrushedMetal => "拉丝金属",
             Self::Checkerboard => "棋盘格",
             Self::MeshFabric => "透气网布",
+            Self::Plaster => "微水泥墙",
+            Self::Marble => "洞石大理石",
+            Self::Leather => "荔枝纹皮",
+            Self::LinenWeave => "细织亚麻",
         }
     }
 
@@ -889,6 +901,68 @@ impl Scene3D {
         }
         self.select_one(Some(id));
         id
+    }
+
+    /// Add a revolved lathe vessel from 2D `(radius, y)` profile points.
+    pub fn add_lathe(
+        &mut self,
+        profile: Vec<[f32; 2]>,
+        segments: u32,
+        position: Option<[f32; 3]>,
+    ) -> anyhow::Result<u64> {
+        let prim = crate::ParametricPrimitive::Lathe { profile, segments };
+        let mesh = prim.build_mesh()?;
+        let n = self.nodes.len() + 1;
+        let transform = match position {
+            Some([x, y, z]) => Transform3D::from_pos(x, y, z),
+            None => Transform3D::from_pos(0.0, 0.0, 0.0),
+        };
+        let id = self.add_node(
+            format!("旋压器皿 #{n}"),
+            "新建物体",
+            transform,
+            PbrMaterial::solid(0.90, 0.87, 0.82, 0.0, 0.42),
+            mesh,
+        );
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.model.primitive = Some(prim);
+        }
+        self.select_one(Some(id));
+        Ok(id)
+    }
+
+    /// Decode a local PNG/JPEG/WebP image into `self.textures` (clamped to 2048px max dim,
+    /// deduplicated against identical existing textures) and return its texture slot index.
+    pub fn load_image_texture_from_path(&mut self, path: &std::path::Path) -> anyhow::Result<u32> {
+        use anyhow::{Context, ensure};
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("无法读取贴图文件：{}", path.display()))?;
+        ensure!(meta.is_file(), "贴图路径不是常规文件");
+        ensure!(meta.len() <= 32 * 1024 * 1024, "贴图文件超过 32 MB 上限");
+        let img = image::open(path)
+            .with_context(|| format!("解码贴图失败（支持 PNG/JPEG/WebP）：{}", path.display()))?;
+        let max_dim = 2048u32;
+        let img = if img.width() > max_dim || img.height() > max_dim {
+            img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let bytes = rgba.into_raw();
+        if let Some(existing) = self.textures.iter().position(|t| {
+            t.width == width && t.height == height && t.rgba == bytes
+        }) {
+            return Ok(existing as u32);
+        }
+        ensure!(self.textures.len() < 128, "场景贴图数量已达上限（128 张）");
+        let slot = self.textures.len() as u32;
+        self.textures.push(TextureImage {
+            width,
+            height,
+            rgba: bytes,
+        });
+        Ok(slot)
     }
 
     /// Selection order is stable; the last item is the active inspector target.

@@ -223,6 +223,58 @@ fn sequence_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
     Ok(args)
 }
 
+fn edit_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
+    let Some(cmds) = args.get_mut("commands").and_then(|v| v.as_array_mut()) else {
+        return Ok(args);
+    };
+    let canon_root = std::fs::canonicalize(root)
+        .map(|p| crate::tools::file_edit::strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| root.to_path_buf());
+    for cmd in cmds {
+        if cmd.get("op").and_then(|v| v.as_str()) != Some("set_image_texture") {
+            continue;
+        }
+        let raw = cmd
+            .get("path")
+            .and_then(|v| v.as_str())
+            .context("set_image_texture 缺少 path")?
+            .trim();
+        let norm = raw.replace('\\', "/");
+        anyhow::ensure!(
+            !norm.is_empty()
+                && !norm.starts_with('/')
+                && !norm.contains(':')
+                && !norm.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                && !norm.chars().any(char::is_control),
+            "set_image_texture 仅允许工作区内的相对图片路径（禁止绝对路径或 ..）"
+        );
+        let lower = norm.to_ascii_lowercase();
+        anyhow::ensure!(
+            lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp"),
+            "贴图文件仅支持 .png / .jpg / .jpeg / .webp"
+        );
+        let candidate = root.join(&norm);
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("找不到贴图文件：{norm}"))?;
+        let clean = crate::tools::file_edit::strip_verbatim_prefix(&canon);
+        anyhow::ensure!(
+            clean.starts_with(&canon_root),
+            "贴图路径超出当前工作区范围：{norm}"
+        );
+        let clean_str = clean
+            .to_str()
+            .context("texture path is not Unicode")?
+            .to_owned();
+        if let Some(obj) = cmd.as_object_mut() {
+            obj.insert("path".to_owned(), serde_json::json!(clean_str));
+        }
+    }
+    Ok(args)
+}
+
 fn asset_library_args(root: &std::path::Path, mut args: Value) -> Result<Value> {
     let lib_dir = root.join(".studio3d-assets");
     let lib_str = lib_dir
@@ -332,6 +384,8 @@ pub(super) fn package() -> Result<Option<Package>> {
                 asset_library_args(workspace.root(), args)?
             } else if name == RENDER_SEQUENCE {
                 sequence_args(workspace.root(), args)?
+            } else if name == "studio3d__edit" {
+                edit_args(workspace.root(), args)?
             } else {
                 args
             };
@@ -607,5 +661,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(observed_cancel.load(Ordering::Acquire), "aborting in-flight render must trip cancel flag");
+    }
+
+    #[test]
+    fn studio3d_edit_image_texture_enforces_workspace_scope_cross_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("textures");
+        std::fs::create_dir_all(&sub).unwrap();
+        let png = sub.join("poster.png");
+        image::RgbaImage::new(4, 4).save(&png).unwrap();
+
+        for bad in [
+            "../escape.png",
+            r"..\escape.png",
+            r"C:\poster.png",
+            r"\\?\C:\poster.png",
+            "/etc/passwd.png",
+            "textures/poster.txt",
+            "missing.png",
+        ] {
+            let res = edit_args(
+                dir.path(),
+                json!({"expected_revision": 1, "commands": [{"op": "set_image_texture", "path": bad}]}),
+            );
+            assert!(res.is_err(), "should reject unsafe/invalid path: {bad}");
+        }
+
+        // Accepts both forward slash and Windows backslash relative workspace paths
+        for good in ["textures/poster.png", r"textures\poster.png"] {
+            let out = edit_args(
+                dir.path(),
+                json!({"expected_revision": 1, "commands": [{"op": "set_image_texture", "path": good}]}),
+            )
+            .unwrap();
+            let resolved = out["commands"][0]["path"].as_str().unwrap();
+            assert!(resolved.ends_with("poster.png"), "{resolved}");
+            assert!(!resolved.starts_with(r"\\?\"), "must strip Windows verbatim prefix: {resolved}");
+        }
     }
 }

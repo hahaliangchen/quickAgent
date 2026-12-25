@@ -32,8 +32,8 @@ struct FrameUniforms {
     sky_top: [f32; 4],
     sky_horizon: [f32; 4],
     render_flags: [f32; 4],
-    light_pos_dir: [[f32; 4]; 4],
-    light_color_int: [[f32; 4]; 4],
+    light_pos_dir: [[f32; 4]; 8],
+    light_color_int: [[f32; 4]; 8],
     shadow_params: [f32; 4],
     inv_vp: [[f32; 4]; 4],
     env: [f32; 4],
@@ -1436,7 +1436,7 @@ impl Studio3DPipeline {
             );
             let (uv_sin, uv_cos) = node.material.uv_rotation_deg.to_radians().sin_cos();
             let transparent = node.material.transmission > 0.01 || node.material.base_color[3] < 0.995;
-            let clear_glass = node.material.transmission > 0.70;
+            let clear_glass = node.material.transmission > 0.55;
             let world_center = model.transform_point3(node.mesh.aabb.center());
             let camera_dist_sq = world_center.distance_squared(eye);
             obj_uniforms.push(ObjectUniforms {
@@ -1541,14 +1541,14 @@ impl Studio3DPipeline {
             .unwrap_or((Mat4::IDENTITY, [0.0; 4]));
 
         self.shadow_enabled = shadow_params[0] != 0.0;
-        let mut light_pos_dir = [[0.0f32; 4]; 4];
-        let mut light_color_int = [[0.0f32; 4]; 4];
-        let light_count = scene.lights.len().min(4);
-        let primary = scene.lights.iter().take(4).position(|l| {
+        let mut light_pos_dir = [[0.0f32; 4]; 8];
+        let mut light_color_int = [[0.0f32; 4]; 8];
+        let light_count = scene.lights.len().min(8);
+        let primary = scene.lights.iter().take(8).position(|l| {
             l.kind == LightKind::Directional && l.intensity > 0.0 && l.cast_shadows
                 && Vec3::from_array(l.position_or_dir).try_normalize().is_some()
-        }).or_else(|| scene.lights.iter().take(4).position(|l| l.kind == LightKind::Directional));
-        for (i, l) in scene.lights.iter().take(4).enumerate() {
+        }).or_else(|| scene.lights.iter().take(8).position(|l| l.kind == LightKind::Directional));
+        for (i, l) in scene.lights.iter().take(8).enumerate() {
             let kind_f = match l.kind {
                 LightKind::Directional => 0.0,
                 LightKind::Point => 1.0,
@@ -1650,7 +1650,7 @@ impl Studio3DPipeline {
                 2.0_f32.powf(scene.exposure_ev.clamp(-6.0, 6.0)),
                 scene.tone_mapping.as_u32() as f32,
                 if scene.transparent_background { 1.0 } else { 0.0 },
-                0.0,
+                if scene.shading == ShadingMode::Rendered { 1.0 } else { 0.0 },
             ],
             dof: [scene.camera.focus_distance.max(0.05), dof_coc_scale, 14.0, 0.0],
         };

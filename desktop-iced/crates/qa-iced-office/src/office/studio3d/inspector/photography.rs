@@ -43,6 +43,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
             Edit::UpdateMaterial {
                 uv_scale: None,
@@ -54,6 +55,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
         ),
         step_row(
@@ -68,6 +70,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
             Edit::UpdateMaterial {
                 uv_scale: None,
@@ -79,6 +82,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
         ),
         step_row(
@@ -93,6 +97,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: Some((m.sheen - 0.15).clamp(0.0, 1.0)),
                 sheen_tint: None,
+                emissive: None,
             },
             Edit::UpdateMaterial {
                 uv_scale: None,
@@ -104,6 +109,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: Some((m.sheen + 0.15).clamp(0.0, 1.0)),
                 sheen_tint: None,
+                emissive: None,
             },
         ),
         step_row(
@@ -118,6 +124,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
             Edit::UpdateMaterial {
                 uv_scale: Some((m.uv_scale * 1.25).clamp(0.05, 100.0)),
@@ -129,6 +136,7 @@ pub(super) fn surface_card<'a>(
                 anisotropy_rotation_deg: None,
                 sheen: None,
                 sheen_tint: None,
+                emissive: None,
             },
         ),
         row![

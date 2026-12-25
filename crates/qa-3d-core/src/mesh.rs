@@ -327,7 +327,7 @@ pub fn lathe_mesh(profile: &[(f32, f32)], segs: u32) -> MeshData {
     if profile.len() < 2 {
         return box_mesh(0.2, 0.2, 0.2);
     }
-    let segs = segs.max(12);
+    let segs = segs.max(6);
     let n_pts = profile.len();
     // Compute 2D outward profile normals
     let mut p_norms = Vec::with_capacity(n_pts);

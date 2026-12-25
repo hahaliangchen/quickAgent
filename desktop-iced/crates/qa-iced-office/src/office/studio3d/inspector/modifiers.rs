@@ -175,6 +175,17 @@ pub(super) fn card<'a>(st: &Studio3DState, node: &SceneNode, p: Palette) -> Elem
                 angle_deg: 360.0
             })
         ]
+        .spacing(5),
+        row![
+            add(Bend {
+                axis: Axis::Y,
+                angle_deg: 25.0
+            }),
+            add(Taper {
+                axis: Axis::Y,
+                factor: 0.7
+            })
+        ]
         .spacing(5)
     ]
     .spacing(6);
@@ -433,6 +444,18 @@ pub(super) fn card<'a>(st: &Studio3DState, node: &SceneNode, p: Palette) -> Elem
                     count,
                     radius,
                     angle_deg,
+                })),
+            Bend { axis, angle_deg } => controls
+                .push(axes(axis, index, p, |axis| Bend { axis, angle_deg }))
+                .push(param(st, p, index, "弯曲角 (°)", angle_deg, 10., |angle_deg| Bend {
+                    axis,
+                    angle_deg,
+                })),
+            Taper { axis, factor } => controls
+                .push(axes(axis, index, p, |axis| Taper { axis, factor }))
+                .push(param(st, p, index, "锥化比", factor, 0.1, |factor| Taper {
+                    axis,
+                    factor,
                 })),
         };
         body = body.push(

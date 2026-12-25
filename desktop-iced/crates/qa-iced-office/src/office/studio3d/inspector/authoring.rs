@@ -98,8 +98,9 @@ fn primitive_params<'a>(
             Edit::UpdatePrimitive { primitive: next }
         })
     };
-    match *prim {
+    match prim {
         ParametricPrimitive::Box { width, height, depth } => {
+            let (width, height, depth) = (*width, *height, *depth);
             body = body
                 .push(param("宽 X (m)", width, 0.02, |pr, v| {
                     if let ParametricPrimitive::Box { width, .. } = pr { *width = v; }
@@ -112,6 +113,7 @@ fn primitive_params<'a>(
                 }));
         }
         ParametricPrimitive::Cylinder { radius_top, radius_bottom, height, segments } => {
+            let (radius_top, radius_bottom, height, segments) = (*radius_top, *radius_bottom, *height, *segments);
             body = body
                 .push(param("顶半径 m", radius_top, 0.01, |pr, v| {
                     if let ParametricPrimitive::Cylinder { radius_top, .. } = pr { *radius_top = v; }
@@ -127,6 +129,7 @@ fn primitive_params<'a>(
                 }));
         }
         ParametricPrimitive::Sphere { radius, segments, rings } => {
+            let (radius, segments, rings) = (*radius, *segments, *rings);
             body = body
                 .push(param("半径 (m)", radius, 0.02, |pr, v| {
                     if let ParametricPrimitive::Sphere { radius, .. } = pr { *radius = v; }
@@ -139,6 +142,7 @@ fn primitive_params<'a>(
                 }));
         }
         ParametricPrimitive::Cone { radius, height, segments } => {
+            let (radius, height, segments) = (*radius, *height, *segments);
             body = body
                 .push(param("底半径 m", radius, 0.02, |pr, v| {
                     if let ParametricPrimitive::Cone { radius, .. } = pr { *radius = v; }
@@ -151,6 +155,7 @@ fn primitive_params<'a>(
                 }));
         }
         ParametricPrimitive::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
+            let (major_radius, minor_radius, major_segments, minor_segments) = (*major_radius, *minor_radius, *major_segments, *minor_segments);
             body = body
                 .push(param("主半径 m", major_radius, 0.01, |pr, v| {
                     if let ParametricPrimitive::Torus { major_radius, .. } = pr { *major_radius = v; }
@@ -166,6 +171,7 @@ fn primitive_params<'a>(
                 }));
         }
         ParametricPrimitive::Plane { width, depth, uv_repeat } => {
+            let (width, depth, uv_repeat) = (*width, *depth, *uv_repeat);
             body = body
                 .push(param("宽 X (m)", width, 0.1, |pr, v| {
                     if let ParametricPrimitive::Plane { width, .. } = pr { *width = v; }
@@ -175,6 +181,16 @@ fn primitive_params<'a>(
                 }))
                 .push(param("UV 重复", uv_repeat, 0.5, |pr, v| {
                     if let ParametricPrimitive::Plane { uv_repeat, .. } = pr { *uv_repeat = v; }
+                }));
+        }
+        ParametricPrimitive::Lathe { profile, segments } => {
+            let segments = *segments;
+            body = body
+                .push(section_title(&format!("旋压轮廓 · {} 点", profile.len()), p))
+                .push(param("圆周分段", segments as f32, 4., |pr, v| {
+                    if let ParametricPrimitive::Lathe { segments, .. } = pr {
+                        *segments = (v.round() as u32).clamp(6, 128);
+                    }
                 }));
         }
     }
