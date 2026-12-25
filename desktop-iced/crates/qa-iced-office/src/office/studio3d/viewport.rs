@@ -109,25 +109,16 @@ impl shader::Program<Message> for Studio3DViewportProgram {
         _cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            let progressive_shading = matches!(
-                self.scene.shading,
-                qa_3d_core::ShadingMode::Rendered | qa_3d_core::ShadingMode::PathTraced
-            );
-            if self.samples == 0 || !progressive_shading {
+            if self.samples == 0 || self.scene.shading != qa_3d_core::ShadingMode::Rendered {
                 state.idle = None;
                 state.refine = false;
                 return None;
             }
-            let settle_ms = if self.scene.shading == qa_3d_core::ShadingMode::PathTraced {
-                80
-            } else {
-                200
-            };
             let key = (self.signature, bounds.width.to_bits(), bounds.height.to_bits());
             let deadline = match state.idle {
                 Some((last, deadline)) if last == key => deadline,
                 _ => {
-                    let deadline = *now + Duration::from_millis(settle_ms);
+                    let deadline = *now + Duration::from_millis(200);
                     state.idle = Some((key, deadline));
                     state.progress = Arc::default();
                     deadline
@@ -173,22 +164,13 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     let (vis_count, _verts, tris) = st.scene.total_stats();
     let shading = st.scene.shading;
     let software = app.graphics.software();
-    let (quality, samples, next) = if shading == ShadingMode::PathTraced {
-        match st.preview_quality {
-            PreviewQuality::Performance => ("8 spp", 8, PreviewQuality::Balanced),
-            PreviewQuality::Balanced => ("16 spp", 16, PreviewQuality::High),
-            PreviewQuality::High => ("32 spp", 32, PreviewQuality::Ultra),
-            PreviewQuality::Ultra => ("64 spp", 64, PreviewQuality::Performance),
-        }
-    } else {
-        match st.preview_quality {
-            PreviewQuality::Performance => ("性能", 0, PreviewQuality::Balanced),
-            PreviewQuality::Balanced => ("均衡", 4, PreviewQuality::High),
-            PreviewQuality::High => ("高清", PREVIEW_SAMPLES, PreviewQuality::Ultra),
-            PreviewQuality::Ultra => ("极致", qa_3d_renderer::EXPORT_SAMPLES, PreviewQuality::Performance),
-        }
+    let (quality, samples, next) = match st.preview_quality {
+        PreviewQuality::Performance => ("性能", 0, PreviewQuality::Balanced),
+        PreviewQuality::Balanced => ("均衡", 4, PreviewQuality::High),
+        PreviewQuality::High => ("高清", PREVIEW_SAMPLES, PreviewQuality::Ultra),
+        PreviewQuality::Ultra => ("极致", qa_3d_renderer::EXPORT_SAMPLES, PreviewQuality::Performance),
     };
-    let progressive_mode = matches!(shading, ShadingMode::Rendered | ShadingMode::PathTraced);
+    let rendered = shading == ShadingMode::Rendered;
     let tool_label = if st.scene.mesh_edit.is_some() {
         "网格编辑 · 点选元素 / 拖轴移动"
     } else {
@@ -245,11 +227,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     // ── Floating Frosted-Ceramic HUD Overlays ─────────────────────────────────
     // 1. Top-left calm status micro-pill (retains "对象 /" for layout/test anchoring)
     let top_left_hud = container(
-        text(if shading == ShadingMode::PathTraced {
-            format!("{vis_count} 对象 / {tris} 面 · GPU 光追")
-        } else {
-            format!("{vis_count} 对象 / {tris} 面")
-        })
+        text(format!("{vis_count} 对象 / {tris} 面"))
             .size(10.6)
             .font(ui_font())
             .shaping(text::Shaping::Advanced)
@@ -284,12 +262,6 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
                 shading == ShadingMode::Rendered,
                 p,
                 Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Rendered)),
-            ),
-            segment_btn(
-                "光追",
-                shading == ShadingMode::PathTraced,
-                p,
-                Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::PathTraced)),
             ),
         ]
         .spacing(2)
@@ -355,7 +327,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     .spacing(2)
     .align_y(Alignment::Center);
 
-    if !software && progressive_mode {
+    if !software && rendered {
         display_icons = display_icons.push(subtle_pill(
             quality,
             false,
@@ -608,16 +580,5 @@ mod tests {
         assert!(!state.refine);
         program.scene.shading = qa_3d_core::ShadingMode::Clay;
         assert!(!tick(&program, &mut state, 990, 720.0));
-
-        // PathTraced mode starts progressive refinement after a shorter 80ms settle window
-        program.scene.shading = qa_3d_core::ShadingMode::PathTraced;
-        program.samples = 16;
-        program.signature += 1;
-        assert!(tick(&program, &mut state, 1000, 720.0));
-        assert!(!state.refine);
-        assert!(tick(&program, &mut state, 1080, 720.0));
-        assert!(state.refine);
-        state.progress.store(16, Ordering::Relaxed);
-        assert!(!tick(&program, &mut state, 1120, 720.0));
     }
 }

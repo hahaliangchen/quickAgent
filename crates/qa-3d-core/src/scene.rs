@@ -15,7 +15,6 @@ pub enum ShadingMode {
     Clay,
     Material,
     Rendered,
-    PathTraced,
 }
 
 impl Default for ShadingMode {
@@ -31,7 +30,6 @@ impl ShadingMode {
             Self::Clay => "白模",
             Self::Material => "材质",
             Self::Rendered => "写实光影",
-            Self::PathTraced => "光追路径",
         }
     }
 
@@ -41,7 +39,6 @@ impl ShadingMode {
             Self::Clay => 1,
             Self::Material => 2,
             Self::Rendered => 3,
-            Self::PathTraced => 4,
         }
     }
 }

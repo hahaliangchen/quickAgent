@@ -659,24 +659,10 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_bounces = params.dims.w;
     let transparent_bg = (params.batch.w & 1u) != 0u;
     let ortho = (params.batch.w & 2u) != 0u;
-    let progressive_avg = (params.batch.w & 4u) != 0u;
 
-    var hdr_sum = vec4<f32>(0.0);
-    var g_ad = vec4<f32>(0.0);
-    var g_nh = vec4<f32>(0.0);
-    if sample_offset > 0u {
-        if progressive_avg {
-            hdr_sum = accum_hdr[pixel_id] * f32(sample_offset);
-            let prev_g = guides[pixel_id];
-            let prev_hits = prev_g.normal_hits.w;
-            g_ad = prev_g.albedo_depth * prev_hits;
-            g_nh = vec4<f32>(prev_g.normal_hits.xyz * prev_hits, prev_hits);
-        } else {
-            hdr_sum = accum_hdr[pixel_id];
-            g_ad = guides[pixel_id].albedo_depth;
-            g_nh = guides[pixel_id].normal_hits;
-        }
-    }
+    var hdr_sum = select(accum_hdr[pixel_id], vec4<f32>(0.0), sample_offset == 0u);
+    var g_ad = select(guides[pixel_id].albedo_depth, vec4<f32>(0.0), sample_offset == 0u);
+    var g_nh = select(guides[pixel_id].normal_hits, vec4<f32>(0.0), sample_offset == 0u);
 
     for (var s = 0u; s < sample_count; s++) {
         let smp = sample_offset + s;
@@ -835,18 +821,8 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         hdr_sum += vec4<f32>(clamped, hit_alpha);
     }
 
-    // In progressive average mode, normalize after every batch so denoise & display stay live
-    // without disturbing running accumulation across frames.
-    if progressive_avg {
-        let total_s = f32(max(sample_offset + sample_count, 1u));
-        hdr_sum = vec4<f32>(hdr_sum.xyz / total_s, clamp(hdr_sum.w / total_s, 0.0, 1.0));
-        if g_nh.w > 0.5 {
-            let inv_h = 1.0 / g_nh.w;
-            g_ad = g_ad * inv_h;
-            let avg_n = g_nh.xyz * inv_h;
-            g_nh = vec4<f32>(select(vec3<f32>(0.0, 1.0, 0.0), normalize(avg_n), dot(avg_n, avg_n) > 1e-6), g_nh.w);
-        }
-    } else if sample_offset + sample_count >= params.dims.z {
+    // On the final batch, normalize accumulated sums to per-pixel averages for denoise / readback
+    if sample_offset + sample_count >= params.dims.z {
         let inv_s = 1.0 / f32(max(params.dims.z, 1u));
         hdr_sum = vec4<f32>(hdr_sum.xyz * inv_s, clamp(hdr_sum.w * inv_s, 0.0, 1.0));
         if g_nh.w > 0.5 {

@@ -136,7 +136,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     if mode == 0u {
         return vec4<f32>(display_to_scene(vec3<f32>(0.11, 0.13, 0.16)), 1.0);
     }
-    if frame.env.z >= 0.0 && mode >= 3u {
+    if frame.env.z >= 0.0 && mode == 3u {
         let ndc = in.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
         let a = frame.inv_vp * vec4<f32>(ndc, 0.0, 1.0);
         let b = frame.inv_vp * vec4<f32>(ndc, 1.0, 1.0);

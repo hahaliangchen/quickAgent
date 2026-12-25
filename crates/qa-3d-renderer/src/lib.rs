@@ -8,7 +8,6 @@ mod lighting;
 mod mips;
 mod material;
 mod shadow;
-mod viewport_pt;
 
 pub use gpu_pathtracer::{
     PathTraceExecution, render_scene_pathtraced_gpu, render_scene_pathtraced_gpu_or_cpu,
