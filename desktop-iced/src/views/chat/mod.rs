@@ -134,6 +134,20 @@ pub(super) fn compute_turn_duration_badge(
     Some(TurnDurationBadge { label, kind })
 }
 
+pub(super) fn compute_historical_turn_duration_badge(
+    turn: usize,
+    events: &EventIndex,
+) -> Option<TurnDurationBadge> {
+    let delta_ms = events.turn_duration_ms(turn)?;
+    if delta_ms < 1000 {
+        return None;
+    }
+    Some(TurnDurationBadge {
+        label: format!("耗时 {}", format_turn_duration(delta_ms)),
+        kind: TurnDurationKind::Completed,
+    })
+}
+
 pub(super) fn view_turn_duration_badge<'a>(
     badge: &TurnDurationBadge,
     p: Palette,

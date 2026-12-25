@@ -346,6 +346,72 @@ fn latest_turn_summary_seq_stops_at_user_boundary_and_skips_questions() {
 }
 
 #[test]
+fn historical_turn_duration_is_available_for_each_assistant_turn() {
+    use super::{compute_historical_turn_duration_badge, TurnDurationKind};
+    use super::transcript::assistant_body_seqs_by_turn;
+    use crate::kernel::AgentEventItem;
+    use crate::state::{EventIndex, TranscriptBlock};
+    use serde_json::json;
+
+    let events = vec![
+        AgentEventItem {
+            seq: 1,
+            event_type: "turn/start".into(),
+            time: 1_000,
+            data: json!({"turn": 1}),
+        },
+        AgentEventItem {
+            seq: 2,
+            event_type: "turn/end".into(),
+            time: 3_000,
+            data: json!({"turn": 1}),
+        },
+        AgentEventItem {
+            seq: 3,
+            event_type: "turn/start".into(),
+            time: 4_000,
+            data: json!({"turn": 2}),
+        },
+        AgentEventItem {
+            seq: 4,
+            event_type: "turn/end".into(),
+            time: 8_500,
+            data: json!({"turn": 2}),
+        },
+    ];
+    let index = EventIndex::new(&events);
+    assert_eq!(index.turn_duration_ms(1), Some(2_000));
+    assert_eq!(index.turn_duration_ms(2), Some(4_500));
+
+    let blocks = vec![
+        TranscriptBlock::Assistant {
+            seq: 10,
+            turn: 1,
+            text: "第一轮回答".into(),
+            reasoning: String::new(),
+            streaming: false,
+            tool_progress: None,
+            question: None,
+        },
+        TranscriptBlock::Assistant {
+            seq: 20,
+            turn: 2,
+            text: "第二轮回答".into(),
+            reasoning: String::new(),
+            streaming: false,
+            tool_progress: None,
+            question: None,
+        },
+    ];
+    let summaries = assistant_body_seqs_by_turn(&blocks);
+    assert_eq!(summaries.get(&1), Some(&10));
+    assert_eq!(summaries.get(&2), Some(&20));
+    let badge = compute_historical_turn_duration_badge(1, &index).unwrap();
+    assert_eq!(badge.kind, TurnDurationKind::Completed);
+    assert_eq!(badge.label, "耗时 2s");
+}
+
+#[test]
 fn turn_duration_badge_formats_running_and_terminal_states() {
     use super::{TurnDurationKind, compute_turn_duration_badge};
     use crate::state::EventIndex;

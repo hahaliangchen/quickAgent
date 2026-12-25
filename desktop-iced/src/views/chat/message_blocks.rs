@@ -12,7 +12,7 @@ use crate::views::{bold_font, semibold_font, status_color};
 use crate::widgets::leaf_dot;
 use iced::widget::{Id, button, column, container, image, row, space, svg, text};
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::composer::{attachment_type_label, composer_tip, view_user_text};
 use super::plan_and_media::view_visual_evidence_strip;
@@ -34,6 +34,7 @@ pub(super) struct MessageBlockContext<'a, 'view> {
     pub(super) visuals: &'a [VisualEvidenceItem],
     pub(super) latest_summary_seq: Option<i64>,
     pub(super) finished_duration_badge: Option<&'view TurnDurationBadge>,
+    pub(super) historical_duration_badges: &'view BTreeMap<i64, TurnDurationBadge>,
 }
 
 pub(super) fn view_message_block<'a>(
@@ -48,7 +49,7 @@ pub(super) fn view_message_block<'a>(
     let MessageBlockContext {
         app, target, task_id, markdown_workspace, cache, content_w, p, main,
         expanded_tools, tool_details, pending_tool_details, toggled_json_paths, visuals,
-        latest_summary_seq, finished_duration_badge,
+        latest_summary_seq, finished_duration_badge, historical_duration_badges,
     } = *ctx;
     let ink1 = rgba(p.ink_1);
     let ink2 = rgba(p.ink_2);
@@ -157,9 +158,11 @@ pub(super) fn view_message_block<'a>(
                         .shaping(text::Shaping::Advanced)
                         .color(brand),
                     );
-                } else if latest_summary_seq == Some(seq)
-                    && let Some(badge) = finished_duration_badge
-                {
+                } else if let Some(badge) = if latest_summary_seq == Some(seq) {
+                    finished_duration_badge
+                } else {
+                    historical_duration_badges.get(&seq)
+                } {
                     footer_row = footer_row.push(view_turn_duration_badge(badge, p, true));
                 }
                 acol = acol.push(footer_row);

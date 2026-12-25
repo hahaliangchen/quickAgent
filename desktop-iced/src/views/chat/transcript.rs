@@ -6,6 +6,7 @@ use crate::views::chat_viewport;
 use crate::views::{leaf_primary_btn, semibold_font};
 use iced::widget::{Id, button, column, container, row, space, text};
 use iced::{Alignment, Element, Length, Padding};
+use std::collections::BTreeMap;
 
 use super::changes_card::{changes_before_user, inline_changes_for_latest_turn, view_changes_card};
 use super::chat_scroll_id;
@@ -32,6 +33,27 @@ pub(super) fn latest_turn_assistant_body_seq(blocks: &[TranscriptBlock]) -> Opti
         }
     }
     None
+}
+
+pub(super) fn assistant_body_seqs_by_turn(
+    blocks: &[TranscriptBlock],
+) -> BTreeMap<usize, i64> {
+    let mut result = BTreeMap::new();
+    for block in blocks {
+        if let TranscriptBlock::Assistant {
+            turn,
+            seq,
+            text,
+            question,
+            ..
+        } = block
+            && question.is_none()
+            && !text.trim().is_empty()
+        {
+            result.insert(*turn, *seq);
+        }
+    }
+    result
 }
 
 /// Draw the session selected by `target`; the caller owns headers and composer chrome.
@@ -68,6 +90,15 @@ pub(in crate::views) fn view_chat_transcript<'a>(
     let latest_summary_seq = finished_badge
         .as_ref()
         .and_then(|_| latest_turn_assistant_body_seq(blocks));
+    let duration_summary_seqs = assistant_body_seqs_by_turn(blocks);
+    let historical_duration_badges: BTreeMap<i64, super::TurnDurationBadge> =
+        duration_summary_seqs
+            .iter()
+            .filter_map(|(turn, seq)| {
+                super::compute_historical_turn_duration_badge(*turn, events)
+                    .map(|badge| (*seq, badge))
+            })
+            .collect();
     let widget_id = |suffix: &str| if main { format!("chat-{suffix}") }
         else { format!("code-chat-{}-{suffix}", task_id.unwrap_or_default()) };
 
@@ -131,6 +162,7 @@ pub(in crate::views) fn view_chat_transcript<'a>(
         expanded_tools, tool_details, pending_tool_details, toggled_json_paths, visuals,
         latest_summary_seq,
         finished_duration_badge: finished_badge.as_ref(),
+        historical_duration_badges: &historical_duration_badges,
     };
     // The outer viewport crops the center below its layout minimum. Keep the
     // file actions inside its visible edge while there is room for a full row.

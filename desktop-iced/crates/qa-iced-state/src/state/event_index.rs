@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::kernel::{AgentEventItem, HistoryMetrics};
 
 /// The original event payload is only needed while projecting a batch. Keep a
@@ -12,6 +14,8 @@ pub struct EventIndex {
     pub turn_start_time: Option<i64>,
     pub last_time: Option<i64>,
     pub turn_end_time: Option<i64>,
+    /// Per-turn start/end timestamps used to render historical duration badges.
+    pub turn_ranges: BTreeMap<usize, (i64, Option<i64>)>,
     pub(super) has_session_metrics: bool,
 }
 
@@ -40,7 +44,32 @@ impl EventIndex {
         index
     }
 
+    fn note_turn_range(&mut self, event: &AgentEventItem) {
+        let Some(turn) = event
+            .data
+            .get("turn")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+        else {
+            return;
+        };
+        match event.event_type.as_str() {
+            "turn/start" | "user/message" => {
+                let range = self.turn_ranges.entry(turn).or_insert((event.time, None));
+                if range.0 <= 0 {
+                    range.0 = event.time;
+                }
+            }
+            "turn/end" => {
+                let range = self.turn_ranges.entry(turn).or_insert((0, None));
+                range.1 = Some(event.time);
+            }
+            _ => {}
+        }
+    }
+
     fn note_time(&mut self, event: &AgentEventItem) {
+        self.note_turn_range(event);
         match event.event_type.as_str() {
             "turn/start" | "user/message" => {
                 self.turn_start_time = Some(event.time);
@@ -58,6 +87,13 @@ impl EventIndex {
         self.turn_start_time = metrics.turn_start_time;
         self.turn_end_time = metrics.turn_end_time;
         self.has_session_metrics = true;
+    }
+
+    /// Return a completed duration for a historical turn when both boundaries are known.
+    pub fn turn_duration_ms(&self, turn: usize) -> Option<i64> {
+        let (start, end) = self.turn_ranges.get(&turn).copied()?;
+        let end = end?;
+        (end > start && start > 0).then_some(end - start)
     }
 
     /// Best known server sequence cursor for incremental `?after_seq=` / SSE `since=` sync.
@@ -105,6 +141,9 @@ impl EventIndex {
         {
             self.tail = Some(last.seq);
             self.last_time = Some(last.time);
+        }
+        for event in older {
+            self.note_turn_range(event);
         }
         if self.turn_start_time.is_none() && !self.has_session_metrics {
             for event in older.iter().rev() {
