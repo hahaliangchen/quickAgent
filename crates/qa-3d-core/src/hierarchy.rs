@@ -266,7 +266,7 @@ impl Scene3D {
         let active = self.transform_target().context("请先选中对象")?.transform;
         let snapped;
         let command = if let Edit::Translate { delta } = command
-            && self.snap_step > 0.0
+            && (self.snap_step > 0.0 || self.snap_target != crate::SnapTarget::Grid)
         {
             snapped = Edit::Translate {
                 delta: self.snapped_delta(active, *delta),

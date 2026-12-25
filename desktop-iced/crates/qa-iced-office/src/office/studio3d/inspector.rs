@@ -8,6 +8,7 @@ mod spatial;
 mod modifiers;
 mod elements;
 mod authoring;
+mod diagnostics;
 use super::edit;
 
 use crate::state::{AppRuntime, Message, Studio3DMessage, Studio3DState};
@@ -253,8 +254,10 @@ pub fn view_studio3d_inspector<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
         }
         if st.scene.mesh_edit.is_none(){
             body=body.push(name_row).push(ops).push(transform_card);
-            if !node.is_group { body = body.push(modifiers::card(st, node, p)); }
+            if !node.is_group { body = body.push(modifiers::card(st, node, p)).push(diagnostics::card(st, node, p)); }
             body = body.push(spatial::card(st, p)).push(mat_card);
+        } else if !node.is_group {
+            body = body.push(diagnostics::card(st, node, p));
         }
     } else {
         body = body.push(

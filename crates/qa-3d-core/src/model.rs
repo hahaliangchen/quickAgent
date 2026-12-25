@@ -18,11 +18,154 @@ pub struct BooleanLink {
     pub operand: u64,
     pub operation: BooleanOp,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ParametricPrimitive {
+    Box {
+        width: f32,
+        height: f32,
+        depth: f32,
+    },
+    Cylinder {
+        radius_top: f32,
+        radius_bottom: f32,
+        height: f32,
+        segments: u32,
+    },
+    Sphere {
+        radius: f32,
+        segments: u32,
+        rings: u32,
+    },
+    Cone {
+        radius: f32,
+        height: f32,
+        segments: u32,
+    },
+    Torus {
+        major_radius: f32,
+        minor_radius: f32,
+        major_segments: u32,
+        minor_segments: u32,
+    },
+    Plane {
+        width: f32,
+        depth: f32,
+        uv_repeat: f32,
+    },
+}
+
+impl ParametricPrimitive {
+    pub fn from_kind(kind: crate::PrimitiveKind) -> Self {
+        match kind {
+            crate::PrimitiveKind::Cube => Self::Box {
+                width: 0.6,
+                height: 0.6,
+                depth: 0.6,
+            },
+            crate::PrimitiveKind::Sphere => Self::Sphere {
+                radius: 0.35,
+                segments: 32,
+                rings: 20,
+            },
+            crate::PrimitiveKind::Cylinder => Self::Cylinder {
+                radius_top: 0.28,
+                radius_bottom: 0.28,
+                height: 0.7,
+                segments: 28,
+            },
+            crate::PrimitiveKind::Cone => Self::Cone {
+                radius: 0.32,
+                height: 0.72,
+                segments: 28,
+            },
+            crate::PrimitiveKind::Torus => Self::Torus {
+                major_radius: 0.34,
+                minor_radius: 0.11,
+                major_segments: 32,
+                minor_segments: 18,
+            },
+            crate::PrimitiveKind::Plane => Self::Plane {
+                width: 2.4,
+                depth: 2.4,
+                uv_repeat: 4.0,
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let dim = |v: f32, name: &str| -> Result<()> {
+            ensure!(v.is_finite() && (0.001..=1000.0).contains(&v), "{name}需在 0.001 到 1000 m 之间");
+            Ok(())
+        };
+        match *self {
+            Self::Box { width, height, depth } => {
+                dim(width, "宽度")?;
+                dim(height, "高度")?;
+                dim(depth, "深度")?;
+            }
+            Self::Cylinder { radius_top, radius_bottom, height, segments } => {
+                dim(radius_top, "顶半径")?;
+                dim(radius_bottom, "底半径")?;
+                dim(height, "高度")?;
+                ensure!((3..=128).contains(&segments), "分段数需在 3 到 128 之间");
+            }
+            Self::Sphere { radius, segments, rings } => {
+                dim(radius, "半径")?;
+                ensure!((6..=128).contains(&segments) && (4..=64).contains(&rings), "球体分段需在 6–128 × 4–64 之间");
+            }
+            Self::Cone { radius, height, segments } => {
+                dim(radius, "半径")?;
+                dim(height, "高度")?;
+                ensure!((3..=128).contains(&segments), "分段数需在 3 到 128 之间");
+            }
+            Self::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
+                dim(major_radius, "主半径")?;
+                dim(minor_radius, "管半径")?;
+                ensure!(minor_radius < major_radius * 0.99, "圆环管半径必须小于主半径");
+                ensure!(
+                    (6..=128).contains(&major_segments) && (4..=64).contains(&minor_segments),
+                    "圆环分段需在 6–128 × 4–64 之间"
+                );
+            }
+            Self::Plane { width, depth, uv_repeat } => {
+                dim(width, "宽度")?;
+                dim(depth, "深度")?;
+                ensure!(uv_repeat.is_finite() && (0.01..=1000.0).contains(&uv_repeat), "UV 重复次数无效");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_mesh(&self) -> Result<crate::MeshData> {
+        self.validate()?;
+        Ok(match *self {
+            Self::Box { width, height, depth } => crate::mesh::box_mesh(width, height, depth),
+            Self::Cylinder { radius_top, radius_bottom, height, segments } => {
+                crate::mesh::cylinder_mesh(radius_top, radius_bottom, height, segments)
+            }
+            Self::Sphere { radius, segments, rings } => {
+                crate::mesh::sphere_mesh(radius, segments, rings)
+            }
+            Self::Cone { radius, height, segments } => {
+                crate::mesh::cone_mesh(radius, height, segments)
+            }
+            Self::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
+                crate::mesh::torus_mesh(major_radius, minor_radius, major_segments, minor_segments)
+            }
+            Self::Plane { width, depth, uv_repeat } => {
+                crate::mesh::plane_mesh(width, depth, uv_repeat)
+            }
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Model {
     pub cage: Option<Cage>,
     pub curve: Option<Curve>,
+    pub primitive: Option<ParametricPrimitive>,
     pub bevel_edges: Vec<[usize; 2]>,
     pub boolean: Option<BooleanLink>,
 }
@@ -30,6 +173,7 @@ impl Model {
     pub fn empty(&self) -> bool {
         self.cage.is_none()
             && self.curve.is_none()
+            && self.primitive.is_none()
             && self.bevel_edges.is_empty()
             && self.boolean.is_none()
     }
@@ -40,21 +184,31 @@ impl SceneNode {
             || self.modifiers.iter().any(|v| {
                 matches!(
                     v.modifier,
-                    Modifier::EdgeBevel { .. } | Modifier::CatmullClark { .. }
+                    Modifier::EdgeBevel { .. }
+                        | Modifier::CatmullClark { .. }
+                        | Modifier::RadialArray { .. }
                 )
             })
     }
     pub fn rebuild_model(&mut self) -> Result<()> {
         ensure!(!self.is_group, "组合不能有建模数据");
-        ensure!(
-            self.model.cage.is_none() || self.model.curve.is_none(),
-            "曲线与多边形不能同时作为输入"
-        );
+        let sources = [
+            self.model.cage.is_some(),
+            self.model.curve.is_some(),
+            self.model.primitive.is_some(),
+        ]
+        .into_iter()
+        .filter(|&x| x)
+        .count();
+        ensure!(sources <= 1, "基元、曲线与多边形不能同时作为输入");
         if let Some(c) = &self.model.cage {
             self.mesh = c.mesh(false)?;
         }
         if let Some(path) = &self.model.curve {
-            self.mesh = path.sweep()?.mesh(true)?;
+            self.mesh = crate::eval_guard::cached_sweep(path)?.mesh(true)?;
+        }
+        if let Some(prim) = &self.model.primitive {
+            self.mesh = prim.build_mesh()?;
         }
         if !self.model.bevel_edges.is_empty() {
             let edges = self
@@ -89,6 +243,7 @@ impl SceneNode {
     fn replace_cage(&mut self, c: Cage) -> Result<()> {
         self.model.cage = Some(c);
         self.model.curve = None;
+        self.model.primitive = None;
         self.rebuild_model()
     }
 }
@@ -263,6 +418,13 @@ impl Scene3D {
                 node.model.curve = Some(curve);
                 node.rebuild_model()?;
             }
+            Edit::UpdatePrimitive { primitive } => {
+                let node = self.active_mesh()?;
+                ensure!(node.model.primitive.is_some(), "当前对象不是参数化基础几何体");
+                primitive.validate()?;
+                node.model.primitive = Some(primitive);
+                node.rebuild_model()?;
+            }
             Edit::Polygonize {} => {
                 let node = self.active_mesh()?;
                 let c = node.base_cage()?;
@@ -321,6 +483,7 @@ impl Scene3D {
             Ok(m.ids.iter().map(|&i| t.edges[i]).collect())
         };
         let mut select = None;
+        let mut preserve_ids = false;
         match edit {
             Edit::BevelEdges {
                 width,
@@ -360,8 +523,51 @@ impl Scene3D {
                 ensure!(e.len() == 1, "请选择一条起始边");
                 if let Edit::LoopCut { ratio, axis } = edit {
                     ensure!(axis.is_none(), "四边形边带不需要指定轴");
-                    ensure!(node.model.bevel_edges.is_empty(), "环切前请移除选边倒角");
-                    select = Some(cage.cut_strip(e[0], ratio.unwrap_or(0.5))?);
+                    let cut_edges = cage.cut_strip(e[0], ratio.unwrap_or(0.5))?;
+                    // Traceably propagate split bevel_edges onto their new halves; if a beveled
+                    // edge cannot map cleanly, clear & report rather than binding wrong edges.
+                    if !node.model.bevel_edges.is_empty() {
+                        let valid_edges: BTreeSet<[usize; 2]> = cage.edges().into_iter().collect();
+                        let mut next_bevels = BTreeSet::new();
+                        let mut ambiguous = false;
+                        for &be in &node.model.bevel_edges {
+                            if valid_edges.contains(&be) {
+                                next_bevels.insert(be);
+                            } else {
+                                // Find the unique newly inserted midpoint splitting `be`.
+                                let a = cage.positions[be[0]];
+                                let b = cage.positions[be[1]];
+                                let ab = b - a;
+                                let len2 = ab.length_squared().max(1e-12);
+                                let mids: Vec<usize> = (0..cage.positions.len())
+                                    .filter(|&k| {
+                                        k != be[0]
+                                            && k != be[1]
+                                            && valid_edges.contains(&key(be[0], k))
+                                            && valid_edges.contains(&key(k, be[1]))
+                                            && {
+                                                let t = (cage.positions[k] - a).dot(ab) / len2;
+                                                (0.0..1.0).contains(&t)
+                                                    && cage.positions[k]
+                                                        .distance_squared(a + ab * t)
+                                                        < 1e-8
+                                            }
+                                    })
+                                    .collect();
+                                if mids.len() == 1 {
+                                    next_bevels.insert(key(be[0], mids[0]));
+                                    next_bevels.insert(key(mids[0], be[1]));
+                                } else {
+                                    ambiguous = true;
+                                }
+                            }
+                        }
+                        if ambiguous {
+                            bail!("环切导致选边倒角映射不唯一，请先清除选边倒角或重新选边");
+                        }
+                        self.active_mesh()?.model.bevel_edges = next_bevels.into_iter().collect();
+                    }
+                    select = Some(cut_edges);
                 } else {
                     let ring = cage.strip(e[0])?;
                     let ids = ring
@@ -382,6 +588,7 @@ impl Scene3D {
                     }
                 }
                 cage.creases = marked.into_iter().collect();
+                preserve_ids = true;
             }
             Edit::MoveElements { .. } | Edit::ScaleElements { .. } => {
                 let center = m.center().context("未选择元素")?;
@@ -403,6 +610,7 @@ impl Scene3D {
                 for i in m.vertices() {
                     cage.positions[i] = center + (cage.positions[i] - center) * factor + delta;
                 }
+                preserve_ids = true;
             }
             Edit::ExtrudeFaces { distance } => {
                 ensure!(
@@ -431,10 +639,11 @@ impl Scene3D {
                         ]);
                     }
                 }
+                preserve_ids = true;
             }
             _ => bail!("该工具需要三角网格，请先退出并烘焙几何"),
         }
-        let next = Topology::from_cage(&cage)?;
+        let next = Arc::new(Topology::from_cage(&cage)?);
         self.active_mesh()?.replace_cage(cage)?;
         let m = self.elements_mut()?;
         if let Some(selected) = select {
@@ -442,8 +651,14 @@ impl Scene3D {
                 .iter()
                 .map(|&[a, b]| next.edges.binary_search(&key(a, b)).unwrap())
                 .collect();
+            m.topology = next;
+            m.notice = None;
+        } else if preserve_ids {
+            m.topology = next;
+            m.notice = None;
+        } else {
+            m.remap_to_topology(next, "多边形编辑");
         }
-        m.topology = Arc::new(next);
         self.bump_revision();
         Ok(())
     }

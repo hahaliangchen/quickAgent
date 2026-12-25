@@ -234,21 +234,12 @@ impl QuickAgentApp {
                 let is_cube = self.state.studio3d.active_preset == "default_cube";
                 let cam = self.state.studio3d.navigation_camera();
                 match preset.as_str() {
-                    "top" => {
-                        cam.yaw_deg = 0.0;
-                        cam.pitch_deg = 84.0;
-                        cam.distance = 3.6;
-                    }
-                    "front" => {
-                        cam.yaw_deg = 0.0;
-                        cam.pitch_deg = 6.0;
-                        cam.distance = 3.2;
-                    }
-                    "right" => {
-                        cam.yaw_deg = 90.0;
-                        cam.pitch_deg = 12.0;
-                        cam.distance = 3.2;
-                    }
+                    "top" => cam.set_standard_view(qa_3d_core::StandardView::Top, Some(true)),
+                    "bottom" => cam.set_standard_view(qa_3d_core::StandardView::Bottom, Some(true)),
+                    "front" => cam.set_standard_view(qa_3d_core::StandardView::Front, Some(true)),
+                    "back" => cam.set_standard_view(qa_3d_core::StandardView::Back, Some(true)),
+                    "right" => cam.set_standard_view(qa_3d_core::StandardView::Right, Some(true)),
+                    "left" => cam.set_standard_view(qa_3d_core::StandardView::Left, Some(true)),
                     _ => {
                         cam.orthographic = false;
                         cam.fov_y_deg = if is_cube { 38.0 } else { 36.0 };
@@ -281,8 +272,32 @@ impl QuickAgentApp {
             Studio3DMessage::ToggleInspector => {
                 self.state.studio3d.show_inspector = !self.state.studio3d.show_inspector;
             }
+            Studio3DMessage::PreviewRepair(op) => {
+                let st = &mut self.state.studio3d;
+                match st
+                    .scene
+                    .selected_node()
+                    .filter(|n| !n.is_group)
+                    .ok_or_else(|| anyhow::anyhow!("请先选中一个网格对象"))
+                    .and_then(|n| Ok((n.id, qa_3d_core::preview_repair(n, op)?)))
+                {
+                    Ok((id, preview)) => {
+                        st.notice = Some(format!("修复预览：{}", preview.summary));
+                        st.repair_preview = Some((id, preview));
+                        st.error = None;
+                    }
+                    Err(err) => {
+                        st.repair_preview = None;
+                        st.error = Some(format!("{err:#}"));
+                    }
+                }
+                return Task::none();
+            }
             Studio3DMessage::CancelGeometry=>{
                 let st=&mut self.state.studio3d;
+                if let Some(flag)=st.geometry_cancel.take(){
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 st.geometry_token=st.geometry_token.wrapping_add(1);
                 st.geometry_pending=false;
                 st.notice=Some("已取消几何更新".into());
@@ -292,6 +307,7 @@ impl QuickAgentApp {
                 let st=&mut self.state.studio3d;
                 if st.geometry_token!=token || !st.geometry_pending{return Task::none();}
                 st.geometry_pending=false;
+                st.geometry_cancel=None;
                 st.notice=None;
                 match std::sync::Arc::unwrap_or_clone(result).and_then(|s|st.publish_geometry(revision,s).map_err(|e|e.to_string())){
                     Ok(())=>st.error=None,
@@ -307,6 +323,8 @@ impl QuickAgentApp {
                     st.geometry_token=st.geometry_token.wrapping_add(1);
                     let token=st.geometry_token;
                     st.geometry_pending=true;
+                    let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    st.geometry_cancel=Some(cancel.clone());
                     let revision=st.edit_revision;
                     let mut draft=st.scene.clone();
                     let workstation=st.active_preset=="workstation";
@@ -314,7 +332,9 @@ impl QuickAgentApp {
                     st.error=None;
                     return Task::perform(async move {
                         tokio::task::spawn_blocking(move ||{
-                            command.apply_to_draft(&mut draft,workstation).map(|_|draft).map_err(|e|format!("{e:#}"))
+                            qa_3d_core::with_cancel_flag(cancel, || {
+                                command.apply_to_draft(&mut draft,workstation).map(|_|draft).map_err(|e|format!("{e:#}"))
+                            })
                         }).await.map_err(|e|e.to_string()).and_then(|r|r)
                     },move |result|Message::Studio3D(Studio3DMessage::GeometryReady{token,revision,result:std::sync::Arc::new(result)}));
                 }

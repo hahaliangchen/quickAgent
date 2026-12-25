@@ -45,7 +45,17 @@ pub(super) fn card<'a>(st: &'a Studio3DState, p: Palette) -> Element<'a, Message
                 "三角面"
             }
         )))
-        .push(hint(format!("已选元素 {} / {}", m.ids.len(), count)))
+        .push(hint(format!("已选元素 {} / {}", m.ids.len(), count)));
+    if let Some(notice) = m.notice.as_deref() {
+        body = body.push(
+            text(notice)
+                .font(ui_font())
+                .size(10.6)
+                .shaping(text::Shaping::Advanced)
+                .color(iced::Color::from_rgb8(204, 118, 22)),
+        );
+    }
+    body = body
         .push(
             row![
                 btn(

@@ -20,6 +20,7 @@ pub fn subdivide(c: &Cage, levels: u32, simple: bool) -> Result<Cage> {
     }
     let mut result = step(c, simple)?;
     for _ in 1..levels {
+        crate::eval_guard::check_cancelled()?;
         result = step(&result, simple)?;
     }
     result.validate()?;

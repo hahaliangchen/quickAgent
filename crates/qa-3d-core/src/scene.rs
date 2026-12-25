@@ -204,6 +204,32 @@ pub struct Light3D {
     pub cast_shadows: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandardView {
+    Front,
+    Back,
+    Right,
+    Left,
+    Top,
+    Bottom,
+    Iso,
+}
+
+impl StandardView {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Front => "前视",
+            Self::Back => "后视",
+            Self::Right => "右视",
+            Self::Left => "左视",
+            Self::Top => "顶视",
+            Self::Bottom => "底视",
+            Self::Iso => "等轴测",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Camera3D {
     pub target: [f32; 3],
@@ -228,9 +254,52 @@ impl Default for Camera3D {
 }
 
 impl Camera3D {
+    pub fn set_standard_view(&mut self, view: StandardView, orthographic: Option<bool>) {
+        match view {
+            StandardView::Front => {
+                self.yaw_deg = 0.0;
+                self.pitch_deg = 0.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Back => {
+                self.yaw_deg = 180.0;
+                self.pitch_deg = 0.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Right => {
+                self.yaw_deg = 90.0;
+                self.pitch_deg = 0.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Left => {
+                self.yaw_deg = -90.0;
+                self.pitch_deg = 0.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Top => {
+                self.yaw_deg = 0.0;
+                self.pitch_deg = 90.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Bottom => {
+                self.yaw_deg = 0.0;
+                self.pitch_deg = -90.0;
+                self.orthographic = orthographic.unwrap_or(true);
+            }
+            StandardView::Iso => {
+                self.yaw_deg = -36.0;
+                self.pitch_deg = 21.0;
+                self.orthographic = orthographic.unwrap_or(false);
+            }
+        }
+    }
+
     pub fn eye(&self) -> Vec3 {
         if self.pitch_deg == 90.0 {
             return Vec3::from_array(self.target) + Vec3::Y * self.distance;
+        }
+        if self.pitch_deg == -90.0 {
+            return Vec3::from_array(self.target) - Vec3::Y * self.distance;
         }
         let yaw = self.yaw_deg.to_radians();
         let pitch = self.pitch_deg.clamp(-85.0, 85.0).to_radians();
@@ -246,6 +315,8 @@ impl Camera3D {
     pub fn view_matrix(&self) -> Mat4 {
         let up = if self.pitch_deg == 90.0 {
             -Vec3::Z
+        } else if self.pitch_deg == -90.0 {
+            Vec3::Z
         } else {
             Vec3::Y
         };
@@ -392,6 +463,8 @@ pub struct Scene3D {
     pub pivot: crate::Pivot,
     #[serde(default)]
     pub snap_step: f32,
+    #[serde(default)]
+    pub snap_target: crate::SnapTarget,
     pub lights: Vec<Light3D>,
     #[serde(default)]
     pub textures: Vec<TextureImage>,
@@ -437,6 +510,7 @@ impl Scene3D {
             nodes: Vec::new(),
             pivot: Default::default(),
             snap_step: 0.0,
+            snap_target: Default::default(),
             textures: Vec::new(),
             lights: vec![
                 Light3D {
@@ -560,6 +634,9 @@ impl Scene3D {
             mat,
             mesh,
         );
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.model.primitive = Some(crate::ParametricPrimitive::from_kind(kind));
+        }
         self.select_one(Some(id));
         id
     }

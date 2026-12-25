@@ -16,8 +16,28 @@ pub enum BooleanOp {
 /// Operands must already be in the same space. Empty results aren't editable solids.
 pub fn boolean(a: &MeshData, b: &MeshData, op: BooleanOp) -> Result<MeshData> {
     let scale = extent(a)?.max(extent(b)?);
+    let mut last_err = None;
+    for factor in [2e-7, 1e-6, 5e-6] {
+        crate::eval_guard::check_cancelled()?;
+        match boolean_with_eps(a, b, op, scale * factor) {
+            Ok(mesh) => return Ok(mesh),
+            Err(err) => {
+                let msg = err.to_string();
+                let retryable =
+                    msg.contains("精度") || msg.contains("退化") || msg.contains("绕序");
+                if !retryable {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+fn boolean_with_eps(a: &MeshData, b: &MeshData, op: BooleanOp, eps: f64) -> Result<MeshData> {
     let mut work = Work {
-        eps: scale * 2e-7,
+        eps,
         left: 40_000_000,
         splits: 24_000,
     };
@@ -684,5 +704,15 @@ mod tests {
         b = a.clone();
         b.vertices[0].pos[0] = f32::NAN;
         assert!(boolean(&a, &b, Union).is_err());
+    }
+
+    #[test]
+    fn near_coplanar_tolerance_recovers_cleanly() -> Result<()> {
+        let a = box_mesh(2.0, 2.0, 2.0);
+        // Almost-flush top & side face offset by 1e-6 (below coarser epsilon)
+        let b = moved(box_mesh(1.0, 2.0, 1.0), [0.5, 1e-6, 0.5]);
+        let diff = boolean(&a, &b, Difference)?;
+        check(&diff, 6.0);
+        Ok(())
     }
 }

@@ -5,11 +5,12 @@ mod gizmo;
 mod elements;
 mod inspector;
 mod navigation;
+mod orientation_cube;
 mod viewport;
 
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length};
-use qa_3d_core::{Edit, Pivot, PrimitiveKind, ShadingMode};
+use qa_3d_core::{Edit, Pivot, PrimitiveKind, ShadingMode, StandardView};
 
 use super::studio_back_button;
 use crate::icons::material_studio_icon;
@@ -269,8 +270,10 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
             toolbar_pill("材质", shading == ShadingMode::Material, p, Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Material))),
             toolbar_pill("写实光影", shading == ShadingMode::Rendered, p, Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Rendered))),
             // Camera & Overlays
-            toolbar_pill("默认视角", false, p, Message::Studio3D(Studio3DMessage::CameraPreset("hero".into()))),
-            toolbar_pill("顶视", false, p, Message::Studio3D(Studio3DMessage::CameraPreset("top".into()))),
+            toolbar_pill("等轴测", false, p, edit(Edit::SetView { view: StandardView::Iso, orthographic: Some(false) })),
+            toolbar_pill("前视", false, p, edit(Edit::SetView { view: StandardView::Front, orthographic: Some(true) })),
+            toolbar_pill("右视", false, p, edit(Edit::SetView { view: StandardView::Right, orthographic: Some(true) })),
+            toolbar_pill("顶视", false, p, edit(Edit::SetView { view: StandardView::Top, orthographic: Some(true) })),
             toolbar_pill(
                 if st.scene.camera.orthographic { "正交" } else { "透视" },
                 st.scene.camera.orthographic,

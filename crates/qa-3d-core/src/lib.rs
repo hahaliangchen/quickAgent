@@ -6,12 +6,17 @@ pub mod catmull;
 pub mod boolean;
 pub mod curve;
 pub mod bevel;
+pub mod diagnostics;
+pub use diagnostics::{MeshDiagnostics, RepairOp, RepairPreview, apply_repair, diagnose_node, preview_repair};
+pub mod eval_guard;
+pub use eval_guard::{MAX_EVAL_CACHE_BYTES, eval_cache_stats, with_cancel_flag};
+pub use model::{BooleanLink, Model, ParametricPrimitive};
 pub mod edit;
 pub mod topology;
 pub use topology::{Element, MeshSelection, Topology};
 pub mod hierarchy;
 pub mod spatial;
-pub use spatial::{Anchor, Measurement};
+pub use spatial::{Anchor, Measurement, PairDistance, Relation, SnapTarget};
 pub use hierarchy::Pivot;
 pub use edit::{Axis, Channel, Edit};
 pub mod io_glb;
@@ -33,5 +38,5 @@ pub use mesh::{MeshData, Vertex3D};
 pub use presets::{default_cube_scene, workstation_lab_scene};
 pub use scene::{
     Camera3D, Light3D, LightKind, PbrMaterial, PrimitiveKind, ProceduralTex, Scene3D, SceneNode,
-    ShadingMode,
+    ShadingMode, StandardView,
 };

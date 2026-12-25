@@ -69,6 +69,7 @@ impl Studio3DState {
         self.numeric = None;
         self.rename_draft = None;
         self.modifier_input = None;
+        self.repair_preview = None;
     }
 
     pub fn commit_number(
@@ -123,7 +124,9 @@ impl Studio3DState {
             | SetModifierEnabled { .. }
             | MoveModifier { .. }
             | RemoveModifier { .. }
-            | LoopCut { .. } => dense,
+            | LoopCut { .. }
+            | UpdatePrimitive { .. }
+            | RepairMesh { .. } => dense,
             _ => csg > 1 || (dense && csg > 0),
         }
     }
@@ -161,10 +164,12 @@ impl Studio3DState {
             }
             [cmd] if cmd.selection_only() => {
                 let old: Vec<_> = self.scene.selected_ids().collect();
+                let old_cam = self.scene.camera;
                 let editing = self.scene.mesh_edit.is_some();
                 cmd.clone().apply_to_draft(&mut self.scene, false)?;
                 let objects = !old.into_iter().eq(self.scene.selected_ids());
-                if objects || editing || self.scene.mesh_edit.is_some() {
+                let camera_changed = self.scene.camera != old_cam;
+                if objects || camera_changed || editing || self.scene.mesh_edit.is_some() {
                     self.selection_changed(objects);
                 }
                 return Ok(());
@@ -181,10 +186,12 @@ impl Studio3DState {
         }
         if commands.iter().all(Edit::selection_only) {
             let objects = !self.scene.selected_ids().eq(draft.selected_ids());
-            if objects || draft.mesh_edit.is_some() || self.scene.mesh_edit.is_some() {
+            let camera_changed = self.scene.camera != draft.camera;
+            if objects || camera_changed || draft.mesh_edit.is_some() || self.scene.mesh_edit.is_some() {
                 self.scene.selected_id = draft.selected_id;
                 self.scene.secondary_ids = draft.secondary_ids;
                 self.scene.mesh_edit = draft.mesh_edit;
+                self.scene.camera = draft.camera;
                 self.selection_changed(objects);
             }
             return Ok(());
@@ -215,9 +222,11 @@ impl Studio3DState {
                 "vertices":m.topology.positions.len(),"edges":m.topology.edges.len(),"faces":m.topology.count(qa_3d_core::Element::Face),"polygonal":m.topology.polygonal(),
                 "selected_count":m.ids.len(),"selected":m.ids.iter().take(256).collect::<Vec<_>>(),
                 "center":m.center().map(|p|p.to_array()),
+                "selection_notice":m.notice,
             })),
             "pivot": self.scene.pivot,
             "snap_step": self.scene.snap_step,
+            "snap_target": self.scene.snap_target,
             "viewport_aspect": self.viewport_aspect,
             "common_center": self.scene.common_center(),
             "transform_target_id": self.scene.transform_target().map(|n| n.id),
@@ -231,6 +240,40 @@ impl Studio3DState {
     /// Called synchronously on the UI thread, including the revision check.
     pub fn agent_tool(&mut self, name: &str, args: Value) -> Result<Value> {
         match name {
+            "studio3d__diagnose" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    id: Option<u64>,
+                    preview_repair: Option<qa_3d_core::RepairOp>,
+                }
+                let query: Query = serde_json::from_value(args)?;
+                let node = match query.id {
+                    Some(id) => self
+                        .scene
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .with_context(|| format!("unknown object {id}"))?,
+                    None => self
+                        .scene
+                        .selected_node()
+                        .context("no selected object; pass id or select an object first")?,
+                };
+                ensure!(!node.is_group, "组合容器不含网格拓扑，请选择具体网格对象");
+                let diagnostics = qa_3d_core::diagnose_node(node)?;
+                let preview = match query.preview_repair {
+                    Some(op) => Some(qa_3d_core::preview_repair(node, op)?),
+                    None => None,
+                };
+                Ok(json!({
+                    "revision": self.edit_revision,
+                    "node_id": node.id,
+                    "node_name": node.name,
+                    "diagnostics": diagnostics,
+                    "preview": preview,
+                }))
+            }
             "studio3d__measure" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -327,7 +370,7 @@ impl Studio3DState {
                         "is_group":n.is_group, "depth":row.depth, "visible":n.visible,
                         "effective_visible":row.visible, "selectable":n.selectable,
                         "transform":n.transform, "material":n.material,
-                        "curve":n.model.curve,"boolean":n.model.boolean,"bevel_edges":n.model.bevel_edges,
+                        "curve":n.model.curve,"primitive":n.model.primitive,"boolean":n.model.boolean,"bevel_edges":n.model.bevel_edges,
                         "polygons":n.model.cage.as_ref().map(|c|c.faces.len()),
                         "creases":n.model.cage.as_ref().map(|c|&c.creases),
                         "modifiers":n.modifiers, "base_triangles":n.base_mesh().triangle_count(),
@@ -1037,5 +1080,56 @@ mod tests {
         assert!(st.undo());
         assert!(st.agent_tool("studio3d__edit", request).is_err());
         assert_eq!(st.redo_stack.len(), 1);
+    }
+
+    #[test]
+    fn diagnose_preview_and_undoable_repair_preserve_history_and_selection_notice() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        st.active_preset = "default_cube".into();
+        let id = st.scene.selected_id.unwrap();
+        // Remove bevel, polygonize, warp one vertex to make faces non-planar.
+        run(
+            &mut st,
+            json!([
+                {"op":"remove_modifier","index":0},
+                {"op":"polygonize"},
+                {"op":"mesh_mode","mode":"vertex"},
+                {"op":"select_elements","ids":[0],"extend":false},
+                {"op":"move_elements","delta":[0.0,0.22,0.0]}
+            ]),
+        )
+        .unwrap();
+        let diag = st
+            .agent_tool(
+                "studio3d__diagnose",
+                json!({"id": id, "preview_repair": {"kind": "flatten_non_planar"}}),
+            )
+            .unwrap();
+        assert!(diag["diagnostics"]["non_planar_faces"].as_u64().unwrap() > 0);
+        assert!(diag["preview"]["changed"].as_bool().unwrap());
+        assert_eq!(
+            diag["preview"]["after"]["non_planar_faces"].as_u64().unwrap(),
+            0
+        );
+        // Apply undoable repair via shared edit op.
+        let repaired = run(
+            &mut st,
+            json!([{"op":"repair_mesh","repair":{"kind":"flatten_non_planar"}}]),
+        )
+        .unwrap();
+        assert_eq!(repaired["mesh_edit"]["selected_count"], 0);
+        assert!(
+            repaired["mesh_edit"]["selection_notice"]
+                .as_str()
+                .unwrap()
+                .contains("无法唯一映射")
+        );
+        let after = st.agent_tool("studio3d__diagnose", json!({"id": id})).unwrap();
+        assert_eq!(after["diagnostics"]["non_planar_faces"], 0);
+        // Undo restores the warped state.
+        assert!(st.undo());
+        let undone = st.agent_tool("studio3d__diagnose", json!({"id": id})).unwrap();
+        assert!(undone["diagnostics"]["non_planar_faces"].as_u64().unwrap() > 0);
     }
 }

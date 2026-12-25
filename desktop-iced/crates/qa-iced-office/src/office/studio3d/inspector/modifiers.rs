@@ -167,6 +167,12 @@ pub(super) fn card<'a>(st: &Studio3DState, node: &SceneNode, p: Palette) -> Elem
                 axis: Axis::X,
                 count: 3,
                 offset: gap
+            }),
+            add(RadialArray {
+                axis: Axis::Y,
+                count: 5,
+                radius: 0.25,
+                angle_deg: 360.0
             })
         ]
         .spacing(5)
@@ -397,6 +403,36 @@ pub(super) fn card<'a>(st: &Studio3DState, node: &SceneNode, p: Palette) -> Elem
                         offset,
                         count,
                     }
+                })),
+            RadialArray {
+                axis,
+                count,
+                radius,
+                angle_deg,
+            } => controls
+                .push(axes(axis, index, p, |axis| RadialArray {
+                    axis,
+                    count,
+                    radius,
+                    angle_deg,
+                }))
+                .push(param(st, p, index, "数量", count as f32, 1., |v| RadialArray {
+                    axis,
+                    count: v as u32,
+                    radius,
+                    angle_deg,
+                }))
+                .push(param(st, p, index, "半径 (m)", radius, 0.02, |radius| RadialArray {
+                    axis,
+                    count,
+                    radius,
+                    angle_deg,
+                }))
+                .push(param(st, p, index, "总角 (°)", angle_deg, 15., |angle_deg| RadialArray {
+                    axis,
+                    count,
+                    radius,
+                    angle_deg,
                 })),
         };
         body = body.push(

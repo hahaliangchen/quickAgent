@@ -322,8 +322,14 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         })
     }else{gizmo};
     let input = canvas(super::navigation::Navigation {
-        cage, viewport_aspect: st.viewport_aspect,
-        tool: st.tool, software, gizmo, revision: st.edit_revision, extend: st.extend_selection,
+        cage,
+        viewport_aspect: st.viewport_aspect,
+        tool: st.tool,
+        software,
+        gizmo,
+        orientation: super::orientation_cube::OrientationCube::new(st.scene.camera),
+        revision: st.edit_revision,
+        extend: st.extend_selection,
     })
         .width(Length::Fill)
         .height(Length::Fill);

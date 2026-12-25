@@ -56,6 +56,18 @@ pub enum Modifier {
         count: u32,
         offset: f32,
     },
+    RadialArray {
+        axis: Axis,
+        count: u32,
+        #[serde(default)]
+        radius: f32,
+        #[serde(default = "default_radial_angle")]
+        angle_deg: f32,
+    },
+}
+
+fn default_radial_angle() -> f32 {
+    360.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,6 +94,7 @@ impl Modifier {
             Self::Solidify { .. } => "实体化",
             Self::Mirror { .. } => "镜像",
             Self::Array { .. } => "阵列",
+            Self::RadialArray { .. } => "圆周阵列",
         }
     }
 
@@ -124,6 +137,19 @@ impl Modifier {
             Self::Array { count, offset, .. } => ensure!(
                 (2..=64).contains(&count) && (0.00001..=10000.).contains(&offset.abs()),
                 "阵列数量需为 2–64，间距需非零"
+            ),
+            Self::RadialArray {
+                count,
+                radius,
+                angle_deg,
+                ..
+            } => ensure!(
+                (2..=64).contains(&count)
+                    && radius.is_finite()
+                    && radius.abs() <= 10000.0
+                    && angle_deg.is_finite()
+                    && (1.0..=360.0).contains(&angle_deg.abs()),
+                "圆周阵列数量需为 2–64，角度 1°–360°"
             ),
         }
         Ok(())
@@ -174,6 +200,12 @@ impl Modifier {
                 count,
                 offset,
             } => copies(&mut mesh, axis, count, offset, false)?,
+            Self::RadialArray {
+                axis,
+                count,
+                radius,
+                angle_deg,
+            } => radial_copies(&mut mesh, axis, count, radius, angle_deg)?,
         }
         Ok(mesh)
     }
@@ -185,6 +217,7 @@ fn copies(mesh: &mut MeshData, axis: Axis, count: u32, offset: f32, mirror: bool
     let ni = mesh.indices.len();
     budget(nv * count as usize, ni / 3 * count as usize)?;
     for k in 1..count {
+        crate::eval_guard::check_cancelled()?;
         let base = mesh.vertices.len() as u32;
         for i in 0..nv {
             let mut v = mesh.vertices[i];
@@ -202,6 +235,56 @@ fn copies(mesh: &mut MeshData, axis: Axis, count: u32, offset: f32, mirror: bool
                 tri.swap(1, 2);
             }
             mesh.indices.extend(tri.map(|v| v + base));
+        }
+    }
+    mesh.recompute_aabb();
+    Ok(())
+}
+
+fn radial_copies(
+    mesh: &mut MeshData,
+    axis: Axis,
+    count: u32,
+    radius: f32,
+    angle_deg: f32,
+) -> Result<()> {
+    let nv = mesh.vertices.len();
+    let ni = mesh.indices.len();
+    budget(nv * count as usize, ni / 3 * count as usize)?;
+    let axis_vec = glam::Vec3::from_array(axis.vector(1.0));
+    let radial_shift = match axis {
+        Axis::Y | Axis::Z => glam::Vec3::new(radius, 0.0, 0.0),
+        Axis::X => glam::Vec3::new(0.0, radius, 0.0),
+    };
+    let full_circle = (angle_deg.abs() - 360.0).abs() < 1e-3;
+    let step_deg = if full_circle {
+        angle_deg / count as f32
+    } else {
+        angle_deg / (count - 1) as f32
+    };
+    let src_verts = std::mem::take(&mut mesh.vertices);
+    let src_idx = std::mem::take(&mut mesh.indices);
+    mesh.vertices.reserve(nv * count as usize);
+    mesh.indices.reserve(ni * count as usize);
+    for k in 0..count {
+        crate::eval_guard::check_cancelled()?;
+        let rot = glam::Quat::from_axis_angle(axis_vec, (k as f32 * step_deg).to_radians());
+        let base = mesh.vertices.len() as u32;
+        for v in &src_verts {
+            let p = rot * (glam::Vec3::from_array(v.pos) + radial_shift);
+            let n = (rot * glam::Vec3::from_array(v.normal)).normalize_or_zero();
+            mesh.vertices.push(crate::Vertex3D::new(
+                p.to_array(),
+                if n.length_squared() > 1e-6 {
+                    n.to_array()
+                } else {
+                    v.normal
+                },
+                v.uv,
+            ));
+        }
+        for &idx in &src_idx {
+            mesh.indices.push(base + idx);
         }
     }
     mesh.recompute_aabb();
@@ -253,9 +336,10 @@ impl SceneNode {
         let mut result = base.clone();
         let mut cage = self.model.cage.clone();
         if let Some(curve) = &self.model.curve {
-            cage = Some(curve.sweep()?);
+            cage = Some(crate::eval_guard::cached_sweep(curve)?);
         }
         for (i, item) in stack.iter().enumerate() {
+            crate::eval_guard::check_cancelled()?;
             item.modifier.validate()?;
             if !item.enabled {
                 continue;
@@ -362,6 +446,7 @@ impl SceneNode {
                 self.source_mesh = None;
                 self.model.cage = None;
                 self.model.curve = None;
+                self.model.primitive = None;
                 self.model.bevel_edges.clear();
                 self.modifiers.clear();
                 return Ok(());

@@ -87,6 +87,43 @@ pub fn bevel(
             }
             continue;
         }
+        if fan.len() == 4 && d == 2 {
+            let next = |a| fan.iter().find(|p| p.0 == a).map(|p| p.1);
+            let mut ordered = None;
+            for &(r0, r1) in fan {
+                if let (Some(r2), Some(r3)) = (next(r1), next(r1).and_then(next)) {
+                    let rays = [r0, r1, r2, r3];
+                    if next(r3) == Some(r0)
+                        && (0..4).all(|i| (i + 1..4).all(|j| rays[i] != rays[j]))
+                        && selected.contains(&key(v, r0))
+                        && selected.contains(&key(v, r2))
+                    {
+                        ordered = Some(rays);
+                        break;
+                    }
+                }
+            }
+            let rays = ordered.ok_or_else(|| anyhow::anyhow!("四邻接顶点仅支持对穿边倒角"))?;
+            let origin = c.positions[v].as_dvec3();
+            let dirs = rays.map(|i| (c.positions[i].as_dvec3() - origin).normalize_or_zero());
+            let n01 = dirs[0].cross(dirs[1]);
+            let n12 = dirs[1].cross(dirs[2]);
+            let n23 = dirs[2].cross(dirs[3]);
+            let n30 = dirs[3].cross(dirs[0]);
+            ensure!(
+                [n01, n12, n23, n30].iter().all(|n| n.length() > 1e-6),
+                "四邻接倒角面退化"
+            );
+            ensure!(
+                n01.normalize().dot(dirs[3]) < -1e-6
+                    && n12.normalize().dot(dirs[3]) < -1e-6
+                    && n23.normalize().dot(dirs[1]) < -1e-6
+                    && n30.normalize().dot(dirs[1]) < -1e-6,
+                "倒角需要外向凸角"
+            );
+            net.pass_through_4(v, rays, dirs, n, power);
+            continue;
+        }
         ensure!(fan.len() == 3 && d <= 3, "倒角端点需连接三条边");
         // Start immediately after the unselected sector, so rays 0..d
         // are selected. Each (outgoing, incoming) pair is one face sector.
@@ -236,6 +273,25 @@ impl Net {
             .insert(keys[1], (0..=n).map(|i| grid[0][i].0).collect());
         self.rows
             .insert(keys[2], (0..=n).map(|i| grid[n - i][0].0).collect());
+    }
+
+    fn pass_through_4(&mut self, v: usize, rays: [usize; 4], r: [DVec3; 4], n: usize, p: f64) {
+        let s01 = 1.0 / r[0].cross(r[1]).length();
+        let s12 = 1.0 / r[1].cross(r[2]).length();
+        let s23 = 1.0 / r[2].cross(r[3]).length();
+        let s30 = 1.0 / r[3].cross(r[0]).length();
+        let a = r[1] * s01.min(s12);
+        let b = r[3] * s23.min(s30);
+        let mut row = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let u = section([n - i, i, 0], p);
+            row.push(self.point(v, a * (1.0 - u[1]) + b * (1.0 - u[0])));
+        }
+        let rev = row.iter().rev().copied().collect();
+        self.rows.insert([v, rays[1]], vec![row[0]]);
+        self.rows.insert([v, rays[3]], vec![row[n]]);
+        self.rows.insert([v, rays[0]], row);
+        self.rows.insert([v, rays[2]], rev);
     }
 
     fn limit(&self, c: &Cage) -> f64 {
@@ -502,5 +558,60 @@ mod tests {
         assert!(bevel(&c, &all, 0.1, 1, 1.1, true).is_err());
         c.faces.pop();
         assert!(bevel(&c, &all, 0.1, 3, 0.5, true).is_err());
+    }
+
+    #[test]
+    fn bevel_across_four_valence_loop_cut_preserves_uv_and_creases() {
+        let mut c = cube();
+        c.uv = c
+            .faces
+            .iter()
+            .map(|f| {
+                f.iter()
+                    .map(|&i| Vec2::new(c.positions[i].x + c.positions[i].z, c.positions[i].y))
+                    .collect()
+            })
+            .collect();
+        // Loop cut across X=0 splits top/bottom/front/back faces, creating 4-valence junctions.
+        let top_edge = c
+            .edges()
+            .into_iter()
+            .find(|&[a, b]| {
+                c.positions[a].y > 0.5
+                    && c.positions[b].y > 0.5
+                    && c.positions[a].z > 0.5
+                    && c.positions[b].z > 0.5
+            })
+            .unwrap();
+        let mut cut = c;
+        cut.cut_strip(top_edge, 0.5).unwrap();
+        // Pick a cross edge on the cut ring as a sharp crease, and bevel the split top-front edge.
+        let cross_crease = cut
+            .edges()
+            .into_iter()
+            .find(|&[a, b]| {
+                cut.positions[a].x.abs() < 1e-4
+                    && cut.positions[b].x.abs() < 1e-4
+                    && cut.positions[a].y > 0.5
+                    && cut.positions[b].y > 0.5
+            })
+            .unwrap();
+        cut.creases.push(cross_crease);
+        let split_edges: Vec<[usize; 2]> = cut
+            .edges()
+            .into_iter()
+            .filter(|&[a, b]| {
+                cut.positions[a].y > 0.5
+                    && cut.positions[b].y > 0.5
+                    && cut.positions[a].z > 0.5
+                    && cut.positions[b].z > 0.5
+            })
+            .collect();
+        assert_eq!(split_edges.len(), 2);
+        let beveled = bevel(&cut, &split_edges, 0.15, 3, 0.5, true).unwrap();
+        watertight(&beveled);
+        assert_eq!(beveled.uv.len(), beveled.faces.len());
+        assert_eq!(beveled.creases.len(), 1);
+        assert!(beveled.edges().contains(&beveled.creases[0]));
     }
 }

@@ -17,8 +17,15 @@
           "items": {
             "type":"object", "additionalProperties":false, "required":["op"],
             "properties": {
-              "op":{"type":"string", "enum":["polygonize","bake_geometry","select_strip","set_crease","bevel_edges","add_curve","update_curve","set_boolean","clear_boolean","mesh_mode","select_elements","expand_elements","move_elements","scale_elements","extrude_faces","inset_faces","subdivide_edges","loop_cut","merge_vertices","fill_hole","delete_faces","select","toggle_select","select_all","select_box","group","ungroup","set_parent","clear_parent","rename","set_pivot","align","snap_grid","set_snap","ground","set_axis","scale_axis","deselect","add","add_modifier","update_modifier","set_modifier_enabled","move_modifier","remove_modifier","apply_modifiers","duplicate","delete","set_visible","translate","rotate","scale","reset_transform","set_color","set_metallic","set_roughness","set_texture","set_sun_intensity","set_sun_diameter","rotate_sun","set_ambient_intensity","set_reflection","set_bounce","rotate_environment","set_rect_light","remove_rect_light","undo","redo"]},
-              "mode":{"type":"string","enum":["vertex","edge","face"],"description":"mesh_mode enters base mesh editing; omit mode to exit"},
+              "op":{"type":"string", "enum":["polygonize","bake_geometry","select_strip","set_crease","bevel_edges","add_curve","update_curve","update_primitive","set_boolean","clear_boolean","mesh_mode","select_elements","expand_elements","move_elements","scale_elements","extrude_faces","inset_faces","subdivide_edges","loop_cut","merge_vertices","fill_hole","delete_faces","repair_mesh","select","toggle_select","select_all","select_box","group","ungroup","set_parent","clear_parent","rename","set_pivot","align","snap_grid","set_snap","set_snap_target","snap_to","set_view","ground","set_axis","scale_axis","deselect","add","add_modifier","update_modifier","set_modifier_enabled","move_modifier","remove_modifier","apply_modifiers","duplicate","delete","set_visible","translate","rotate","scale","reset_transform","set_color","set_metallic","set_roughness","set_texture","set_sun_intensity","set_sun_diameter","rotate_sun","set_ambient_intensity","set_reflection","set_bounce","rotate_environment","set_rect_light","remove_rect_light","undo","redo"]},
+              "primitive":{"type":"object","additionalProperties":false,"required":["kind"],"description":"update_primitive: non-destructively re-tune dimensions/segments of a parametric primitive (box, cylinder, sphere, cone, torus, plane)","properties":{"kind":{"type":"string","enum":["box","cylinder","sphere","cone","torus","plane"]},"width":{"type":"number","minimum":0.001,"maximum":1000},"height":{"type":"number","minimum":0.001,"maximum":1000},"depth":{"type":"number","minimum":0.001,"maximum":1000},"radius":{"type":"number","minimum":0.001,"maximum":1000},"radius_top":{"type":"number","minimum":0.001,"maximum":1000},"radius_bottom":{"type":"number","minimum":0.001,"maximum":1000},"major_radius":{"type":"number","minimum":0.001,"maximum":1000},"minor_radius":{"type":"number","minimum":0.001,"maximum":1000},"segments":{"type":"integer","minimum":3,"maximum":128},"rings":{"type":"integer","minimum":4,"maximum":64},"major_segments":{"type":"integer","minimum":6,"maximum":128},"minor_segments":{"type":"integer","minimum":4,"maximum":64},"uv_repeat":{"type":"number","minimum":0.01,"maximum":1000}}},
+              "repair":{"type":"object","additionalProperties":false,"required":["kind"],"description":"repair_mesh: local undoable topology repair preserving UV seams, creases, and outward normals","properties":{"kind":{"type":"string","enum":["auto_safe","remove_degenerate","recalculate_normals","flatten_non_planar","fill_boundary_holes","merge_by_distance"]},"threshold":{"type":"number","minimum":0.000001,"maximum":1.0}}},
+              "mode":{"type":"string","enum":["vertex","edge","face"],"description":"mesh_mode enters base mesh editing (omit to exit); snap_to chooses vertex, edge or face target"},
+              "target":{"type":"string","enum":["grid","vertex","edge","face"],"description":"set_snap_target: persistent snap target for drag and translate"},
+              "target_id":{"type":"integer","minimum":1,"description":"snap_to: target object ID to snap selected objects onto"},
+              "align_normal":{"type":"boolean","description":"snap_to (face mode): optionally align active object's local +Y up axis to the target face normal"},
+              "view":{"type":"string","enum":["front","back","right","left","top","bottom","iso"],"description":"set_view: standard camera orientation"},
+              "orthographic":{"type":"boolean","description":"set_view: override orthographic (default true for orthogonal views, false for iso)"},
               "ids":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":150000,"description":"select_elements: zero-based IDs in current mesh mode; empty clears, extend toggles"},
               "distance":{"type":"number","description":"extrude_faces: signed local meters along region normal; inset_faces: positive inward distance on a convex planar region"},
               "ratio":{"type":"number","minimum":0.001,"maximum":0.999,"description":"loop_cut from lower to higher seed-edge coordinate, default 0.5"},
@@ -36,9 +43,10 @@
               }},
               "to_index":{"type":"integer","minimum":0,"maximum":15,"description":"move_modifier final index"},
               "enabled":{"type":"boolean","description":"set_modifier_enabled"},
-              "modifier":{"type":"object","additionalProperties":false,"required":["kind"],"description":"add_modifier or update_modifier: supply a complete modifier, local units in meters. Bevel(width,segments) on box only; weighted_normal(weight); subdivision(levels) uses Loop; solidify(thickness); mirror(axis,offset); array(axis,count,offset).","properties":{
-                "kind":{"type":"string","enum":["bevel","weighted_normal","subdivision","solidify","mirror","array","catmull_clark","edge_bevel"]},
+              "modifier":{"type":"object","additionalProperties":false,"required":["kind"],"description":"add_modifier or update_modifier: supply a complete modifier, local units in meters. Bevel(width,segments) on box only; weighted_normal(weight); subdivision(levels) uses Loop; solidify(thickness); mirror(axis,offset); array(axis,count,offset); radial_array(axis,count,radius,angle_deg).","properties":{
+                "kind":{"type":"string","enum":["bevel","weighted_normal","subdivision","solidify","mirror","array","radial_array","catmull_clark","edge_bevel"]},
                 "axis":{"type":"string","enum":["x","y","z"]},"offset":{"type":"number","minimum":-10000,"maximum":10000},
+                "radius":{"type":"number","minimum":-10000,"maximum":10000},"angle_deg":{"type":"number","minimum":-360,"maximum":360},
                 "width":{"type":"number","minimum":0.00001,"maximum":100},"segments":{"type":"integer","minimum":1,"maximum":12},
                 "render_levels":{"type":"integer","minimum":1,"maximum":3},"simple":{"type":"boolean"},
                 "angle":{"type":"number","minimum":0,"maximum":180},"profile":{"type":"number","minimum":0,"maximum":1},"clamp":{"type":"boolean"},
@@ -82,8 +90,16 @@
     }}
   },
   {
+    "name":"studio3d__diagnose",
+    "description":"Inspect mesh topology health (watertight, open/non-manifold edges, degenerate/non-planar faces, inverted winding, UV seams, sharp creases) for a node or active selection, and optionally preview a local repair without mutating the scene.",
+    "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+      "id":{"type":"integer","minimum":1},
+      "preview_repair":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["auto_safe","remove_degenerate","recalculate_normals","flatten_non_planar","fill_boundary_holes","merge_by_distance"]},"threshold":{"type":"number","minimum":0.000001,"maximum":1.0}}}
+    }}
+  },
+  {
     "name":"studio3d__measure",
-    "description":"World-space bounds and size in meters for the selection or one/two IDs, with center distance, signed per-axis gap and box clearance for a pair. Bounding boxes are not mesh collision tests. Does not change selection.",
+    "description":"World-space bounds and size in meters for the selection or one/two IDs. For a pair, reports both AABB coarse metrics (center_distance, axis_gap, box_clearance, aabb_overlap) and exact BVH triangle-surface metrics (surface_distance, intersecting, relation: separated|aabb_overlap_only|touching|intersecting, closest_a, closest_b). Does not change selection.",
     "inputSchema":{"type":"object","additionalProperties":false,"properties":{
       "ids":{"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":{"type":"integer","minimum":1}}
     }}

@@ -116,6 +116,7 @@ impl Scene3D {
         let node = self.selected_node().context("未选择物体")?;
         let mut updated = node.clone();
         updated.source_mesh = None;
+        updated.model.primitive = None;
         updated.mesh = mesh;
         updated
             .set_modifiers(node.modifiers.clone())

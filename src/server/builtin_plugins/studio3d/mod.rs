@@ -278,7 +278,9 @@ pub(super) fn package() -> Result<Option<Package>> {
             .context("missing 3D tool name")?
             .to_owned();
         let permission = match name.as_str() {
-            "studio3d__get_scene" | CAPTURE | "studio3d__measure" => ToolPermission::ReadOnly,
+            "studio3d__get_scene" | CAPTURE | "studio3d__measure" | "studio3d__diagnose" => {
+                ToolPermission::ReadOnly
+            }
             "studio3d__edit" | SAVE_PROJECT | OPEN_PROJECT => ToolPermission::WorkspaceWrite,
             _ => bail!("unsupported 3D tool {name}"),
         };

@@ -157,3 +157,64 @@ fn live_curve_and_subdivision_output() -> Result<()> {
     assert!(s.selected_node().unwrap().model.cage.is_some());
     Ok(())
 }
+#[test]
+fn parametric_primitive_and_radial_array_recompute_non_destructively() -> Result<()> {
+    use crate::{Axis, ParametricPrimitive, PrimitiveKind};
+    use Edit::*;
+    let mut s = Scene3D::new("chair_test");
+    run(
+        &mut s,
+        vec![
+            Add {
+                kind: PrimitiveKind::Cylinder,
+            },
+            UpdatePrimitive {
+                primitive: ParametricPrimitive::Cylinder {
+                    radius_top: 0.025,
+                    radius_bottom: 0.025,
+                    height: 0.05,
+                    segments: 16,
+                },
+            },
+            AddModifier {
+                modifier: Modifier::RadialArray {
+                    axis: Axis::Y,
+                    count: 5,
+                    radius: 0.30,
+                    angle_deg: 360.0,
+                },
+            },
+        ],
+    )?;
+    let n = s.selected_node().unwrap();
+    let base_tris = n.base_mesh().triangle_count();
+    assert_eq!(n.mesh.triangle_count(), base_tris * 5);
+    assert!((n.mesh.aabb.max.x - 0.325).abs() < 1e-3, "{:?}", n.mesh.aabb);
+    // Adjust primitive height & radial wheelbase non-destructively (variant 2!)
+    run(
+        &mut s,
+        vec![
+            UpdatePrimitive {
+                primitive: ParametricPrimitive::Cylinder {
+                    radius_top: 0.03,
+                    radius_bottom: 0.03,
+                    height: 0.06,
+                    segments: 16,
+                },
+            },
+            UpdateModifier {
+                index: 0,
+                modifier: Modifier::RadialArray {
+                    axis: Axis::Y,
+                    count: 5,
+                    radius: 0.34,
+                    angle_deg: 360.0,
+                },
+            },
+        ],
+    )?;
+    let n2 = s.selected_node().unwrap();
+    assert!((n2.mesh.aabb.max.x - 0.37).abs() < 1e-3, "{:?}", n2.mesh.aabb);
+    assert!(((n2.mesh.aabb.max.y - n2.mesh.aabb.min.y) - 0.06).abs() < 1e-3);
+    Ok(())
+}

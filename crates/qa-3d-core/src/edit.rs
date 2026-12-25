@@ -58,6 +58,9 @@ pub enum Edit {
     UpdateCurve {
         curve: crate::curve::Curve,
     },
+    UpdatePrimitive {
+        primitive: crate::ParametricPrimitive,
+    },
     SetBoolean {
         operand: u64,
         operation: crate::boolean::BooleanOp,
@@ -112,6 +115,20 @@ pub enum Edit {
     },
     SetSnap {
         step: f32,
+    },
+    SetSnapTarget {
+        target: crate::SnapTarget,
+    },
+    SnapTo {
+        target_id: u64,
+        mode: crate::SnapTarget,
+        #[serde(default)]
+        align_normal: bool,
+    },
+    SetView {
+        view: crate::StandardView,
+        #[serde(default)]
+        orthographic: Option<bool>,
     },
     Group {},
     Ungroup {},
@@ -217,6 +234,9 @@ pub enum Edit {
         light: RectLight,
     },
     RemoveRectLight {},
+    RepairMesh {
+        repair: crate::RepairOp,
+    },
     Undo {},
     Redo {},
 }
@@ -302,6 +322,7 @@ impl Edit {
                 | Self::SelectAll {}
                 | Self::SelectBox { .. }
                 | Self::Deselect {}
+                | Self::SetView { .. }
         )
     }
 
@@ -362,6 +383,7 @@ impl Edit {
                     | Self::MergeVertices {}
                     | Self::FillHole {}
                     | Self::DeleteFaces {}
+                    | Self::RepairMesh { .. }
             )
         {
             scene.mesh_edit = None;
@@ -372,7 +394,8 @@ impl Edit {
             | Self::SetBoolean { .. }
             | Self::ClearBoolean {}
             | Self::AddCurve { .. }
-            | Self::UpdateCurve { .. }) => scene.model_edit(op)?,
+            | Self::UpdateCurve { .. }
+            | Self::UpdatePrimitive { .. }) => scene.model_edit(op)?,
             Self::SetCrease { .. } | Self::BevelEdges { .. } | Self::SelectStrip {} => {
                 unreachable!()
             }
@@ -403,6 +426,15 @@ impl Edit {
             Self::Ground {} => scene.place(None)?,
             Self::SnapGrid { step, axis } => scene.snap_grid(step, axis)?,
             Self::SetSnap { step } => scene.set_snap(step)?,
+            Self::SetSnapTarget { target } => scene.set_snap_target(target),
+            Self::SnapTo {
+                target_id,
+                mode,
+                align_normal,
+            } => scene.snap_to(target_id, mode, align_normal)?,
+            Self::SetView { view, orthographic } => {
+                scene.camera.set_standard_view(view, orthographic);
+            }
             Self::Group {} => scene.group_selection()?,
             Self::Ungroup {} => scene.ungroup()?,
             Self::SetParent { parent_id } => {
@@ -567,6 +599,24 @@ impl Edit {
                 scene.rect_light = Some(light);
             }
             Self::RemoveRectLight {} => scene.rect_light = None,
+            Self::RepairMesh { repair } => {
+                let node = selected(scene)?;
+                crate::diagnostics::apply_repair(node, repair)?;
+                let node_id = node.id;
+                let cage = node.model.cage.clone();
+                let base = node.base_mesh().clone();
+                if let Some(m) = scene.mesh_edit.as_mut()
+                    && m.object == node_id
+                {
+                    let next = if let Some(c) = cage.as_ref() {
+                        std::sync::Arc::new(crate::Topology::from_cage(c)?)
+                    } else {
+                        std::sync::Arc::new(crate::Topology::build(&base)?)
+                    };
+                    m.remap_to_topology(next, repair.label());
+                }
+                scene.bump_revision();
+            }
             Self::Undo {} | Self::Redo {} => {
                 anyhow::bail!("undo and redo must be standalone commands")
             }

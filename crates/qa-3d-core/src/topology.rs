@@ -213,6 +213,8 @@ pub struct MeshSelection {
     pub mode: Element,
     pub ids: BTreeSet<usize>,
     pub topology: Arc<Topology>,
+    /// Populated when a topology-changing operation cannot uniquely remap the prior selection.
+    pub notice: Option<String>,
 }
 impl MeshSelection {
     pub fn vertices(&self) -> BTreeSet<usize> {
@@ -265,7 +267,114 @@ impl MeshSelection {
                 }
             }
         }
+        self.notice = None;
         Ok(())
+    }
+    /// Traceably remap the current element selection onto a new topology by geometric match.
+    /// If any selected element disappears, splits, or matches ambiguously, clears the selection
+    /// and records an explicit reason in `self.notice` instead of selecting the wrong index.
+    pub(crate) fn remap_to_topology(&mut self, next: Arc<Topology>, reason: &str) {
+        let old = self.topology.clone();
+        if self.ids.is_empty() {
+            self.topology = next;
+            self.notice = None;
+            return;
+        }
+        let close = |a: Vec3, b: Vec3| {
+            let tol = 1e-5 * (1.0 + a.length().max(b.length()));
+            (a - b).length() <= tol
+        };
+        let mut mapped = BTreeSet::new();
+        let mut unique = true;
+        match self.mode {
+            Element::Vertex => {
+                for &id in &self.ids {
+                    let Some(&p) = old.positions.get(id) else {
+                        unique = false;
+                        break;
+                    };
+                    let hits: Vec<usize> = next
+                        .positions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &q)| close(p, q).then_some(i))
+                        .collect();
+                    if hits.len() != 1 || !mapped.insert(hits[0]) {
+                        unique = false;
+                        break;
+                    }
+                }
+            }
+            Element::Edge => {
+                for &id in &self.ids {
+                    let Some(&[a, b]) = old.edges.get(id) else {
+                        unique = false;
+                        break;
+                    };
+                    let (pa, pb) = (old.positions[a], old.positions[b]);
+                    let hits: Vec<usize> = next
+                        .edges
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &[na, nb])| {
+                            let (qa, qb) = (next.positions[na], next.positions[nb]);
+                            ((close(pa, qa) && close(pb, qb)) || (close(pa, qb) && close(pb, qa)))
+                                .then_some(i)
+                        })
+                        .collect();
+                    if hits.len() != 1 || !mapped.insert(hits[0]) {
+                        unique = false;
+                        break;
+                    }
+                }
+            }
+            Element::Face => {
+                let next_count = next.count(Element::Face);
+                for &id in &self.ids {
+                    if id >= old.count(Element::Face) {
+                        unique = false;
+                        break;
+                    }
+                    let old_pts: Vec<Vec3> = old.face(id).iter().map(|&v| old.positions[v]).collect();
+                    let hits: Vec<usize> = (0..next_count)
+                        .filter(|&nf| {
+                            let nface = next.face(nf);
+                            if nface.len() != old_pts.len() {
+                                return false;
+                            }
+                            let mut used = vec![false; nface.len()];
+                            old_pts.iter().all(|&op| {
+                                if let Some(pos) = nface
+                                    .iter()
+                                    .enumerate()
+                                    .find(|&(j, &nv)| !used[j] && close(op, next.positions[nv]))
+                                    .map(|(j, _)| j)
+                                {
+                                    used[pos] = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .collect();
+                    if hits.len() != 1 || !mapped.insert(hits[0]) {
+                        unique = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.topology = next;
+        if unique && mapped.len() == self.ids.len() {
+            self.ids = mapped;
+            self.notice = None;
+        } else {
+            self.ids.clear();
+            self.notice = Some(format!(
+                "{reason}后原选区无法唯一映射，已清空选区，请重新选择"
+            ));
+        }
     }
     pub(crate) fn expand(&mut self, axis: Option<Axis>) -> Result<()> {
         let t = &self.topology;
@@ -322,6 +431,7 @@ impl MeshSelection {
             Element::Vertex => anyhow::bail!("请选择边或面"),
         }
         self.ids = found;
+        self.notice = None;
         Ok(())
     }
 }
@@ -351,6 +461,7 @@ impl Scene3D {
             mode,
             ids: Default::default(),
             topology,
+            notice: None,
         });
         Ok(())
     }
@@ -358,5 +469,77 @@ impl Scene3D {
         self.mesh_edit
             .as_mut()
             .context("请先进入点、边或面编辑模式")
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+    use crate::{Edit, RepairOp, default_cube_scene};
+
+    #[test]
+    fn non_unique_or_modified_selection_clears_and_sets_notice() {
+        let mut s = default_cube_scene();
+        Edit::RemoveModifier { index: 0 }
+            .apply_to_draft(&mut s, false)
+            .unwrap();
+        Edit::Polygonize {}.apply_to_draft(&mut s, false).unwrap();
+        Edit::MeshMode {
+            mode: Some(Element::Vertex),
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        // Move vertex 0 upward to warp its incident quads into non-planar faces.
+        Edit::SelectElements {
+            ids: vec![0],
+            extend: false,
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        Edit::MoveElements {
+            delta: [0.0, 0.25, 0.0],
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        // Selection survives MoveElements cleanly.
+        assert_eq!(s.mesh_edit.as_ref().unwrap().ids, BTreeSet::from([0]));
+        assert!(s.mesh_edit.as_ref().unwrap().notice.is_none());
+
+        // Flattening non-planar faces moves vertex 0 so its old coordinate no longer matches.
+        // Traceable remap must clear selection and report an explicit notice instead of wrong index.
+        Edit::RepairMesh {
+            repair: RepairOp::FlattenNonPlanar {},
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        let m = s.mesh_edit.as_ref().unwrap();
+        assert!(
+            m.ids.is_empty(),
+            "modified vertex should clear selection instead of selecting a stale index"
+        );
+        assert!(
+            m.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("无法唯一映射")),
+            "expected explicit notice, got {:?}",
+            m.notice
+        );
+
+        // Selecting an unmoved vertex and running RecalculateNormals preserves selection uniquely.
+        Edit::SelectElements {
+            ids: vec![1],
+            extend: false,
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        assert!(s.mesh_edit.as_ref().unwrap().notice.is_none());
+        Edit::RepairMesh {
+            repair: RepairOp::RecalculateNormals {},
+        }
+        .apply_to_draft(&mut s, false)
+        .unwrap();
+        let m = s.mesh_edit.as_ref().unwrap();
+        assert_eq!(m.ids, BTreeSet::from([1]));
+        assert!(m.notice.is_none());
     }
 }

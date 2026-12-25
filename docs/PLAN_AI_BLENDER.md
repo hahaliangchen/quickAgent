@@ -54,9 +54,9 @@
 
 **演示要求：** 从低模建立椅壳、靠背、弯管、扶手和脚轮；AI 把扶手升高 30 mm，用户继续调整靠背曲率，其余组件保持不变。
 
-- [ ] **3.1 精确定位。** 补顶点/边/面吸附、标准视图与方向立方体、精确间距和穿插检查；区分包围盒粗筛与真实表面距离。先用已知距离、旋转后包围盒重叠但几何分离的样例验证。
-- [ ] **3.2 拓扑可靠性。** 按 G2 失败样例扩展倒角交汇和布尔容差；保留 UV 接缝、锐边、法线及可追溯的选择映射。映射不唯一时清空失效选择并说明原因，不静默选错边。补几何诊断和可预览、可撤销的局部修复。
-- [ ] **3.3 可复用参数。** 尺寸、截面、曲线和阵列参数可重调；保存椅子源工程和重放步骤。用两种尺寸变体证明不是一次性网格。按实际瓶颈补缓存、内存上限、取消和过期结果保护。
+- [x] **3.1 精确定位。** 补顶点/边/面吸附、标准视图与方向立方体、精确间距和穿插检查；区分包围盒粗筛与真实表面距离。先用已知距离、旋转后包围盒重叠但几何分离的样例验证。
+- [x] **3.2 拓扑可靠性。** 按 G2 失败样例扩展倒角交汇和布尔容差；保留 UV 接缝、锐边、法线及可追溯的选择映射。映射不唯一时清空失效选择并说明原因，不静默选错边。补几何诊断和可预览、可撤销的局部修复。
+- [x] **3.3 可复用参数。** 尺寸、截面、曲线和阵列参数可重调；保存椅子源工程和重放步骤。用两种尺寸变体证明不是一次性网格。按实际瓶颈补缓存、内存上限、取消和过期结果保护。
 
 **G3：** 用坐标差验证 30 mm，非目标部件的变换、材质、层级无变化；重开后可继续编辑，反复改参不产生裂缝或错误选区。交付四视图、关键连接处近景、修改前后参数差异、性能基线和限制清单。
 
@@ -114,7 +114,8 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
 | G2-A | 通过 | 基准办公桌最小样例与成品已通过实时 MCP + 射线穿孔数值 + 多视图图片验收 |
 | G2-B | 通过（无窗口实时 RPC 代测） | 真实插件、人工接管模拟、过期版本拒绝、撤销/重做、反向选边与原子回滚均已通过；待按需补一次真人 GUI + LLM 会话抽验 |
 | G2-C | 通过 | 已修复 `ExportPng` 泄露手柄/网格与缺失 `导出 OBJ` 按钮，重开、GLB/OBJ 回读与 22 项边界矩阵均已通过 |
-| G3 / G4 / G5 | 待确认后启动 | G2 实测闭环完成（仅余跨平台 Windows/macOS 与真人 GUI 会话未测）；确认是否立即进入第 3 轮人体工学椅（3.1 精确定位） |
+| G3 | 通过 | 3.1/3.2/3.3 全部完成；人体工学椅（标准版/行政版两变体、AI 扶手+30 mm、靠背腰托曲率编辑、重开继续编辑与性能基线）已通过实时 WGPU+MCP 验收 |
+| G4 / G5 | 待实测 | 第 3 轮已收口；下一轮进入第 4 轮（4.1 表面 PBR/UV/玻璃/金属/布料） |
 
 把结果追加在下方，别覆盖旧结论。状态只用「待实测 / 进行中 / 阻塞 / 通过」，拆开记录已通过与未验证的部分。跨会话不能只留一个临时截图 ID。
 
@@ -173,4 +174,55 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
   - qa-iced-office: 7 passed；qa-iced-state (studio3d): 30 passed（含 undo_back_to_saved_state_clears_dirty_and_redo_marks_dirty）；quickagent-iced (studio3d): 8 passed（含 studio3d_export_stem_prefers_saved_project_name_over_preset）；no_desktop_iced_source_exceeds_2000_lines: 1 passed
   - 实时无窗口复测（verify_polish.py）：(1) 改后 undo 使 project.unsaved 恢复 false 且无 discard_unsaved 直接重开成功；(2) HUD 徽章显示 "g2a-benchmark-desk · 写实光影 · 透视 · 8 对象 / 2356 面"，GLB/OBJ/MTL/PNG 自动导出为 g2a-benchmark-desk.*；(3) 电源线 90° 转折处顶部上拱由 +27 mm 降至 +3.2 mm，四视图与桌面截图均已复查（polish-evidence/polish-desktop-ui.png）。
 结论 / 下一步：G2 全部阻塞项与非阻塞收口项均已完成，可开始第 3 轮（3.1 精确定位）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 3 轮 3.1 精确定位
+源码改动（全层补齐）：
+  - 共享几何内核：crates/qa-3d-core/src/spatial/surface.rs（双 BVH 精确三角网格欧氏表面测距、严格穿插与内部包含检测）、spatial.rs（Relation/SnapTarget/PairDistance 扩展、snap_to 顶点/边/面吸附含法线贴齐、磁吸 snapped_delta）、scene.rs（StandardView 六向正交含精确 -90° 底视 + snap_target 字段 Q3D 向下兼容）、edit.rs、hierarchy.rs、lib.rs
+  - 桌面端 UI：desktop-iced/crates/qa-iced-office/src/office/studio3d/orientation_cube.rs（交互式 3D 方向立方体）、navigation.rs（方向立方体点击/悬停与 1/3/7/5 视图快捷键）、viewport.rs、mod.rs（标准视图按钮）、inspector/spatial.rs（包围盒净距 + 真实表面距/穿插状态 + 网格/顶点/边/面吸附与一键贴合）、editing.rs、update_studio3d.rs
+  - AI 工具与文档：src/server/builtin_plugins/studio3d/tools.json（67→70 edit ops：set_snap_target / snap_to / set_view，扩展 measure 描述）、SKILL.md
+验证结果：
+  - qa-3d-core: 63 passed（含 rotated_boxes_separate_aabb_overlap_from_true_surface_distance_and_penetration、vertex_edge_face_snap_places_objects_precisely_and_rejects_self）
+  - codex-workspace-mcp studio3d_native_tools: 2 passed；qa-iced-office: 8 passed（含 orientation_cube_hits_exact_standard_views_from_default_and_ortho_cameras）；qa-iced-state (studio3d): 30 passed；quickagent-iced (studio3d): 8 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 实时 WGPU + MCP 验收（verify_3_1.py）：运行时暴露 70 个 edit ops；两根 45° 旋转 1.0×0.10×0.10 m 斜杆实测 box_clearance=0.0 / aabb_overlap=true / surface_distance=0.0500 m / intersecting=false / relation=aabb_overlap_only；snap_to(face) 后 relation=touching / surface_distance=0.0，撤销精确恢复 0.0500 m；推入 2 cm 穿插后 relation=intersecting / intersecting=true；front/right/top/bottom/iso 标准视图不污染撤销栈；snap_target="vertex" 经 .q3d 保存重开完整保留；渲染截图 r3-1-evidence/r3-1-orientation-cube-and-spatial-ui.png 已逐项目视核验方向立方体与精确表面读数。
+下一批动作：执行 3.2 拓扑可靠性（倒角交汇/布尔容差、可追溯选择映射、几何诊断与可撤销局部修复）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 3 轮 3.2 拓扑可靠性
+源码改动（全层补齐）：
+  - 共享几何内核：crates/qa-3d-core/src/bevel.rs（支持环切四价对穿倒角 pass_through_4，保留 UV 连续性与交叉折痕）、boolean.rs（自适应容差重试 [2e-7, 1e-6, 5e-6] 应对近共面/薄壁数值精度问题）、model.rs（环切追踪映射选边倒角，不唯一时明确报错拒绝）、topology.rs（MeshSelection.notice 与 remap_to_topology 几何追溯映射，无法唯一映射时清空选区并记录原因）、diagnostics.rs（MeshDiagnostics / RepairOp / RepairPreview 与六类可预览、可撤销局部修复，含 64 步全邻域 Newell 平面投影整平）、edit.rs（Edit::RepairMesh 保持 mesh_edit 并触发追溯映射）、lib.rs
+  - 桌面端 UI：desktop-iced/crates/qa-iced-state/src/state/studio3d.rs（repair_preview 与 PreviewRepair 消息）、editing.rs（studio3d__diagnose 只读工具、mesh_edit.selection_notice 透出与单测）、update_studio3d.rs（非破坏性修复预览）、qa-iced-office/src/office/studio3d/inspector/diagnostics.rs（拓扑诊断与局部修复卡片）、inspector.rs、inspector/elements.rs（选区清空提示横幅）
+  - AI 工具与文档：src/server/builtin_plugins/studio3d/{plugin.json,mod.rs,tools.json,SKILL.md}（新增只读工具 studio3d__diagnose，共 7 个工具入口；studio3d__edit 增至 71 个操作，含 repair_mesh）
+验证结果：
+  - qa-3d-core: 67 passed（含 bevel_across_four_valence_loop_cut_preserves_uv_and_creases、near_coplanar_tolerance_recovers_cleanly、diagnostics_and_repairs_fix_open_holes_inverted_winding_and_non_planar_quads、non_unique_or_modified_selection_clears_and_sets_notice）
+  - codex-workspace-mcp studio3d_native_tools: 2 passed；qa-iced-office: 9 passed；qa-iced-state (studio3d): 31 passed（含 diagnose_preview_and_undoable_repair_preserve_history_and_selection_notice）；quickagent-iced (studio3d): 8 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 实时 WGPU + MCP 验收（verify_3_2.py）：运行时暴露 7 个工具入口与 71 个 edit ops；默认立方体环切形成四价交汇 + 标折痕 + 选边倒角后 studio3d__diagnose 实测 watertight=true / non_manifold_edges=0 / sharp_edges=1；扭曲顶点制造非平面面 -> diagnose+preview 预测 1→0 -> repair_mesh 执行后选区自动清空并透出 selection_notice -> 撤销恢复非平面 / 重做恢复健康 -> .q3d 保存重开完整保留；桌面截图 r3-2-evidence/r3-2-diagnostics-and-selection-notice.png 已目视核验。
+下一批动作：执行 3.3 可复用参数（参数化基元尺寸/截面、圆周阵列、求值缓存/内存上限/协作式取消）并完成 G3 人体工学椅建模与验收。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / 第 3 轮 3.3 可复用参数 & G3 人体工学椅完整验收
+源码改动（全层补齐）：
+  - 共享几何内核：crates/qa-3d-core/src/eval_guard.rs（16 MiB 上限曲线扫掠缓存 cached_sweep + 协作式取消令牌 with_cancel_flag / check_cancelled）、model.rs（ParametricPrimitive 支持 Box/Cylinder/Sphere/Cone/Torus/Plane 尺寸与分段非破坏性重调及 Edit::UpdatePrimitive）、modifier.rs（Modifier::RadialArray 圆周阵列，支持轴向/数量/半径/总角）、scene.rs（add_primitive 绑定参数化规格）、curve.rs / catmull.rs / boolean.rs（长循环协作式取消点）、topology/ops.rs（手改三角网格自动解绑基元）、edit.rs、lib.rs
+  - 桌面端 UI：desktop-iced/crates/qa-iced-state/src/state/studio3d.rs（geometry_cancel 协作取消句柄）、editing.rs（get_scene 透出 primitive 参数）、update_studio3d.rs（CancelGeometry 触发真实协作取消 + 过期 token 保护）、qa-iced-office/src/office/studio3d/inspector/authoring.rs（参数化几何体尺寸与分段面板）、modifiers.rs（圆周阵列快捷按钮与参数编辑）
+  - AI 工具与文档：src/server/builtin_plugins/studio3d/{tools.json,SKILL.md}（studio3d__edit 增至 72 个操作，新增 update_primitive 与 modifier.radial_array）
+输入工程、命令或可重放步骤：
+  - 可重放脚本：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/run_g3_chair.py
+  - 源工程与变体：scratch/g3-data/workspace/chat-assets/{g3-ergonomic-chair.q3d, g3-ergonomic-chair-edited.q3d, g3-chair-variant-standard.q3d, g3-chair-variant-executive.q3d}（每个约 28–29 KB）
+期望 → 实测（尺寸、视觉、性能、撤销、重开）：
+  - 全件结构与拓扑健康：15 个网格对象 / 2 个逻辑分组（扶手升降组、底座与脚轮组），共 4784 渲染三角面（椅壳、靠背、头枕均采用低模四边形笼 + Catmull-Clark 视口 1 级 / 出图 2 级；五星脚与脊柱/扶手弯管为贝塞尔路径；五星脚与 5 脚轮采用 RadialArray(5)；左右扶手采用 Mirror X）。15/15 网格经 studio3d__diagnose 全项 watertight=true、0 开放边、0 非流形边、0 退化面、法线外向；脚轮底面实测 min_y = -1.86e-9 m（零悬空贴地），轮-轴/轴-五星脚/扶手外套-伸缩柱/伸缩柱-托垫全部零间隙衔接。
+  - AI 精准抬高扶手 +30 mm：仅选中「扶手升降组」平移 +0.030 m，实测扶手升降组（0.63625→0.66625）、扶手升降柱（0.625→0.655）、扶手托垫（0.706→0.736）精确变化 +30.000 mm（dX=0、dZ=0）；其余 14 个非目标节点的变换、材质、父子层级、可见性、修改器与包围盒逐字段比对 100% 未变；伸缩柱与固定弯管保持机械嵌套无脱节。
+  - 人工调整靠背曲率：同场景进入「人体工学靠背」顶点编辑模式，选腰部中环 6 顶点前移 +32 mm，max_z 由 -0.2033 变为 -0.1793（+24 mm 细分后腰托弧度），watertight=true、0 裂缝/非流形，扶手高度 0.736 m 保持不变；撤销/重做精准往返。
+  - 重开与两尺寸变体：保存重开 g3-ergonomic-chair-edited.q3d 撤销栈按规范清空，重开后继续调靠背 Catmull-Clark 视口细分 1→2（176→704 面）并撤销回 176 面通过。从标准版（轮距 r=0.30 m / 气杆 h=0.28 m / 底托 0.46×0.44 m / 扶手垫 0.085×0.250 m / 底跨 0.5927 m）仅凭 update_primitive + update_curve + update_modifier(radial_array) + translate 切换至高大行政版（r=0.35 m / h=0.34 m / 底托 0.52×0.48 m / 扶手垫 0.100×0.280 m / 底跨 0.6832 m / 总高 1.2100 m），脚轮仍精确贴地 Y=0.000 m，并完成 GLB (331 KB) / OBJ+MTL (831 KB) 导出验证。
+  - 性能基线（Linux x86_64 / AMD Radeon 880M/890M / WGPU 离屏 debug 构建）：整椅构建 628.5 ms、AI 抬扶手 +30 mm 22.9 ms、靠背曲率编辑 68.6 ms、切行政版变体 23.7 ms、四视图渲染 176.5 ms、保存 .q3d 21.3 ms、重开 .q3d 3202.7 ms、导出 GLB 224.7 ms、导出 OBJ 228.5 ms。
+测试结果 / 证据图：
+  - qa-3d-core: 70 passed（含 cooperative_cancel_flag_aborts_curve_and_subdivision、sweep_cache_reuses_entries_and_respects_memory_cap、parametric_primitive_and_radial_array_recompute_non_destructively）
+  - codex-workspace-mcp studio3d_native_tools: 2 passed；qa-iced-office: 9 passed；qa-iced-state (studio3d): 31 passed；quickagent-iced (studio3d): 8 passed；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 9 张证据图（均已逐张目视核验）：scratch/g3-evidence/g3-{1..9}-*.png（基线四视图、扶手/底座/靠背连接近景、+30 mm 后扶手近景、编辑后四视图与靠背曲率近景、桌面参数化 Inspector 界面、高大行政版四视图）
+已知限制 / 未测范围：
+  - (1) `diagnose_mesh` 对圆柱/倒角等带 UV 接缝的网格会统计同坐标多 UV 槽为 `duplicate_vertices`，Inspector 会给出温和提示「存在可局部修复项」（不影响 `watertight=true` 与零开放/非流形边）；(2) `RadialArray` 与 `Mirror` 输出三角网格且不自动焊接重叠缝；(3) 参数化基元转为多边形或手改顶点后自动解绑 `primitive` 规格；(4) 本次在 Linux 离屏 WGPU 验证，Windows / macOS 三端与真实桌面交互窗口尚未实测。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：第 3 轮（3.1 精确定位、3.2 拓扑可靠性、3.3 可复用参数）与 G3 人体工学椅验收已全部通过；可提交第 3 轮成果，随后进入第 4 轮（4.1 表面材质与 UV）。
 ```

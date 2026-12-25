@@ -1,14 +1,16 @@
 //! One input layer for the native shader and the letterboxed software preview.
 use super::gizmo::{Gizmo, Handle};
+use super::orientation_cube::OrientationCube;
 use crate::state::{Message, Studio3DMessage as Msg, ViewportTool};
 use iced::widget::canvas::{self, Action};
 use iced::{Event, Point, Rectangle, Renderer, Theme, keyboard, mouse};
-use qa_3d_core::Edit;
+use qa_3d_core::{Edit, StandardView};
 
 #[derive(Default)]
 pub(super) struct Navigation {
     pub cage: Option<super::elements::Cage>,
     pub gizmo: Option<Gizmo>,
+    pub orientation: OrientationCube,
     pub revision: u64,
     pub extend: bool,
     pub tool: ViewportTool,
@@ -117,12 +119,39 @@ impl canvas::Program<Message> for Navigation {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                 if state.is_none()
                     && cursor.is_over(image)
-                    && modifiers.is_empty()
-                    && matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("f")) =>
+                    && modifiers.is_empty() =>
             {
-                publish(Msg::FocusSelected(aspect))
+                match key.as_ref() {
+                    keyboard::Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                        publish(Msg::FocusSelected(aspect))
+                    }
+                    keyboard::Key::Character(c) if c == "1" => publish(Msg::Edit(Edit::SetView {
+                        view: StandardView::Front,
+                        orthographic: Some(true),
+                    })),
+                    keyboard::Key::Character(c) if c == "3" => publish(Msg::Edit(Edit::SetView {
+                        view: StandardView::Right,
+                        orthographic: Some(true),
+                    })),
+                    keyboard::Key::Character(c) if c == "7" => publish(Msg::Edit(Edit::SetView {
+                        view: StandardView::Top,
+                        orthographic: Some(true),
+                    })),
+                    keyboard::Key::Character(c) if c == "5" => publish(Msg::ToggleProjection),
+                    _ => None,
+                }
             }
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+                let start = cursor.position_over(image)?;
+                if *button == mouse::Button::Left
+                    && state.is_none()
+                    && let Some(view) = self.orientation.hit(image, start)
+                {
+                    return publish(Msg::Edit(Edit::SetView {
+                        view,
+                        orthographic: Some(true),
+                    }));
+                }
                 let tool = match button {
                     mouse::Button::Left => self.tool,
                     mouse::Button::Right | mouse::Button::Middle => ViewportTool::Pan,
@@ -130,7 +159,6 @@ impl canvas::Program<Message> for Navigation {
                 };
                 // Both the press and every motion use WINDOW coordinates, even outside
                 // the image. Only picking and zoom anchors need image-local positions.
-                let start = cursor.position_over(image)?;
                 if state.is_none() {
                     let handle = if *button == mouse::Button::Left
                         && tool != ViewportTool::BoxSelect
@@ -155,7 +183,10 @@ impl canvas::Program<Message> for Navigation {
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let Some(drag) = state.as_mut() else {
-                    return self.gizmo.map(|_| Action::request_redraw());
+                    if self.gizmo.is_some() || OrientationCube::contains_region(image, *position) {
+                        return Some(Action::request_redraw());
+                    }
+                    return None;
                 };
                 if drag.revision != self.revision {
                     *state = None;
@@ -292,6 +323,10 @@ impl canvas::Program<Message> for Navigation {
                     .with_width(1.5),
             );
         }
+        let hovered_cube = cursor
+            .position_over(image)
+            .and_then(|pt| self.orientation.hit(image, pt));
+        self.orientation.draw(&mut frame, image, hovered_cube);
         vec![frame.into_geometry()]
     }
 
@@ -301,12 +336,19 @@ impl canvas::Program<Message> for Navigation {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        let image = self.image_bounds(bounds);
         if state.is_some() {
             mouse::Interaction::Grabbing
-        } else if self.tool == ViewportTool::BoxSelect && cursor.is_over(self.image_bounds(bounds))
+        } else if cursor
+            .position_over(image)
+            .and_then(|pt| self.orientation.hit(image, pt))
+            .is_some()
+        {
+            mouse::Interaction::Pointer
+        } else if self.tool == ViewportTool::BoxSelect && cursor.is_over(image)
         {
             mouse::Interaction::Crosshair
-        } else if cursor.is_over(self.image_bounds(bounds)) {
+        } else if cursor.is_over(image) {
             mouse::Interaction::Grab
         } else {
             mouse::Interaction::default()

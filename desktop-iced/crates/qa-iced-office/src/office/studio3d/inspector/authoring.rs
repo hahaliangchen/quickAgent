@@ -5,7 +5,7 @@ use iced::{
     widget::{column, row},
 };
 use qa_3d_core::{
-    Edit, SceneNode,
+    Edit, ParametricPrimitive, SceneNode,
     boolean::BooleanOp,
     curve::{Curve, HandleMode, Profile},
 };
@@ -15,6 +15,9 @@ pub(super) fn card<'a>(st: &Studio3DState, n: &SceneNode, p: Palette) -> Element
     let button = |name, cmd| mini_btn(name, false, p, edit(cmd));
     if let Some(c) = &n.model.curve {
         body = body.push(path(st, c, p));
+    }
+    if let Some(prim) = &n.model.primitive {
+        body = body.push(primitive_params(st, prim, p));
     }
     if st.scene.secondary_ids.is_empty() {
         if let Some(cage) = &n.model.cage {
@@ -82,6 +85,102 @@ pub(super) fn card<'a>(st: &Studio3DState, n: &SceneNode, p: Palette) -> Element
     }
     body.into()
 }
+fn primitive_params<'a>(
+    st: &Studio3DState,
+    prim: &ParametricPrimitive,
+    p: Palette,
+) -> Element<'a, Message> {
+    let mut body = column![section_title("参数化几何体 · 尺寸与分段", p)].spacing(5);
+    let param = |label: &'static str, v: f32, step: f32, f: fn(&mut ParametricPrimitive, f32)| {
+        field(st, p, 2000, label, v, step, move |val| {
+            let mut next = prim.clone();
+            f(&mut next, val);
+            Edit::UpdatePrimitive { primitive: next }
+        })
+    };
+    match *prim {
+        ParametricPrimitive::Box { width, height, depth } => {
+            body = body
+                .push(param("宽 X (m)", width, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Box { width, .. } = pr { *width = v; }
+                }))
+                .push(param("高 Y (m)", height, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Box { height, .. } = pr { *height = v; }
+                }))
+                .push(param("深 Z (m)", depth, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Box { depth, .. } = pr { *depth = v; }
+                }));
+        }
+        ParametricPrimitive::Cylinder { radius_top, radius_bottom, height, segments } => {
+            body = body
+                .push(param("顶半径 m", radius_top, 0.01, |pr, v| {
+                    if let ParametricPrimitive::Cylinder { radius_top, .. } = pr { *radius_top = v; }
+                }))
+                .push(param("底半径 m", radius_bottom, 0.01, |pr, v| {
+                    if let ParametricPrimitive::Cylinder { radius_bottom, .. } = pr { *radius_bottom = v; }
+                }))
+                .push(param("高度 (m)", height, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Cylinder { height, .. } = pr { *height = v; }
+                }))
+                .push(param("分段", segments as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Cylinder { segments, .. } = pr { *segments = v as u32; }
+                }));
+        }
+        ParametricPrimitive::Sphere { radius, segments, rings } => {
+            body = body
+                .push(param("半径 (m)", radius, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Sphere { radius, .. } = pr { *radius = v; }
+                }))
+                .push(param("经度段", segments as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Sphere { segments, .. } = pr { *segments = v as u32; }
+                }))
+                .push(param("纬度环", rings as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Sphere { rings, .. } = pr { *rings = v as u32; }
+                }));
+        }
+        ParametricPrimitive::Cone { radius, height, segments } => {
+            body = body
+                .push(param("底半径 m", radius, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Cone { radius, .. } = pr { *radius = v; }
+                }))
+                .push(param("高度 (m)", height, 0.02, |pr, v| {
+                    if let ParametricPrimitive::Cone { height, .. } = pr { *height = v; }
+                }))
+                .push(param("分段", segments as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Cone { segments, .. } = pr { *segments = v as u32; }
+                }));
+        }
+        ParametricPrimitive::Torus { major_radius, minor_radius, major_segments, minor_segments } => {
+            body = body
+                .push(param("主半径 m", major_radius, 0.01, |pr, v| {
+                    if let ParametricPrimitive::Torus { major_radius, .. } = pr { *major_radius = v; }
+                }))
+                .push(param("管半径 m", minor_radius, 0.005, |pr, v| {
+                    if let ParametricPrimitive::Torus { minor_radius, .. } = pr { *minor_radius = v; }
+                }))
+                .push(param("主分段", major_segments as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Torus { major_segments, .. } = pr { *major_segments = v as u32; }
+                }))
+                .push(param("管分段", minor_segments as f32, 1., |pr, v| {
+                    if let ParametricPrimitive::Torus { minor_segments, .. } = pr { *minor_segments = v as u32; }
+                }));
+        }
+        ParametricPrimitive::Plane { width, depth, uv_repeat } => {
+            body = body
+                .push(param("宽 X (m)", width, 0.1, |pr, v| {
+                    if let ParametricPrimitive::Plane { width, .. } = pr { *width = v; }
+                }))
+                .push(param("深 Z (m)", depth, 0.1, |pr, v| {
+                    if let ParametricPrimitive::Plane { depth, .. } = pr { *depth = v; }
+                }))
+                .push(param("UV 重复", uv_repeat, 0.5, |pr, v| {
+                    if let ParametricPrimitive::Plane { uv_repeat, .. } = pr { *uv_repeat = v; }
+                }));
+        }
+    }
+    body.into()
+}
+
 fn path<'a>(st: &Studio3DState, c: &Curve, p: Palette) -> Element<'a, Message> {
     let i = st.curve_point.min(c.points.len() - 1);
     let update = |curve| edit(Edit::UpdateCurve { curve });

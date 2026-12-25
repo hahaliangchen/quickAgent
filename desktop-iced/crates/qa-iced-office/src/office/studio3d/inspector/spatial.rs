@@ -4,12 +4,13 @@ use crate::state::{Message, Studio3DMessage, Studio3DState};
 use crate::theme::{Palette, flat_surface, rgba};
 use crate::views::{mono_font, ui_font};
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length};
-use qa_3d_core::{Anchor, Axis, Edit};
+use iced::{Alignment, Color, Element, Length};
+use qa_3d_core::{Anchor, Axis, Edit, Relation, SnapTarget};
 
 pub(super) fn card(st: &Studio3DState, p: Palette) -> Element<'_, Message> {
     let ink = rgba(p.ink_2);
     let active = st.scene.snap_step;
+    let target_mode = st.scene.snap_target;
     let mut card = column![section_title("尺寸与吸附 · 世界坐标 (m)", p)].spacing(6);
     if let Ok(m) = st.scene.measure(None) {
         let [x, y, z] = m.size.to_array();
@@ -20,18 +21,59 @@ pub(super) fn card(st: &Studio3DState, p: Palette) -> Element<'_, Message> {
                 .color(ink),
         );
         if let Some(pair) = m.pair {
-            card = card.push(
-                text(format!(
-                    "中心距 {:.3} · 包围盒净距 {:.3}",
-                    pair.center_distance, pair.box_clearance
-                ))
-                .size(10.5)
-                .font(ui_font())
-                .shaping(text::Shaping::Advanced)
-                .color(ink),
-            );
+            let (rel_text, rel_color) = match pair.relation {
+                Relation::Separated => ("几何分离", Color::from_rgb8(26, 138, 72)),
+                Relation::AabbOverlapOnly => ("仅包围盒重叠 · 表面未接触", Color::from_rgb8(37, 99, 235)),
+                Relation::Touching => ("表面贴合", Color::from_rgb8(180, 110, 20)),
+                Relation::Intersecting => ("发生穿插！", Color::from_rgb8(198, 45, 45)),
+            };
+            card = card
+                .push(
+                    text(format!(
+                        "中心距 {:.3} · 包围盒净距 {:.3}",
+                        pair.center_distance, pair.box_clearance
+                    ))
+                    .size(10.5)
+                    .font(ui_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(ink),
+                )
+                .push(
+                    text(format!(
+                        "真实表面距 {:.4} m · {rel_text}",
+                        pair.surface_distance
+                    ))
+                    .size(10.5)
+                    .font(ui_font())
+                    .shaping(text::Shaping::Advanced)
+                    .color(rel_color),
+                );
         }
         if m.ids.len() > 1 {
+            if let Some(ref_id) = st.scene.transform_target().map(|n| n.id) {
+                let snap_to = |label, mode| {
+                    mini_btn(
+                        label,
+                        false,
+                        p,
+                        edit(Edit::SnapTo {
+                            target_id: ref_id,
+                            mode,
+                            align_normal: false,
+                        }),
+                    )
+                };
+                card = card
+                    .push(section_title("吸附到最后选中的物体", p))
+                    .push(
+                        row![
+                            snap_to("贴合顶点", SnapTarget::Vertex),
+                            snap_to("贴合边", SnapTarget::Edge),
+                            snap_to("贴合面", SnapTarget::Face),
+                        ]
+                        .spacing(4),
+                    );
+            }
             card = card.push(section_title("对齐到最后选中的物体", p));
             for axis in Axis::ALL {
                 let align =
@@ -54,13 +96,31 @@ pub(super) fn card(st: &Studio3DState, p: Palette) -> Element<'_, Message> {
         }
     }
     let set = |label, step| mini_btn(label, active == step, p, edit(Edit::SetSnap { step }));
+    let set_target = |t: SnapTarget| {
+        mini_btn(
+            t.label(),
+            target_mode == t,
+            p,
+            edit(Edit::SetSnapTarget { target: t }),
+        )
+    };
     let step = if active > 0. { active } else { 0.1 };
     card = card
         .push(
-            text("移动吸附 · 拖动与相对位移")
+            text("吸附目标 · 拖动与相对位移")
                 .size(10.5)
                 .font(ui_font())
+                .shaping(text::Shaping::Advanced)
                 .color(ink),
+        )
+        .push(
+            row![
+                set_target(SnapTarget::Grid),
+                set_target(SnapTarget::Vertex),
+                set_target(SnapTarget::Edge),
+                set_target(SnapTarget::Face),
+            ]
+            .spacing(4),
         )
         .push(
             row![

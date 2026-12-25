@@ -408,6 +408,7 @@ impl Curve {
 
     /// Sweep into shared rings with per-corner UV seams. Closed paths ignore caps.
     pub fn sweep(&self) -> Result<Cage> {
+        crate::eval_guard::check_cancelled()?;
         let rows = self.samples()?;
         let min_radius = rows.iter().map(|r| r.attrs.x).fold(f32::INFINITY, f32::min);
         let section = self.section(min_radius)?;
