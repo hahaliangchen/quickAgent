@@ -169,6 +169,8 @@ pub struct Studio3DPipeline {
     line_buf: Option<wgpu::Buffer>,
     line_vertex_count: u32,
     target_is_srgb: bool,
+    viewport_pt: Option<crate::viewport_pt::ViewportPathTracer>,
+    pt_active: bool,
 }
 
 impl Studio3DPipeline {
@@ -986,7 +988,18 @@ impl Studio3DPipeline {
             line_buf: None,
             line_vertex_count: 0,
             target_is_srgb: target_format.is_srgb(),
+            viewport_pt: crate::viewport_pt::ViewportPathTracer::try_new(device, target_format),
+            pt_active: false,
         }
+    }
+
+    pub fn has_viewport_pathtracer(&self) -> bool {
+        self.viewport_pt.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pt_bvh_build_count(&self) -> u64 {
+        self.viewport_pt.as_ref().map(|pt| pt.bvh_build_count()).unwrap_or(0)
     }
 
 
@@ -1270,6 +1283,18 @@ impl Studio3DPipeline {
         motion_key: Option<u64>,
     ) {
         let size = (viewport_w.max(1), viewport_h.max(1));
+        if scene.shading == ShadingMode::PathTraced
+            && let Some(pt) = self.viewport_pt.as_mut()
+        {
+            self.pt_active = true;
+            self.motion_active = false;
+            self.present_only = false;
+            let done = pt.prepare(device, queue, scene, size.0, size.1, viewport_aspect, limit);
+            self.sample = Sample::new(done);
+            self.sample_limit = limit;
+            return;
+        }
+        self.pt_active = false;
         self.motion_active = motion_key.is_some();
         self.sample_limit = limit;
         if motion_key.is_none() {
@@ -1682,6 +1707,13 @@ impl Studio3DPipeline {
             return;
         }
 
+        if self.pt_active
+            && let Some(pt) = &self.viewport_pt
+        {
+            pt.encode_and_present(encoder, target, clip_x, clip_y, clip_w, clip_h);
+            return;
+        }
+
         if !self.present_only {
             self.render_scene(encoder);
             if self.motion_active
@@ -1698,6 +1730,9 @@ impl Studio3DPipeline {
     pub(crate) fn reset_samples(&mut self) {
         if let Some(h) = self.history.as_mut() {
             *h.completed.get_mut() = 0;
+        }
+        if let Some(pt) = self.viewport_pt.as_mut() {
+            pt.reset();
         }
     }
 

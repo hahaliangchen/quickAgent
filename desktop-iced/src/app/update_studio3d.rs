@@ -805,8 +805,12 @@ impl QuickAgentApp {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
                             let evaluated = scene.export_geometry()?;
-                            let rendered =
-                                qa_3d_core::render_pathtrace(&evaluated, opts, Some(cancel.as_ref()))?;
+                            let exec = qa_3d_renderer::render_scene_pathtraced_gpu_or_cpu(
+                                &evaluated,
+                                opts,
+                                Some(cancel.as_ref()),
+                            )?;
+                            let rendered = exec.output;
                             let png_out = dir.join(format!("{stem}-pathtrace.png"));
                             rendered.write_png(&png_out)?;
                             if write_exr {
@@ -821,6 +825,8 @@ impl QuickAgentApp {
                                 rendered.total_ms,
                                 rendered.denoised,
                                 write_exr,
+                                exec.engine,
+                                exec.device_name,
                             ))
                         })
                         .await
@@ -828,14 +834,19 @@ impl QuickAgentApp {
                         .and_then(|r| r.map_err(|e| format!("{e:#}")))
                     },
                     |r| match r {
-                        Ok((out, w, h, samples, total_ms, denoised, exr)) => {
+                        Ok((out, w, h, samples, total_ms, denoised, exr, engine, device)) => {
+                            let mode = if engine == "wgpu_compute_pathtracer_v1" {
+                                format!("GPU 路径追踪 [{device}]")
+                            } else {
+                                "CPU 路径追踪".to_string()
+                            };
                             let flags = format!(
                                 "{}{}",
                                 if denoised { " · 降噪" } else { "" },
                                 if exr { " · +EXR" } else { "" }
                             );
                             Message::Studio3D(Studio3DMessage::OfflineRenderFinished(
-                                format!("离线路径追踪 {w}×{h}（{samples} spp{flags} · {total_ms:.0} ms）"),
+                                format!("{mode} {w}×{h}（{samples} spp{flags} · {total_ms:.0} ms）"),
                                 Ok(out),
                             ))
                         }

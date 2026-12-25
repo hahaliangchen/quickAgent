@@ -4,7 +4,7 @@ use crate::{PbrMaterial, ProceduralTex, Scene3D, scene::TextureImage};
 use glam::{Vec2, Vec3};
 
 #[derive(Clone, Copy)]
-pub(super) struct Tri {
+pub struct Tri {
     pub v0: Vec3,
     pub e1: Vec3,
     pub e2: Vec3,
@@ -22,12 +22,12 @@ pub(super) struct Tri {
 }
 
 #[derive(Clone, Copy)]
-struct BvhNode {
-    min: Vec3,
-    max: Vec3,
+pub struct BvhNode {
+    pub min: Vec3,
+    pub max: Vec3,
     /// When `count > 0`, `first` is start index in `tri_indices`. Otherwise `first` is left child (`first + 1` is right).
-    first: u32,
-    count: u32,
+    pub first: u32,
+    pub count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -41,10 +41,10 @@ pub(super) struct Hit {
     pub front_face: bool,
 }
 
-pub(super) struct TraceScene {
+pub struct TraceScene {
     pub tris: Vec<Tri>,
-    tri_indices: Vec<u32>,
-    nodes: Vec<BvhNode>,
+    pub tri_indices: Vec<u32>,
+    pub nodes: Vec<BvhNode>,
     pub materials: Vec<PbrMaterial>,
     pub cast_shadows: Vec<bool>,
     pub textures: Vec<TextureImage>,
@@ -131,7 +131,15 @@ impl TraceScene {
         }
     }
 
-    pub fn intersect(&self, orig: Vec3, dir: Vec3, t_min: f32, mut t_max: f32) -> Option<Hit> {
+    /// Return triangles reordered directly by `tri_indices` so GPU BVH leaves can index `0..count` contiguously.
+    pub fn ordered_tris(&self) -> Vec<Tri> {
+        self.tri_indices
+            .iter()
+            .map(|&idx| self.tris[idx as usize])
+            .collect()
+    }
+
+    pub(super) fn intersect(&self, orig: Vec3, dir: Vec3, t_min: f32, mut t_max: f32) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -290,6 +298,42 @@ impl TraceScene {
                 let bands = 0.5 + 0.5 * (world_pos.y * 420.0).sin();
                 let speck = noise2(uv * 28.0);
                 base = (base * (0.88 + 0.14 * bands + 0.08 * (speck - 0.5))).clamp(Vec3::ZERO, Vec3::ONE);
+            }
+            ProceduralTex::ForestWallpaper => {
+                let u = uv.x.clamp(0.0, 1.0);
+                let v = (1.0 - uv.y).clamp(0.0, 1.0);
+                let sky = Vec3::new(0.94, 0.90, 0.72)
+                    .lerp(Vec3::new(0.50, 0.70, 0.88), ((v - 0.42) * 2.0).clamp(0.0, 1.0));
+                let canopy_n = fbm2(Vec2::new(u * 14.0, v * 10.0));
+                let foliage = Vec3::new(0.11, 0.24, 0.08).lerp(Vec3::new(0.40, 0.50, 0.18), canopy_n);
+                let mut col = foliage.lerp(
+                    sky,
+                    smoothstep(0.45, 0.94, v) * (0.35 + 0.65 * noise2(Vec2::new(u * 7.5, v * 5.0))),
+                );
+                let trail_center = 0.52 + (0.35 - v) * 0.35;
+                let on_trail = (-((u - trail_center) * 4.8).powi(2)).exp();
+                let ground = Vec3::new(0.18, 0.25, 0.10).lerp(Vec3::new(0.62, 0.46, 0.28), on_trail * 0.88);
+                col = ground.lerp(col, smoothstep(0.25, 0.40, v));
+                for layer in 0..2 {
+                    let freq = if layer == 1 { 14.0 } else { 9.0 };
+                    let phase = if layer == 1 { 0.63 } else { 0.19 };
+                    let tg = (u * freq + phase).fract();
+                    let tid = (u * freq + phase).floor();
+                    let tw = (if layer == 1 { 0.055 } else { 0.085 })
+                        + hash21(Vec2::new(tid, layer as f32 + 2.0)) * 0.06;
+                    let td = (tg - 0.5).abs();
+                    let mask = (1.0 - smoothstep(tw - 0.03, tw + 0.03, td)) * smoothstep(0.18, 0.30, v);
+                    let tc = Vec3::new(0.22, 0.16, 0.11) * (0.68 + 0.55 * hash21(Vec2::new(tid, 7.0)));
+                    col = col.lerp(tc, mask * if layer == 1 { 0.52 } else { 0.84 });
+                }
+                let sun = (-((Vec2::new(u, v) - Vec2::new(0.52, 0.68)) * Vec2::new(2.2, 2.6)).length()).exp();
+                base = (col + Vec3::new(0.42, 0.32, 0.14) * sun).clamp(Vec3::ZERO, Vec3::ONE);
+            }
+            ProceduralTex::FrostedWindow => {
+                let frost = fbm2(Vec2::new(uv.x * 16.0, uv.y * 16.0));
+                let grad = Vec3::new(0.84, 0.90, 0.96).lerp(Vec3::new(0.98, 0.99, 1.0), uv.y.clamp(0.0, 1.0));
+                base = (grad * (0.94 + 0.08 * frost)).clamp(Vec3::ZERO, Vec3::ONE);
+                rough = rough.max(0.32);
             }
             ProceduralTex::Plaster => {
                 let p = Vec2::new(world_pos.x + world_pos.z * 0.73, world_pos.y);

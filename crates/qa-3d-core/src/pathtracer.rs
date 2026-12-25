@@ -8,7 +8,8 @@ mod denoise;
 
 use crate::{ExportBackground, LightKind, PbrMaterial, Scene3D, ToneMapping};
 use anyhow::{Context, Result, bail, ensure};
-use bvh::{TraceScene, srgb_to_linear_vec};
+pub use bvh::{BvhNode, TraceScene, Tri};
+use bvh::srgb_to_linear_vec;
 use denoise::{GuideAov, atrous_denoise};
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -266,16 +267,7 @@ pub fn render_pathtrace(
         0.0
     };
 
-    let exposure_mul = 2.0_f32.powf(eval_scene.exposure_ev.clamp(-6.0, 6.0));
-    let mut display_rgba = Vec::with_capacity(npix * 4);
-    for px in &linear_hdr {
-        let lin = Vec3::new(px[0], px[1], px[2]) * exposure_mul;
-        let mapped = tonemap(lin, eval_scene.tone_mapping);
-        display_rgba.push((linear_to_srgb(mapped.x) * 255.0).round().clamp(0.0, 255.0) as u8);
-        display_rgba.push((linear_to_srgb(mapped.y) * 255.0).round().clamp(0.0, 255.0) as u8);
-        display_rgba.push((linear_to_srgb(mapped.z) * 255.0).round().clamp(0.0, 255.0) as u8);
-        display_rgba.push((px[3] * 255.0).round().clamp(0.0, 255.0) as u8);
-    }
+    let display_rgba = tonemap_linear_to_rgba8(&linear_hdr, eval_scene.exposure_ev, eval_scene.tone_mapping);
 
     Ok(PathTraceOutput {
         width: opts.width,
@@ -454,7 +446,7 @@ fn eval_direct_lights(
         .lerp(albedo, mat.metallic);
 
     let sun_half_rad = (scene.sun_diameter_deg.clamp(0.0, 12.0).to_radians() * 0.5).tan();
-    for (idx, light) in scene.lights.iter().take(4).enumerate() {
+    for (idx, light) in scene.lights.iter().take(8).enumerate() {
         if light.intensity <= 0.0 {
             continue;
         }
@@ -680,6 +672,25 @@ fn linear_to_srgb(c: f32) -> f32 {
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// Convert linear HDR RGBA pixels to display-ready sRGB RGBA8 bytes using the exact studio tone mapper.
+pub fn tonemap_linear_to_rgba8(
+    linear_hdr: &[[f32; 4]],
+    exposure_ev: f32,
+    tone_mapping: ToneMapping,
+) -> Vec<u8> {
+    let exposure_mul = 2.0_f32.powf(exposure_ev.clamp(-6.0, 6.0));
+    let mut display_rgba = Vec::with_capacity(linear_hdr.len() * 4);
+    for px in linear_hdr {
+        let lin = Vec3::new(px[0], px[1], px[2]) * exposure_mul;
+        let mapped = tonemap(lin, tone_mapping);
+        display_rgba.push((linear_to_srgb(mapped.x) * 255.0).round().clamp(0.0, 255.0) as u8);
+        display_rgba.push((linear_to_srgb(mapped.y) * 255.0).round().clamp(0.0, 255.0) as u8);
+        display_rgba.push((linear_to_srgb(mapped.z) * 255.0).round().clamp(0.0, 255.0) as u8);
+        display_rgba.push((px[3] * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    display_rgba
 }
 
 pub fn write_exr(path: &Path, width: u32, height: u32, linear_hdr: &[[f32; 4]]) -> Result<()> {

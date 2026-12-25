@@ -1,7 +1,8 @@
-//! Offline CPU path-tracing job (Batch 5.1), isolated from WGPU preview & undo history.
+//! Offline path-tracing job (WGPU compute GPU/iGPU with CPU fallback), isolated from preview & undo history.
 use crate::state::Studio3DState;
 use anyhow::{Result, ensure};
-use qa_3d_core::{ExportBackground, PathTraceOptions, Scene3D, render_pathtrace};
+use qa_3d_core::{ExportBackground, PathTraceOptions, Scene3D};
+use qa_3d_renderer::render_scene_pathtraced_gpu_or_cpu;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -82,7 +83,8 @@ impl OfflineJob {
             denoise,
             background,
         };
-        let output = render_pathtrace(&evaluated, opts, cancel)?;
+        let exec = render_scene_pathtraced_gpu_or_cpu(&evaluated, opts, cancel)?;
+        let output = exec.output;
         let png = output.encode_png()?;
 
         let mut exr_saved: Option<String> = None;
@@ -101,7 +103,8 @@ impl OfflineJob {
 
         let meta = json!({
             "revision": self.revision,
-            "engine": "cpu_pathtracer_v1",
+            "engine": exec.engine,
+            "device": exec.device_name,
             "width": output.width,
             "height": output.height,
             "samples": output.samples,
@@ -157,7 +160,15 @@ mod tests {
         let (_meta_b, png_b) = job_b.render().unwrap();
 
         assert_eq!(png_a, png_b, "fixed seed offline renders must be byte-identical");
-        assert_eq!(meta_a["engine"], "cpu_pathtracer_v1");
+        assert!(
+            matches!(
+                meta_a["engine"].as_str(),
+                Some("wgpu_compute_pathtracer_v1" | "cpu_pathtracer_v1")
+            ),
+            "unexpected offline engine: {}",
+            meta_a["engine"]
+        );
+        assert!(meta_a["device"].is_string());
         assert_eq!(meta_a["denoised"], true);
         assert_eq!(st.visual_signature(), sig);
         assert_eq!(st.edit_revision, rev);

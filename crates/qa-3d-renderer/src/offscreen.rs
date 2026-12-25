@@ -101,9 +101,11 @@ fn create_offscreen_device() -> Result<SharedOffscreenDevice> {
     let (device, queue) = block_on_simple(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("qa_3d_offscreen_device"),
         required_features: wgpu::Features::empty(),
-        // Match Iced's two-group device even on adapters allowing more.
+        // Match Iced's two-group device while allowing compute path tracing (7 storage buffers).
         required_limits: wgpu::Limits {
             max_bind_groups: 2,
+            max_storage_buffers_per_shader_stage: 8
+                .min(adapter.limits().max_storage_buffers_per_shader_stage),
             ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         },
         ..Default::default()
@@ -248,34 +250,62 @@ impl Offscreen3DRenderer {
 
         let t_render = Instant::now();
         let aspect = w as f32 / h as f32;
-        let limit = if samples == 1 { 0 } else { samples };
-        // A submit separates uniform writes. A single combined command buffer
-        // would make every pass see the last jitter. Only read back the final image.
-        for _ in 1..samples {
+        let is_pt = scene.shading == qa_3d_core::ShadingMode::PathTraced
+            && self.pipeline.has_viewport_pathtracer();
+        let mut encoder = if is_pt {
+            let pt_target = if motion.is_some() { 0 } else { samples.max(4) };
+            loop {
+                if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    bail!("出图已取消");
+                }
+                let done = self
+                    .pipeline
+                    .prepare_preview(&self.device, &self.queue, scene, (w, h), aspect, 0, pt_target);
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("qa_3d_offscreen_pt_encoder"),
+                    });
+                self.pipeline.render(&mut enc, &color_view, 0, 0, w, h);
+                if pt_target == 0 || done >= pt_target {
+                    break enc;
+                }
+                self.queue.submit(Some(enc.finish()));
+            }
+        } else {
+            let limit = if samples == 1 { 0 } else { samples };
+            // A submit separates uniform writes. A single combined command buffer
+            // would make every pass see the last jitter. Only read back the final image.
+            for _ in 1..samples {
+                if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    bail!("出图已取消");
+                }
+                self.pipeline
+                    .prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                self.pipeline.render_scene(&mut encoder);
+                self.pipeline.accumulate(&mut encoder);
+                self.queue.submit(Some(encoder.finish()));
+            }
             if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
                 bail!("出图已取消");
             }
-            self.pipeline.prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.pipeline.render_scene(&mut encoder);
-            self.pipeline.accumulate(&mut encoder);
-            self.queue.submit(Some(encoder.finish()));
-        }
-        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
-            bail!("出图已取消");
-        }
-        if let Some(key) = motion {
-            self.pipeline.prepare_interactive(&self.device, &self.queue, scene, (w,h), aspect, key);
-        } else {
-            self.pipeline.prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
-        }
+            if let Some(key) = motion {
+                self.pipeline
+                    .prepare_interactive(&self.device, &self.queue, scene, (w, h), aspect, key);
+            } else {
+                self.pipeline
+                    .prepare_sample(&self.device, &self.queue, scene, w, h, aspect, 0, limit);
+            }
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("qa_3d_offscreen_encoder"),
-            });
-        self.pipeline.render(&mut encoder, &color_view, 0, 0, w, h);
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("qa_3d_offscreen_encoder"),
+                });
+            self.pipeline.render(&mut enc, &color_view, 0, 0, w, h);
+            enc
+        };
         let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
 
         let t_read = Instant::now();
@@ -930,5 +960,122 @@ mod tests {
         assert_eq!(rgba.len(), 256 * 160 * 4);
         let bright = rgba.chunks_exact(4).filter(|p| p[0] > 235 && p[1] > 200).count();
         assert!(bright > 20, "emissive orb + point lights should produce bright lit pixels");
+    }
+
+    #[test]
+    fn viewport_pathtraced_mode_caches_bvh_converges_and_renders() {
+        let mut r = Offscreen3DRenderer::new().unwrap();
+        assert!(
+            r.pipeline.has_viewport_pathtracer(),
+            "offscreen renderer should enable GPU viewport path tracer"
+        );
+        let mut s = qa_3d_core::workstation_lab_scene();
+        s.shading = qa_3d_core::ShadingMode::PathTraced;
+
+        let dump_dir = std::env::var("QA_3D_DUMP_PT_DIR").ok();
+        let (w, h, target_spp) = if dump_dir.is_some() {
+            (640, 360, 24)
+        } else {
+            (256, 144, 8)
+        };
+        let aspect = w as f32 / h as f32;
+        let tex = r.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pt_vp_test_tex"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+
+        // Interactive drag frames should build BVH once and NEVER rebuild across camera orbit
+        let t_drag = Instant::now();
+        for yaw_delta in [0.0f32, 6.0, 12.0, 18.0] {
+            s.camera.yaw_deg = 32.0 + yaw_delta;
+            r.pipeline.prepare_interactive(&r.device, &r.queue, &s, (w, h), aspect, 1);
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            r.pipeline.render(&mut enc, &view, 0, 0, w, h);
+            r.queue.submit(Some(enc.finish()));
+        }
+        let _ = r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(READBACK_TIMEOUT) });
+        let drag_4frames_ms = t_drag.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            r.pipeline.pt_bvh_build_count(),
+            1,
+            "orbiting camera in PathTraced mode must reuse cached GPU BVH without rebuilding"
+        );
+
+        // Stationary progressive accumulation converges 2 spp per tick until target_spp
+        s.camera.yaw_deg = qa_3d_core::workstation_lab_scene().camera.yaw_deg;
+        let t_conv = Instant::now();
+        let mut ticks = 0u32;
+        let mut last_done = 0u32;
+        while last_done < target_spp {
+            let done = r
+                .pipeline
+                .prepare_preview(&r.device, &r.queue, &s, (w, h), aspect, 10, target_spp);
+            assert!(done > last_done, "progressive path trace must advance samples");
+            last_done = done;
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            r.pipeline.render(&mut enc, &view, 0, 0, w, h);
+            r.queue.submit(Some(enc.finish()));
+            ticks += 1;
+        }
+        let _ = r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(READBACK_TIMEOUT) });
+        let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(last_done, target_spp);
+        assert_eq!(r.pipeline.pt_bvh_build_count(), 1);
+
+        // Next call after convergence stays at target_spp with zero rebuild
+        let settled = r
+            .pipeline
+            .prepare_preview(&r.device, &r.queue, &s, (w, h), aspect, 10, target_spp);
+        assert_eq!(settled, target_spp);
+
+        // Render full RGBA via Offscreen3DRenderer to verify ForestWallpaper + GPU tonemap presentation
+        let rgba = r.render_samples(&s, w, h, target_spp).unwrap();
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let green_pixels = rgba
+            .chunks_exact(4)
+            .filter(|p| p[1] > p[0].saturating_add(20) && p[1] > 70)
+            .count();
+        assert!(
+            green_pixels > 50,
+            "PathTraced viewport should render plant foliage and forest monitor wallpaper"
+        );
+
+        // Geometry edit triggers a single BVH rebuild
+        s.nodes[0].transform.position[1] += 0.01;
+        r.pipeline.prepare_interactive(&r.device, &r.queue, &s, (w, h), aspect, 2);
+        assert_eq!(r.pipeline.pt_bvh_build_count(), 2);
+
+        eprintln!(
+            "[VP-PT] {}x{} | 4 interactive drag frames: {:.1}ms ({:.1}ms/frame) | progressive {}spp ({} ticks): {:.1}ms ({:.1}ms/tick) | bvh_builds=1->2",
+            w, h, drag_4frames_ms, drag_4frames_ms / 4.0, target_spp, ticks, conv_ms, conv_ms / ticks.max(1) as f64
+        );
+
+        if let Some(dir) = dump_dir {
+            let out = std::path::PathBuf::from(dir).join("viewport_pt_preview.png");
+            let pt_out = qa_3d_core::PathTraceOutput {
+                width: w,
+                height: h,
+                samples: target_spp,
+                max_bounces: 5,
+                seed: 42,
+                denoised: true,
+                triangles: 0,
+                rays_traced: 0,
+                linear_hdr: Vec::new(),
+                display_rgba: rgba,
+                bvh_build_ms: 0.0,
+                trace_ms: 0.0,
+                denoise_ms: 0.0,
+                total_ms: 0.0,
+            };
+            pt_out.write_png(&out).unwrap();
+        }
     }
 }
