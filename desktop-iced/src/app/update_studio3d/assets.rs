@@ -481,9 +481,10 @@ pub(super) fn handle_asset_library(st: &mut Studio3DState, args: Value) -> Resul
             overwrite,
             ..
         } => {
-            let warnings = st.scene.export_node_warnings();
+            let eval_scene = st.render_scene();
+            let warnings = eval_scene.export_node_warnings();
             if let Some(out_str) = export_path {
-                let (baked_scene, _) = st.scene.export_geometry_checked(confirm_bake)?;
+                let (baked_scene, _) = eval_scene.export_geometry_checked(confirm_bake)?;
                 let out_path = PathBuf::from(&out_str);
                 if out_path.exists() && !overwrite {
                     bail!("导出文件已存在；覆盖需要传 overwrite: true");

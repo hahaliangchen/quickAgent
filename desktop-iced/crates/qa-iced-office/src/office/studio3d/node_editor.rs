@@ -20,13 +20,17 @@ struct VisualNode {
     subtitle: String,
     accent: Color,
     pos: Point,
-    inputs: Vec<u32>,
+    /// Named input slots (`slot_name`, `connected_source_id`), rendered on the left edge so users
+    /// can drag a Bézier wire from any output socket directly onto any input socket.
+    input_slots: Vec<(&'static str, Option<u32>)>,
     is_output: bool,
 }
 
 struct NodeGraphCanvas {
     nodes: Vec<VisualNode>,
     selected_id: Option<u32>,
+    pan: [f32; 2],
+    zoom: f32,
     bg: Color,
     card_bg: Color,
     ink1: Color,
@@ -34,13 +38,58 @@ struct NodeGraphCanvas {
 }
 
 impl NodeGraphCanvas {
-    const NODE_W: f32 = 132.0;
-    const NODE_H: f32 = 54.0;
+    const NODE_W: f32 = 136.0;
+    const NODE_H: f32 = 56.0;
 
-    fn hit_node(&self, pos: Point) -> Option<u32> {
+    fn world_to_screen(&self, p: Point) -> Point {
+        Point::new(p.x * self.zoom + self.pan[0], p.y * self.zoom + self.pan[1])
+    }
+
+    fn screen_to_world(&self, p: Point) -> Point {
+        let z = self.zoom.max(0.25);
+        Point::new((p.x - self.pan[0]) / z, (p.y - self.pan[1]) / z)
+    }
+
+    fn output_socket_screen(&self, n: &VisualNode) -> Point {
+        self.world_to_screen(Point::new(n.pos.x + Self::NODE_W, n.pos.y + 32.0))
+    }
+
+    fn input_socket_screen(&self, n: &VisualNode, slot_i: usize) -> Point {
+        self.world_to_screen(Point::new(n.pos.x, n.pos.y + 26.0 + slot_i as f32 * 14.0))
+    }
+
+    fn hit_output_socket(&self, screen_pos: Point) -> Option<u32> {
+        for n in self.nodes.iter().rev() {
+            if n.is_output {
+                continue;
+            }
+            if self.output_socket_screen(n).distance(screen_pos) <= 11.0 {
+                return Some(n.id);
+            }
+        }
+        None
+    }
+
+    fn hit_input_socket(&self, screen_pos: Point, exclude_id: u32) -> Option<(u32, &'static str, Point)> {
+        for n in self.nodes.iter().rev() {
+            if n.id == exclude_id {
+                continue;
+            }
+            for (slot_i, &(slot_name, _)) in n.input_slots.iter().enumerate() {
+                let pt = self.input_socket_screen(n, slot_i);
+                if pt.distance(screen_pos) <= 14.0 {
+                    return Some((n.id, slot_name, pt));
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_node(&self, screen_pos: Point) -> Option<u32> {
+        let w = self.screen_to_world(screen_pos);
         for n in self.nodes.iter().rev() {
             let r = Rectangle::new(n.pos, Size::new(Self::NODE_W, Self::NODE_H));
-            if r.contains(pos) {
+            if r.contains(w) {
                 return Some(n.id);
             }
         }
@@ -48,9 +97,16 @@ impl NodeGraphCanvas {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CanvasDrag {
+    MoveNode { id: u32, world_offset: Point },
+    Wire { source_id: u32, cursor: Point },
+    Pan { last: Point },
+}
+
 #[derive(Default)]
 struct DragNodeState {
-    dragging: Option<(u32, Point)>, // (node_id, offset from node top-left)
+    drag: Option<CanvasDrag>,
 }
 
 impl canvas::Program<Message> for NodeGraphCanvas {
@@ -66,34 +122,108 @@ impl canvas::Program<Message> for NodeGraphCanvas {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
+                // 1. Output socket hit -> start interactive Bézier wire drag
+                if let Some(src_id) = self.hit_output_socket(pos) {
+                    state.drag = Some(CanvasDrag::Wire {
+                        source_id: src_id,
+                        cursor: pos,
+                    });
+                    return Some(Action::request_redraw().and_capture());
+                }
+                // 2. Node card hit -> select and start moving node
                 if let Some(nid) = self.hit_node(pos) {
                     let node_pos = self.nodes.iter().find(|n| n.id == nid)?.pos;
-                    state.dragging = Some((nid, Point::new(pos.x - node_pos.x, pos.y - node_pos.y)));
+                    let w = self.screen_to_world(pos);
+                    state.drag = Some(CanvasDrag::MoveNode {
+                        id: nid,
+                        world_offset: Point::new(w.x - node_pos.x, w.y - node_pos.y),
+                    });
                     return Some(
                         Action::publish(Message::Studio3D(Studio3DMessage::SelectGraphNode(Some(nid))))
                             .and_capture(),
                     );
                 }
-                Some(Action::publish(Message::Studio3D(Studio3DMessage::SelectGraphNode(None))).and_capture())
-            }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                let (nid, off) = state.dragging?;
-                let local_x = (position.x - bounds.x - off.x).clamp(8.0, (bounds.width - Self::NODE_W - 8.0).max(8.0));
-                let local_y = (position.y - bounds.y - off.y).clamp(8.0, (bounds.height - Self::NODE_H - 8.0).max(8.0));
+                // 3. Empty canvas hit -> start panning canvas & clear selection
+                state.drag = Some(CanvasDrag::Pan { last: pos });
                 Some(
-                    Action::publish(Message::Studio3D(Studio3DMessage::MoveGraphNode(
-                        nid,
-                        [local_x, local_y],
-                    )))
-                    .and_capture(),
+                    Action::publish(Message::Studio3D(Studio3DMessage::SelectGraphNode(None)))
+                        .and_capture(),
                 )
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Window(iced::window::Event::Unfocused)
-                if state.dragging.is_some() =>
-            {
-                state.dragging = None;
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let local = Point::new(position.x - bounds.x, position.y - bounds.y);
+                match state.drag? {
+                    CanvasDrag::MoveNode { id, world_offset } => {
+                        let w = self.screen_to_world(local);
+                        let wx = (w.x - world_offset.x).clamp(-600.0, 1400.0);
+                        let wy = (w.y - world_offset.y).clamp(-400.0, 900.0);
+                        Some(
+                            Action::publish(Message::Studio3D(Studio3DMessage::MoveGraphNode(
+                                id,
+                                [wx, wy],
+                            )))
+                            .and_capture(),
+                        )
+                    }
+                    CanvasDrag::Wire { source_id, .. } => {
+                        state.drag = Some(CanvasDrag::Wire {
+                            source_id,
+                            cursor: local,
+                        });
+                        Some(Action::request_redraw().and_capture())
+                    }
+                    CanvasDrag::Pan { last } => {
+                        let dx = local.x - last.x;
+                        let dy = local.y - last.y;
+                        state.drag = Some(CanvasDrag::Pan { last: local });
+                        Some(
+                            Action::publish(Message::Studio3D(Studio3DMessage::PanNodeEditor([
+                                dx, dy,
+                            ])))
+                            .and_capture(),
+                        )
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let drag = state.drag.take()?;
+                if let CanvasDrag::Wire { source_id, cursor: last_pos } = drag {
+                    let drop_pos = cursor.position_in(bounds).unwrap_or(last_pos);
+                    if let Some((target_id, slot, _)) = self.hit_input_socket(drop_pos, source_id) {
+                        return Some(
+                            Action::publish(Message::Studio3D(Studio3DMessage::WireGraphNode {
+                                target_id,
+                                slot: slot.into(),
+                                source_id: Some(source_id),
+                            }))
+                            .and_capture(),
+                        );
+                    }
+                    return Some(Action::request_redraw().and_capture());
+                }
                 Some(Action::capture())
+            }
+            Event::Window(iced::window::Event::Unfocused)
+            | Event::Mouse(mouse::Event::CursorLeft)
+                if state.drag.is_some() =>
+            {
+                state.drag = None;
+                Some(Action::request_redraw())
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                cursor.position_in(bounds)?;
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => *y / 32.0,
+                };
+                if lines.abs() > 0.001 {
+                    Some(
+                        Action::publish(Message::Studio3D(Studio3DMessage::ZoomNodeEditor(lines)))
+                            .and_capture(),
+                    )
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -101,7 +231,7 @@ impl canvas::Program<Message> for NodeGraphCanvas {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -110,9 +240,11 @@ impl canvas::Program<Message> for NodeGraphCanvas {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.bg);
 
-        // Subtle dot/grid background
-        let grid = 24.0;
-        let mut gx = grid;
+        // Grid background scaled with zoom & pan
+        let grid = (24.0 * self.zoom).clamp(12.0, 56.0);
+        let ox = self.pan[0].rem_euclid(grid);
+        let oy = self.pan[1].rem_euclid(grid);
+        let mut gx = ox;
         while gx < bounds.width {
             frame.stroke(
                 &Path::line(Point::new(gx, 0.0), Point::new(gx, bounds.height)),
@@ -122,7 +254,7 @@ impl canvas::Program<Message> for NodeGraphCanvas {
             );
             gx += grid;
         }
-        let mut gy = grid;
+        let mut gy = oy;
         while gy < bounds.height {
             frame.stroke(
                 &Path::line(Point::new(0.0, gy), Point::new(bounds.width, gy)),
@@ -133,17 +265,20 @@ impl canvas::Program<Message> for NodeGraphCanvas {
             gy += grid;
         }
 
-        let pos_map: BTreeMap<u32, Point> = self.nodes.iter().map(|n| (n.id, n.pos)).collect();
+        let node_map: BTreeMap<u32, &VisualNode> = self.nodes.iter().map(|n| (n.id, n)).collect();
 
         // Draw cubic Bézier wires from upstream output socket -> downstream input socket
         for n in &self.nodes {
-            for (slot_i, &src_id) in n.inputs.iter().enumerate() {
-                let Some(&sp) = pos_map.get(&src_id) else {
+            for (slot_i, &(_, maybe_src)) in n.input_slots.iter().enumerate() {
+                let Some(src_id) = maybe_src else {
                     continue;
                 };
-                let p0 = Point::new(sp.x + Self::NODE_W, sp.y + 30.0);
-                let p1 = Point::new(n.pos.x, n.pos.y + 24.0 + slot_i as f32 * 12.0);
-                let dx = ((p1.x - p0.x).abs() * 0.45).max(32.0);
+                let Some(&src_node) = node_map.get(&src_id) else {
+                    continue;
+                };
+                let p0 = self.output_socket_screen(src_node);
+                let p1 = self.input_socket_screen(n, slot_i);
+                let dx = ((p1.x - p0.x).abs() * 0.45).max(28.0 * self.zoom);
                 let wire = Path::new(|b| {
                     b.move_to(p0);
                     b.bezier_curve_to(
@@ -166,10 +301,20 @@ impl canvas::Program<Message> for NodeGraphCanvas {
             }
         }
 
+        let hovered_target = match state.drag {
+            Some(CanvasDrag::Wire { source_id, cursor }) => {
+                self.hit_input_socket(cursor, source_id)
+            }
+            _ => None,
+        };
+
         // Draw node cards
+        let nw = Self::NODE_W * self.zoom;
+        let nh = Self::NODE_H * self.zoom;
         for n in &self.nodes {
             let sel = self.selected_id == Some(n.id);
-            let rect = Path::rounded_rectangle(n.pos, Size::new(Self::NODE_W, Self::NODE_H), 7.0.into());
+            let sp = self.world_to_screen(n.pos);
+            let rect = Path::rounded_rectangle(sp, Size::new(nw, nh), (7.0 * self.zoom).into());
             frame.fill(&rect, self.card_bg);
             frame.stroke(
                 &rect,
@@ -182,35 +327,93 @@ impl canvas::Program<Message> for NodeGraphCanvas {
                     }),
             );
             // Colored header bar
-            let hdr = Path::rounded_rectangle(n.pos, Size::new(Self::NODE_W, 19.0), 7.0.into());
+            let hdr = Path::rounded_rectangle(
+                sp,
+                Size::new(nw, 19.0 * self.zoom),
+                (7.0 * self.zoom).into(),
+            );
             frame.fill(&hdr, n.accent);
             frame.fill_text(Text {
                 content: format!("#{} {}", n.id, n.title),
-                position: Point::new(n.pos.x + 8.0, n.pos.y + 3.0),
+                position: Point::new(sp.x + 8.0 * self.zoom, sp.y + 3.0 * self.zoom),
                 color: Color::WHITE,
-                size: 10.4.into(),
+                size: (10.2 * self.zoom).clamp(7.5, 16.0).into(),
                 ..Text::default()
             });
             frame.fill_text(Text {
                 content: n.subtitle.clone(),
-                position: Point::new(n.pos.x + 8.0, n.pos.y + 26.0),
+                position: Point::new(sp.x + 8.0 * self.zoom, sp.y + 27.0 * self.zoom),
                 color: self.ink2,
-                size: 9.8.into(),
+                size: (9.6 * self.zoom).clamp(7.0, 15.0).into(),
                 ..Text::default()
             });
             // Input socket dots (left edge)
-            for (slot_i, _) in n.inputs.iter().enumerate() {
-                let c = Point::new(n.pos.x, n.pos.y + 24.0 + slot_i as f32 * 12.0);
-                frame.fill(&Path::circle(c, 4.0), Color::from_rgb8(59, 130, 246));
+            for (slot_i, &(slot_name, _)) in n.input_slots.iter().enumerate() {
+                let c = self.input_socket_screen(n, slot_i);
+                let is_snap = hovered_target
+                    .is_some_and(|(tid, sname, _)| tid == n.id && sname == slot_name);
+                let r = if is_snap { 6.0 } else { 4.2 * self.zoom.clamp(0.75, 1.3) };
+                frame.fill(
+                    &Path::circle(c, r),
+                    if is_snap {
+                        Color::from_rgb8(234, 88, 12)
+                    } else {
+                        Color::from_rgb8(59, 130, 246)
+                    },
+                );
             }
             // Output socket dot (right edge)
             if !n.is_output {
-                let c = Point::new(n.pos.x + Self::NODE_W, n.pos.y + 30.0);
-                frame.fill(&Path::circle(c, 4.0), Color::from_rgb8(16, 185, 129));
+                let c = self.output_socket_screen(n);
+                let r = 4.5 * self.zoom.clamp(0.75, 1.3);
+                frame.fill(&Path::circle(c, r), Color::from_rgb8(16, 185, 129));
             }
         }
 
+        // Draw live interactive Bézier preview wire when dragging from an output socket
+        if let Some(CanvasDrag::Wire { source_id, cursor }) = state.drag
+            && let Some(&src_node) = node_map.get(&source_id)
+        {
+            let p0 = self.output_socket_screen(src_node);
+            let p1 = hovered_target.map(|(_, _, pt)| pt).unwrap_or(cursor);
+            let dx = ((p1.x - p0.x).abs() * 0.45).max(32.0);
+            let preview = Path::new(|b| {
+                b.move_to(p0);
+                b.bezier_curve_to(
+                    Point::new(p0.x + dx, p0.y),
+                    Point::new(p1.x - dx, p1.y),
+                    p1,
+                );
+            });
+            frame.stroke(
+                &preview,
+                Stroke::default()
+                    .with_width(2.6)
+                    .with_color(Color::from_rgb8(234, 88, 12)),
+            );
+        }
+
         vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        if let Some(pos) = cursor.position_in(bounds) {
+            if self.hit_output_socket(pos).is_some() {
+                return mouse::Interaction::Crosshair;
+            }
+            if self.hit_node(pos).is_some() {
+                return mouse::Interaction::Grab;
+            }
+        }
+        mouse::Interaction::default()
     }
 }
 
@@ -245,7 +448,7 @@ fn material_visuals(
         .nodes
         .iter()
         .map(|n| {
-            let (title, subtitle, accent, inputs, is_output) = match &n.kind {
+            let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
                 MaterialNodeKind::ColorConstant { color } => (
                     "纯色",
                     format!("RGB {:.2},{:.2},{:.2}", color[0], color[1], color[2]),
@@ -278,14 +481,14 @@ fn material_visuals(
                     "色带映射",
                     format!("{} 色标", stops.len()),
                     Color::from_rgb8(219, 39, 119),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     false,
                 ),
                 MaterialNodeKind::MixColor { factor, a, b, .. } => (
                     "颜色混合",
                     format!("系数 {:.2} ({a}+{b})", factor),
                     Color::from_rgb8(14, 116, 144),
-                    vec![*a, *b],
+                    vec![("a", Some(*a)), ("b", Some(*b))],
                     false,
                 ),
                 MaterialNodeKind::BsdfOutput {
@@ -297,24 +500,25 @@ fn material_visuals(
                     "BSDF 输出",
                     format!("金属 {:.2} · 粗糙 {:.2}", metallic, roughness),
                     Color::from_rgb8(5, 150, 105),
-                    base_color_node.into_iter().copied().collect(),
+                    vec![("base_color", *base_color_node)],
                     true,
                 ),
             };
-            let col = if is_output { 2 } else if !inputs.is_empty() { 1 } else { 0 };
+            let has_inputs = !input_slots.is_empty();
+            let col = if is_output { 2 } else if has_inputs { 1 } else { 0 };
             let r = col_rows[col];
             col_rows[col] += 1;
             let pos = saved_pos
                 .get(&n.id)
                 .map(|p| Point::new(p[0], p[1]))
-                .unwrap_or_else(|| layout_default(r, is_output, !inputs.is_empty()));
+                .unwrap_or_else(|| layout_default(r, is_output, has_inputs));
             VisualNode {
                 id: n.id,
                 title: title.into(),
                 subtitle,
                 accent,
                 pos,
-                inputs,
+                input_slots,
                 is_output,
             }
         })
@@ -330,7 +534,7 @@ fn geometry_visuals(
         .nodes
         .iter()
         .map(|n| {
-            let (title, subtitle, accent, inputs, is_output) = match &n.kind {
+            let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
                 GeometryNodeKind::Primitive { .. } => (
                     "基元几何",
                     "参数化源网格".into(),
@@ -342,59 +546,60 @@ fn geometry_visuals(
                     "几何变换",
                     format!("移 {:.2},{:.2},{:.2}", position[0], position[1], position[2]),
                     Color::from_rgb8(14, 116, 144),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     false,
                 ),
                 GeometryNodeKind::Array { input, count, offset, .. } => (
                     "线性阵列",
                     format!("×{count} · 距 {offset:.2}m"),
                     Color::from_rgb8(124, 58, 237),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     false,
                 ),
                 GeometryNodeKind::RadialArray { input, count, radius, .. } => (
                     "圆周阵列",
                     format!("×{count} · 半径 {radius:.2}m"),
                     Color::from_rgb8(217, 119, 6),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     false,
                 ),
                 GeometryNodeKind::Subdivide { input, levels } => (
                     "曲面细分",
                     format!("级别 {levels}"),
                     Color::from_rgb8(219, 39, 119),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     false,
                 ),
                 GeometryNodeKind::Merge { inputs } => (
                     "合并几何",
                     format!("{} 路合并", inputs.len()),
                     Color::from_rgb8(79, 70, 229),
-                    inputs.clone(),
+                    inputs.iter().map(|&id| ("input", Some(id))).collect(),
                     false,
                 ),
                 GeometryNodeKind::GroupOutput { input } => (
                     "几何输出",
                     format!("来自 #{input}"),
                     Color::from_rgb8(5, 150, 105),
-                    vec![*input],
+                    vec![("input", Some(*input))],
                     true,
                 ),
             };
-            let col = if is_output { 2 } else if !inputs.is_empty() { 1 } else { 0 };
+            let has_inputs = !input_slots.is_empty();
+            let col = if is_output { 2 } else if has_inputs { 1 } else { 0 };
             let r = col_rows[col];
             col_rows[col] += 1;
             let pos = saved_pos
                 .get(&n.id)
                 .map(|p| Point::new(p[0], p[1]))
-                .unwrap_or_else(|| layout_default(r, is_output, !inputs.is_empty()));
+                .unwrap_or_else(|| layout_default(r, is_output, has_inputs));
             VisualNode {
                 id: n.id,
                 title: title.into(),
                 subtitle,
                 accent,
                 pos,
-                inputs,
+                input_slots,
                 is_output,
             }
         })
@@ -451,11 +656,12 @@ pub(super) fn view_node_editor<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             .spacing(4)
         },
         space::horizontal(),
-        text("拖动节点排布 · 选中节点调参或切换连线")
+        text("拖绿点至蓝点连线 · 拖背景平移 · 滚轮缩放")
             .size(10.0)
             .font(ui_font())
             .shaping(text::Shaping::Advanced)
             .color(ink3),
+        toolbar_pill("重置视图", false, p, act(Studio3DMessage::ResetNodeEditorView)),
         toolbar_pill("关闭", false, p, act(Studio3DMessage::ToggleNodeEditor)),
     ]
     .spacing(6)
@@ -493,6 +699,8 @@ pub(super) fn view_node_editor<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             canvas_widget(NodeGraphCanvas {
                 nodes: visuals.clone(),
                 selected_id: st.node_editor_selected_id,
+                pan: st.node_editor_pan,
+                zoom: st.node_editor_zoom,
                 bg: p.bg_tint_panel,
                 card_bg: p.bg_paper,
                 ink1,
@@ -686,4 +894,77 @@ pub(super) fn view_node_editor<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
     .height(Length::Fixed(226.0))
     .style(move |_| flat_surface(p.bg_paper, 10.0.into()))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canvas::Program;
+
+    #[test]
+    fn dragging_output_socket_to_input_socket_publishes_wire_message() {
+        let canvas = NodeGraphCanvas {
+            nodes: vec![
+                VisualNode {
+                    id: 2,
+                    title: "噪声纹理".into(),
+                    subtitle: "".into(),
+                    accent: Color::BLACK,
+                    pos: Point::new(20.0, 20.0),
+                    input_slots: vec![],
+                    is_output: false,
+                },
+                VisualNode {
+                    id: 1,
+                    title: "BSDF 输出".into(),
+                    subtitle: "".into(),
+                    accent: Color::BLACK,
+                    pos: Point::new(240.0, 20.0),
+                    input_slots: vec![("base_color", None)],
+                    is_output: true,
+                },
+            ],
+            selected_id: None,
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            bg: Color::WHITE,
+            card_bg: Color::WHITE,
+            ink1: Color::BLACK,
+            ink2: Color::BLACK,
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(500.0, 200.0));
+        let mut state = DragNodeState::default();
+        let out_pt = canvas.output_socket_screen(&canvas.nodes[0]);
+        let in_pt = canvas.input_socket_screen(&canvas.nodes[1], 0);
+
+        let _ = canvas.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(out_pt),
+        );
+        assert!(matches!(state.drag, Some(CanvasDrag::Wire { source_id: 2, .. })));
+        let _ = canvas.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorMoved { position: in_pt }),
+            bounds,
+            mouse::Cursor::Available(in_pt),
+        );
+        let rel = canvas
+            .update(
+                &mut state,
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(in_pt),
+            )
+            .expect("dropping wire on input socket must publish WireGraphNode");
+        assert!(matches!(
+            rel.into_inner().0,
+            Some(Message::Studio3D(Studio3DMessage::WireGraphNode {
+                target_id: 1,
+                slot,
+                source_id: Some(2),
+            })) if slot == "base_color"
+        ));
+    }
 }

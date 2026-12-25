@@ -9,13 +9,51 @@ use std::path::PathBuf;
 use iced::Task;
 use qa_3d_core::{
     AssetLibrary, Axis, Edit, GeometryGraph, GeometryNode, GeometryNodeKind, MaterialGraph,
-    MaterialNode, MaterialNodeKind, ParametricPrimitive, paint_texture_dab_on_node,
+    MaterialNode, MaterialNodeKind, Modifier, ParametricPrimitive, paint_texture_stroke_on_node,
 };
 use serde_json::json;
 
 use crate::QuickAgentApp;
 use crate::kernel::desktop_data_dir;
-use crate::state::{LeftSidebarTab, Message, NodeEditorTab, Studio3DMessage};
+use crate::state::{LeftSidebarTab, Message, NodeEditorTab, PendingAssetSave, Studio3DMessage};
+
+/// Deterministic, collision-safe asset ID generator supporting ASCII and CJK names.
+/// Identical names map to the same ID (so overwrite protection catches duplicates),
+/// while distinct CJK names produce distinct FNV-1a hashes (zero same-second collision).
+fn stable_asset_id(name: &str) -> String {
+    let trimmed = name.trim();
+    let mut ascii = String::new();
+    let mut has_non_ascii = false;
+    let mut last_sep = true;
+    for c in trimmed.chars() {
+        if c.is_ascii_alphanumeric() {
+            ascii.push(c.to_ascii_lowercase());
+            last_sep = false;
+        } else {
+            if !c.is_ascii() {
+                has_non_ascii = true;
+            }
+            if !last_sep {
+                ascii.push('_');
+                last_sep = true;
+            }
+        }
+    }
+    let slug = ascii.trim_matches('_');
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in trimmed.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if !slug.is_empty() && !has_non_ascii {
+        slug.chars().take(48).collect()
+    } else if !slug.is_empty() {
+        let prefix: String = slug.chars().take(32).collect();
+        format!("{prefix}_{hash:06x}")
+    } else {
+        format!("asset_{hash:08x}")
+    }
+}
 
 impl QuickAgentApp {
     pub(super) fn studio3d_asset_library_dir(&self) -> PathBuf {
@@ -70,18 +108,35 @@ impl QuickAgentApp {
                 let st = &mut self.state.studio3d;
                 let eval_scene = st.viewport_scene();
                 if let Some((hit_id, uv)) = eval_scene.pick_surface_uv(norm_x, norm_y, aspect) {
-                    if begin_stroke && !st.painting_stroke {
+                    // Start the single-undo stroke transaction on the FIRST actual mesh hit,
+                    // even when the user pressed on empty background and dragged onto the mesh.
+                    if !st.painting_stroke {
                         st.push_undo();
                         st.painting_stroke = true;
                     }
+                    let from_uv = if !begin_stroke {
+                        st.last_paint_hit
+                            .filter(|(prev_id, _)| *prev_id == hit_id)
+                            .map(|(_, prev_uv)| prev_uv)
+                    } else {
+                        None
+                    };
                     let color = st.paint_color;
                     let radius = st.paint_radius;
                     let strength = st.paint_strength;
-                    if let Err(err) =
-                        paint_texture_dab_on_node(&mut st.scene, hit_id, uv, radius, color, strength, Some(256))
-                    {
+                    if let Err(err) = paint_texture_stroke_on_node(
+                        &mut st.scene,
+                        hit_id,
+                        from_uv,
+                        uv,
+                        radius,
+                        color,
+                        strength,
+                        Some(256),
+                    ) {
                         st.error = Some(format!("表面绘制失败：{err:#}"));
                     } else {
+                        st.last_paint_hit = Some((hit_id, uv));
                         st.scene.select_one(Some(hit_id));
                         st.edit_revision += 1;
                         st.error = None;
@@ -90,12 +145,16 @@ impl QuickAgentApp {
                             uv[0], uv[1]
                         ));
                     }
+                } else {
+                    // Pointer left mesh surface: break continuous stroke interpolation until re-entering.
+                    st.last_paint_hit = None;
                 }
                 self.refresh_studio3d_offscreen_if_needed();
                 Some(Task::none())
             }
             Studio3DMessage::EndPaintStroke => {
                 self.state.studio3d.painting_stroke = false;
+                self.state.studio3d.last_paint_hit = None;
                 Some(Task::none())
             }
             Studio3DMessage::SetPaintColor(rgba) => {
@@ -180,6 +239,31 @@ impl QuickAgentApp {
                 self.refresh_studio3d_offscreen_if_needed();
                 Some(Task::none())
             }
+            Studio3DMessage::MoveKeyframe {
+                target,
+                from_frame,
+                to_frame,
+            } => {
+                let st = &mut self.state.studio3d;
+                let selected_id = st.scene.selected_id;
+                let mut draft = st.scene.clone();
+                match draft.timeline.move_keyframe(&target, selected_id, from_frame, to_frame) {
+                    Ok(true) => {
+                        st.push_undo();
+                        draft.timeline.current_frame = to_frame;
+                        st.scene = draft;
+                        st.scene.bump_revision();
+                        st.notice = Some(format!("已将关键帧从第 {from_frame} 帧移至第 {to_frame} 帧"));
+                        st.error = None;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        st.error = Some(format!("移动关键帧失败：{err:#}"));
+                    }
+                }
+                self.refresh_studio3d_offscreen_if_needed();
+                Some(Task::none())
+            }
 
             // ── P1-3: Visual Local Asset Browser ─────────────────────────────
             Studio3DMessage::SetLeftTab(tab) => {
@@ -211,6 +295,15 @@ impl QuickAgentApp {
             }
             Studio3DMessage::AssetSaveNameChanged(name) => {
                 self.state.studio3d.asset_save_name = name;
+                self.state.studio3d.pending_asset_overwrite = None;
+                Some(Task::none())
+            }
+            Studio3DMessage::AssetSaveLicenseChanged(license) => {
+                self.state.studio3d.asset_save_license = license;
+                Some(Task::none())
+            }
+            Studio3DMessage::AssetSearchChanged(q) => {
+                self.state.studio3d.asset_search = q;
                 Some(Task::none())
             }
             Studio3DMessage::SaveCurrentToAssetLibrary { selection_only } => {
@@ -229,43 +322,46 @@ impl QuickAgentApp {
                 } else {
                     raw_name
                 };
-                let mut slug: String = name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
-                    .collect();
-                slug = slug.trim_matches('_').to_owned();
-                if slug.is_empty() {
-                    slug = format!(
-                        "asset_{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() % 100_000)
-                            .unwrap_or(1)
-                    );
-                }
+                let id = stable_asset_id(&name);
+                let license = if self.state.studio3d.asset_save_license.trim().is_empty() {
+                    "Proprietary".to_owned()
+                } else {
+                    self.state.studio3d.asset_save_license.trim().to_owned()
+                };
                 let dir = self.studio3d_asset_library_dir();
-                let args = json!({
-                    "action": "save",
-                    "library_dir": dir.to_string_lossy(),
-                    "id": slug,
-                    "name": name,
-                    "category": "desktop",
-                    "license": "CC0-1.0",
-                    "selection_only": selection_only,
-                    "render_thumbnail": true,
-                    "overwrite": true,
-                });
-                match super::assets::handle_asset_library(&mut self.state.studio3d, args) {
-                    Ok(_) => {
-                        self.state.studio3d.asset_save_name.clear();
-                        self.state.studio3d.notice = Some(format!("已保存资产「{name}」至本地资产库"));
-                        self.state.studio3d.error = None;
-                        return Some(self.refresh_asset_browser_task());
-                    }
-                    Err(e) => {
-                        self.state.studio3d.error = Some(format!("保存资产失败：{e:#}"));
-                    }
+                // Check for existing asset ID and require explicit confirmation instead of silent overwrite.
+                if let Ok(lib) = AssetLibrary::load(&dir)
+                    && lib.get(&id).is_some()
+                {
+                    self.state.studio3d.pending_asset_overwrite = Some(PendingAssetSave {
+                        id: id.clone(),
+                        name: name.clone(),
+                        license,
+                        selection_only,
+                    });
+                    self.state.studio3d.notice = Some(format!(
+                        "资产「{name}」({id}) 已存在，请点击「确认覆盖」或修改名称"
+                    ));
+                    self.state.studio3d.error = None;
+                    return Some(Task::none());
                 }
+                Some(self.execute_desktop_asset_save(id, name, license, selection_only, false))
+            }
+            Studio3DMessage::ConfirmAssetOverwrite => {
+                if let Some(pending) = self.state.studio3d.pending_asset_overwrite.take() {
+                    return Some(self.execute_desktop_asset_save(
+                        pending.id,
+                        pending.name,
+                        pending.license,
+                        pending.selection_only,
+                        true,
+                    ));
+                }
+                Some(Task::none())
+            }
+            Studio3DMessage::CancelAssetOverwrite => {
+                self.state.studio3d.pending_asset_overwrite = None;
+                self.state.studio3d.notice = Some("已取消覆盖本地资产".into());
                 Some(Task::none())
             }
             Studio3DMessage::InstantiateLibraryAsset { id, shared } => {
@@ -329,6 +425,24 @@ impl QuickAgentApp {
                 self.state.studio3d.node_editor_positions.insert(id, pos);
                 Some(Task::none())
             }
+            Studio3DMessage::PanNodeEditor(delta) => {
+                self.state.studio3d.node_editor_pan[0] =
+                    (self.state.studio3d.node_editor_pan[0] + delta[0]).clamp(-1200.0, 1200.0);
+                self.state.studio3d.node_editor_pan[1] =
+                    (self.state.studio3d.node_editor_pan[1] + delta[1]).clamp(-800.0, 800.0);
+                Some(Task::none())
+            }
+            Studio3DMessage::ZoomNodeEditor(delta) => {
+                self.state.studio3d.node_editor_zoom =
+                    (self.state.studio3d.node_editor_zoom * (1.0 + delta * 0.12)).clamp(0.55, 1.80);
+                Some(Task::none())
+            }
+            Studio3DMessage::ResetNodeEditorView => {
+                self.state.studio3d.node_editor_pan = [0.0, 0.0];
+                self.state.studio3d.node_editor_zoom = 1.0;
+                self.state.studio3d.node_editor_positions.clear();
+                Some(Task::none())
+            }
             Studio3DMessage::AddGraphNode(kind) => {
                 self.handle_add_graph_node(&kind);
                 self.refresh_studio3d_offscreen_if_needed();
@@ -358,6 +472,43 @@ impl QuickAgentApp {
                 Some(Task::none())
             }
             _ => None,
+        }
+    }
+
+    fn execute_desktop_asset_save(
+        &mut self,
+        id: String,
+        name: String,
+        license: String,
+        selection_only: bool,
+        overwrite: bool,
+    ) -> Task<Message> {
+        let dir = self.studio3d_asset_library_dir();
+        let args = json!({
+            "action": "save",
+            "library_dir": dir.to_string_lossy(),
+            "id": id,
+            "name": name,
+            "category": "desktop",
+            "license": license,
+            "selection_only": selection_only,
+            "render_thumbnail": true,
+            "overwrite": overwrite,
+        });
+        match super::assets::handle_asset_library(&mut self.state.studio3d, args) {
+            Ok(_) => {
+                self.state.studio3d.asset_save_name.clear();
+                self.state.studio3d.pending_asset_overwrite = None;
+                self.state.studio3d.notice = Some(format!(
+                    "已保存资产「{name}」（{license}）至本地资产库"
+                ));
+                self.state.studio3d.error = None;
+                self.refresh_asset_browser_task()
+            }
+            Err(e) => {
+                self.state.studio3d.error = Some(format!("保存资产失败：{e:#}"));
+                Task::none()
+            }
         }
     }
 
@@ -408,16 +559,25 @@ impl QuickAgentApp {
                             color_b: [0.90, 0.84, 0.72],
                         },
                     },
-                    "mix" if prev_non_out.len() >= 2 => MaterialNode {
-                        id: next_id,
-                        kind: MaterialNodeKind::MixColor {
-                            factor: 0.5,
-                            factor_node: None,
-                            a: prev_non_out[prev_non_out.len() - 2],
-                            b: prev_non_out[prev_non_out.len() - 1],
-                        },
-                    },
-                    _ => MaterialNode {
+                    "mix" => {
+                        if prev_non_out.len() < 2 {
+                            st.error = Some(
+                                "颜色混合节点需要至少 2 个上游材质节点（请先添加噪声或棋盘节点）"
+                                    .into(),
+                            );
+                            return;
+                        }
+                        MaterialNode {
+                            id: next_id,
+                            kind: MaterialNodeKind::MixColor {
+                                factor: 0.5,
+                                factor_node: None,
+                                a: prev_non_out[prev_non_out.len() - 2],
+                                b: prev_non_out[prev_non_out.len() - 1],
+                            },
+                        }
+                    }
+                    "noise" => MaterialNode {
                         id: next_id,
                         kind: MaterialNodeKind::Noise {
                             scale: 6.0,
@@ -426,6 +586,10 @@ impl QuickAgentApp {
                             color_b: [0.88, 0.68, 0.48],
                         },
                     },
+                    other => {
+                        st.error = Some(format!("不支持的材质节点类型：{other}"));
+                        return;
+                    }
                 };
                 g.nodes.insert(0, new_node);
                 if let Some(out) = g
@@ -529,6 +693,11 @@ impl QuickAgentApp {
                 {
                     *input = next_id;
                 }
+                let enabled_bevel_before = active
+                    .modifiers
+                    .iter()
+                    .filter(|m| m.enabled && matches!(m.modifier, Modifier::Bevel { .. }))
+                    .count();
                 if let Err(e) = st.edit(&[Edit::SetGeometryGraph {
                     name: gname,
                     graph: g,
@@ -537,6 +706,22 @@ impl QuickAgentApp {
                 } else {
                     st.node_editor_selected_id = Some(next_id);
                     st.error = None;
+                    let enabled_bevel_after = st
+                        .scene
+                        .selected_node()
+                        .map(|n| {
+                            n.modifiers
+                                .iter()
+                                .filter(|m| m.enabled && matches!(m.modifier, Modifier::Bevel { .. }))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if enabled_bevel_after < enabled_bevel_before {
+                        st.notice = Some(
+                            "已应用几何节点图（原盒体倒角与新拓扑不兼容，已自动停用并保留在修改器栈中）"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
@@ -637,6 +822,10 @@ impl QuickAgentApp {
 
     fn handle_wire_graph_node(&mut self, target_id: u32, slot: &str, source_id: Option<u32>) {
         let st = &mut self.state.studio3d;
+        if source_id == Some(target_id) {
+            st.error = Some("不能将节点输出连接到自身输入".into());
+            return;
+        }
         let Some(active) = st.scene.selected_node().filter(|n| !n.is_group) else {
             return;
         };
@@ -654,6 +843,11 @@ impl QuickAgentApp {
                             base_color_node, ..
                         } if slot == "base_color" => {
                             *base_color_node = source_id;
+                        }
+                        MaterialNodeKind::ColorRamp { input, .. } if slot == "input" => {
+                            if let Some(s) = source_id {
+                                *input = s;
+                            }
                         }
                         MaterialNodeKind::MixColor { a, b, .. } => {
                             if slot == "a"
@@ -676,6 +870,10 @@ impl QuickAgentApp {
                 }]) {
                     st.error = Some(format!("{e:#}"));
                 } else {
+                    st.notice = Some(match source_id {
+                        Some(s) => format!("已连线：#{s} → #{target_id}.{slot}"),
+                        None => format!("已断开 #{target_id}.{slot} 连线"),
+                    });
                     st.error = None;
                 }
             }
@@ -695,6 +893,11 @@ impl QuickAgentApp {
                         | GeometryNodeKind::Array { input, .. }
                         | GeometryNodeKind::RadialArray { input, .. }
                         | GeometryNodeKind::Subdivide { input, .. } => *input = src,
+                        GeometryNodeKind::Merge { inputs } => {
+                            if !inputs.contains(&src) {
+                                inputs.push(src);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -704,6 +907,9 @@ impl QuickAgentApp {
                 }]) {
                     st.error = Some(format!("{e:#}"));
                 } else {
+                    if let Some(s) = source_id {
+                        st.notice = Some(format!("已连线：#{s} → #{target_id}.{slot}"));
+                    }
                     st.error = None;
                 }
             }
@@ -848,5 +1054,194 @@ mod tests {
         }));
         let tris_6 = app.state.studio3d.scene.nodes[0].mesh.triangle_count();
         assert!(tris_6 > tris_4, "increasing radial array count in node editor must recompute mesh live");
+    }
+
+    #[test]
+    fn p0_p1_recheck_regressions_paint_blank_drag_asset_overwrite_ai_export_mix_and_keyframe_move() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let tmp = std::env::temp_dir().join(format!(
+            "qa_studio3d_recheck_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        app.state.studio3d.project.path = Some(tmp.join("scene.q3d"));
+
+        // 1. Paint drag-in from empty viewport space must push an undo snapshot on first mesh hit
+        //    so Undo ONLY reverts the paint stroke and does NOT leap back over LoadPreset!
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SetNodeEditorTab(NodeEditorTab::Material)));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AddGraphNode("noise".into())));
+        assert!(app.state.studio3d.scene.nodes[0].material_graph.is_some());
+
+        // Reload clean default_cube (no material_graph)
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        assert!(app.state.studio3d.scene.nodes[0].material_graph.is_none());
+        let undo_after_reload = app.state.studio3d.undo_stack.len();
+
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::TexturePaint)));
+        // Mouse press on empty background -> misses mesh
+        let _ = app.update(Message::Studio3D(Studio3DMessage::PaintSurfaceAt {
+            norm_x: 0.02,
+            norm_y: 0.02,
+            aspect: 1.6,
+            begin_stroke: true,
+        }));
+        assert!(!app.state.studio3d.painting_stroke);
+        assert_eq!(app.state.studio3d.undo_stack.len(), undo_after_reload);
+        // Drag onto mesh center -> begin_stroke is false, MUST push 1 undo snapshot before painting
+        let _ = app.update(Message::Studio3D(Studio3DMessage::PaintSurfaceAt {
+            norm_x: 0.50,
+            norm_y: 0.50,
+            aspect: 1.6,
+            begin_stroke: false,
+        }));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::PaintSurfaceAt {
+            norm_x: 0.53,
+            norm_y: 0.50,
+            aspect: 1.6,
+            begin_stroke: false,
+        }));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::EndPaintStroke));
+        assert_eq!(app.state.studio3d.undo_stack.len(), undo_after_reload + 1);
+        assert!(app.state.studio3d.scene.nodes[0].material.base_color_tex.is_some());
+
+        // Undo reverts ONLY the paint stroke; must stay on clean default_cube (no mat_graph_1!)
+        assert!(app.state.studio3d.undo());
+        assert!(app.state.studio3d.scene.nodes[0].material.base_color_tex.is_none());
+        assert!(
+            app.state.studio3d.scene.nodes[0].material_graph.is_none(),
+            "undoing a blank-drag paint stroke must NOT jump back to pre-reload mat_graph_1"
+        );
+
+        // 2. Clicking "+ 混合" with < 2 upstream material nodes must report an error, NOT create Noise
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SetNodeEditorTab(NodeEditorTab::Material)));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AddGraphNode("mix".into())));
+        assert!(app.state.studio3d.error.is_some());
+        assert!(
+            app.state.studio3d.scene.nodes[0].material_graph.is_none(),
+            "+ 混合 with 0 upstream nodes must NOT silently create Noise"
+        );
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AddGraphNode("noise".into())));
+        let count_after_one = app.state.studio3d.scene.material_graphs["mat_graph_1"].nodes.len();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AddGraphNode("mix".into())));
+        assert!(app.state.studio3d.error.is_some());
+        assert_eq!(
+            app.state.studio3d.scene.material_graphs["mat_graph_1"].nodes.len(),
+            count_after_one,
+            "+ 混合 with 1 upstream node must NOT silently create another Noise"
+        );
+
+        // 3. Geometry graph on default cube auto-disables incompatible Bevel WITHOUT deleting it + notifies user
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        assert_eq!(app.state.studio3d.scene.nodes[0].modifiers.len(), 1);
+        assert!(app.state.studio3d.scene.nodes[0].modifiers[0].enabled);
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SetNodeEditorTab(NodeEditorTab::Geometry)));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AddGraphNode("array".into())));
+        assert_eq!(
+            app.state.studio3d.scene.nodes[0].modifiers.len(),
+            1,
+            "Bevel must be preserved in stack, not deleted"
+        );
+        assert!(!app.state.studio3d.scene.nodes[0].modifiers[0].enabled);
+        assert!(
+            app.state.studio3d.notice.as_deref().unwrap_or("").contains("停用"),
+            "user should be explicitly notified that incompatible Bevel was disabled"
+        );
+
+        // 4. Asset save: distinct CJK IDs, default Proprietary license, no silent overwrite
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveNameChanged("原木桌子".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SaveCurrentToAssetLibrary {
+            selection_only: false,
+        }));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveNameChanged("原木椅子".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveLicenseChanged("CC-BY-4.0".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SaveCurrentToAssetLibrary {
+            selection_only: false,
+        }));
+        let lib_dir = app.studio3d_asset_library_dir();
+        let lib = AssetLibrary::load(&lib_dir).unwrap();
+        assert_eq!(lib.entries.len(), 2, "two CJK names saved back-to-back must not collide");
+        assert_eq!(lib.entries[0].license, "Proprietary");
+        assert_eq!(lib.entries[1].license, "CC-BY-4.0");
+        assert_ne!(lib.entries[0].id, lib.entries[1].id);
+
+        // Saving same CJK name again must queue pending_asset_overwrite instead of silently overwriting
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveNameChanged("原木桌子".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveLicenseChanged("MIT".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::SaveCurrentToAssetLibrary {
+            selection_only: false,
+        }));
+        assert!(app.state.studio3d.pending_asset_overwrite.is_some());
+        assert_eq!(
+            AssetLibrary::load(&lib_dir).unwrap().get(&lib.entries[0].id).unwrap().license,
+            "Proprietary",
+            "must NOT overwrite before explicit confirmation"
+        );
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ConfirmAssetOverwrite));
+        assert!(app.state.studio3d.pending_asset_overwrite.is_none());
+        assert_eq!(
+            AssetLibrary::load(&lib_dir).unwrap().get(&lib.entries[0].id).unwrap().license,
+            "MIT"
+        );
+
+        // 5. AI asset_library check_export uses evaluated render_scene() (animated frame pose!)
+        let nid = app.state.studio3d.scene.nodes[0].id;
+        let mut t_end = app.state.studio3d.scene.nodes[0].transform;
+        t_end.position = [4.0, 0.5, 0.0];
+        app.state.studio3d.scene.timeline.set_node_keyframe(
+            nid,
+            1,
+            app.state.studio3d.scene.nodes[0].transform,
+            qa_3d_core::Interpolation::Linear,
+        ).unwrap();
+        app.state.studio3d.scene.timeline.set_node_keyframe(
+            nid,
+            21,
+            t_end,
+            qa_3d_core::Interpolation::Linear,
+        ).unwrap();
+        app.state.studio3d.scene.timeline.current_frame = 21;
+        let glb_out = tmp.join("ai_anim_export.glb");
+        super::super::assets::handle_asset_library(
+            &mut app.state.studio3d,
+            json!({
+                "action": "check_export",
+                "confirm_bake": true,
+                "export_path": glb_out.to_string_lossy(),
+                "overwrite": true,
+            }),
+        )
+        .unwrap();
+        let imported = qa_3d_core::import_glb_meshes(&glb_out).unwrap();
+        let cx = imported[0].1.aabb.center().x;
+        assert!(
+            (cx - 4.0).abs() < 0.05,
+            "AI check_export GLB should reflect animated frame 21 pose (x=4.0), got x={cx}"
+        );
+
+        // 6. Direct timeline keyframe move + undo
+        let _ = app.update(Message::Studio3D(Studio3DMessage::MoveKeyframe {
+            target: "node".into(),
+            from_frame: 21,
+            to_frame: 45,
+        }));
+        assert!(
+            app.state.studio3d.scene.timeline.node_tracks[&nid]
+                .iter()
+                .any(|k| k.frame == 45)
+        );
+        assert!(app.state.studio3d.undo());
+        assert!(
+            app.state.studio3d.scene.timeline.node_tracks[&nid]
+                .iter()
+                .any(|k| k.frame == 21)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

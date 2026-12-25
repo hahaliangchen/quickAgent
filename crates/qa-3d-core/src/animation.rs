@@ -306,6 +306,70 @@ impl Timeline {
         self.lighting_track.len() != before
     }
 
+    /// Move an existing keyframe on `"node"`, `"camera"`, or `"lighting"` from `from_frame` to `to_frame`,
+    /// preserving its value and interpolation curve. Returns `true` if at least one keyframe moved.
+    pub fn move_keyframe(
+        &mut self,
+        target: &str,
+        node_id: Option<u64>,
+        from_frame: u32,
+        to_frame: u32,
+    ) -> Result<bool> {
+        ensure!(
+            to_frame >= self.frame_start && to_frame <= self.frame_end,
+            "目标帧号 {to_frame} 超出时间轴范围 {}..={}",
+            self.frame_start,
+            self.frame_end
+        );
+        if from_frame == to_frame {
+            return Ok(false);
+        }
+        match target {
+            "camera" => {
+                if let Some(idx) = self.camera_track.iter().position(|k| k.frame == from_frame) {
+                    let mut kf = self.camera_track.remove(idx);
+                    kf.frame = to_frame;
+                    upsert_keyframe(&mut self.camera_track, kf);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            "lighting" => {
+                if let Some(idx) = self.lighting_track.iter().position(|k| k.frame == from_frame) {
+                    let mut kf = self.lighting_track.remove(idx);
+                    kf.frame = to_frame;
+                    upsert_keyframe(&mut self.lighting_track, kf);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            "node" => {
+                // Prefer moving the selected node's keyframe if it exists at `from_frame`;
+                // otherwise move all node tracks that share a keyframe at `from_frame`.
+                if let Some(nid) = node_id
+                    && let Some(track) = self.node_tracks.get_mut(&nid)
+                    && let Some(idx) = track.iter().position(|k| k.frame == from_frame)
+                {
+                    let mut kf = track.remove(idx);
+                    kf.frame = to_frame;
+                    upsert_keyframe(track, kf);
+                    return Ok(true);
+                }
+                let mut moved = false;
+                for track in self.node_tracks.values_mut() {
+                    if let Some(idx) = track.iter().position(|k| k.frame == from_frame) {
+                        let mut kf = track.remove(idx);
+                        kf.frame = to_frame;
+                        upsert_keyframe(track, kf);
+                        moved = true;
+                    }
+                }
+                Ok(moved)
+            }
+            _ => anyhow::bail!("不支持的关键帧轨道：{target}"),
+        }
+    }
+
     /// Evaluate the scene at `frame` non-destructively (never mutates `rest_scene`),
     /// applying transform tracks (with full parent->child subtree propagation),
     /// camera tracks, lighting tracks, and any bound skeletons.

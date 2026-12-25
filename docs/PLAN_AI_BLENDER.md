@@ -348,5 +348,19 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
     - scratch/p0p1-evidence/p1_node_editor_and_bake_guard.png（交互式贝塞尔连线节点编辑器 + 顶部 GLB 烘焙确认条）
     - scratch/p0p1-evidence/p1_3d_surface_paint_ui.png（3D 画笔直接拖拽在立方体表面手绘纹理）
 结论与依据：
-  - 结论：评审提出的 P0 全部缺陷与 P1 四大桌面产品化能力已全部落地、单测回归通过并经无窗口 WGPU 实景截图核验；可提交推送。
+  - 结论：已完成首轮 P0+P1 落地，后续根据独立复查意见继续进行了二次收口修复与交互深化（见下方 2026-12-25 P0/P1 复查收口记录）。
+
+日期：2026-12-25（P0/P1 独立复查全部 6 项问题修复 + P1 编辑器交互深化）
+完成项：
+  - P0 修复：
+    1) 画笔撤销事务与失焦/离开清理：p1_handlers.rs 改为在「一笔首次命中网格」时压入唯一撤销快照（从视口空白处拖入模型表面再撤销不再越界回退），navigation.rs 在 CursorLeft / Window::Unfocused / Escape 与切换工具时统一触发 EndPaintStroke。
+    2) 资产库防静默覆盖与 ID/许可管理：桌面保存改为默认 Proprietary 许可并提供「专有 / CC-BY / CC0 / MIT」选择；stable_asset_id 使用 FNV-1a 确定性哈希避免中文名同秒撞车；遇到同名资产不静默覆盖，改为在资产浏览器内弹出琥珀色「确认覆盖 / 取消」条，并新增搜索过滤框。
+    3) AI 导出求值统一：update_studio3d/assets.rs 中 CheckExport 改用 st.render_scene()，与桌面 GLB/OBJ/PNG/离线渲染完全共享当前帧动画/骨骼/刚体求值。
+  - P1 修复与编辑器深化：
+    4) 画笔与渲染器共享 UV 变换：PbrMaterial::transform_uv() 与 shaders.wgsl::xform_uv、pathtracer::eval_surface 公式完全一致，pick_surface_uv 返回变换后 UV；新增 paint_texture_stroke_on_node 实现同 UV 岛连续笔迹插值并避开 UV 接缝拉线。
+    5) 修复节点编辑器「+ 混合」在上游节点不足 2 个时错误退化为噪声节点的问题，改为明确报错提示。
+    6) 几何节点图不再无条件删除所有 Modifier::Bevel：兼容或已禁用的倒角保持不动，仅对真正不兼容当前非盒体拓扑的启用倒角自动停用（保留在修改器栈中）并向用户提示。
+    7) 交互式节点编辑器新增「从绿色输出插槽直接拖线至蓝色输入插槽」的实时贝塞尔预览连线、背景拖拽平移、滚轮缩放与重置视图；动画时间轴新增轨道上直接拖拽关键帧菱形移动帧号（带单次撤销）。
+结论与依据：
+  - 结论：独立复查指出的 6 项 P0/P1 缺陷已全部闭环修复并补齐异常路径回归单测与无窗口 WGPU 真机验证；P2 项（骨骼权重刷、复杂非 AABB 刚体碰撞、跨平台与长对话实测）留待后续阶段。
 ```

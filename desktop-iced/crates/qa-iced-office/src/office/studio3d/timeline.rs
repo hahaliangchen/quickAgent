@@ -27,6 +27,7 @@ struct TimelineScrubber {
 impl TimelineScrubber {
     const LABEL_W: f32 = 44.0;
     const PAD_R: f32 = 12.0;
+    const RULER_H: f32 = 16.0;
 
     fn frame_to_x(&self, frame: u32, width: f32) -> f32 {
         let track_w = (width - Self::LABEL_W - Self::PAD_R).max(1.0);
@@ -41,14 +42,50 @@ impl TimelineScrubber {
         let span = self.frame_end.saturating_sub(self.frame_start) as f32;
         (self.frame_start + (t * span).round() as u32).clamp(self.frame_start, self.frame_end)
     }
+
+    fn hit_keyframe(&self, pos: Point, bounds: Rectangle) -> Option<(&'static str, u32)> {
+        if pos.y < Self::RULER_H || pos.x < Self::LABEL_W - 6.0 {
+            return None;
+        }
+        let row_h = ((bounds.height - Self::RULER_H) / 3.0).max(12.0);
+        let row = ((pos.y - Self::RULER_H) / row_h).floor() as usize;
+        let (track, keys): (&'static str, &[u32]) = match row {
+            0 => ("node", &self.node_frames),
+            1 => ("camera", &self.camera_frames),
+            2 => ("lighting", &self.lighting_frames),
+            _ => return None,
+        };
+        let mut best: Option<(f32, u32)> = None;
+        for &kf in keys {
+            let kx = self.frame_to_x(kf, bounds.width);
+            let dist = (pos.x - kx).abs();
+            if dist <= 8.0 && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, kf));
+            }
+        }
+        best.map(|(_, kf)| (track, kf))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DraggedKeyframe {
+    track: &'static str,
+    origin_frame: u32,
+    target_frame: u32,
+}
+
+#[derive(Default)]
+struct TimelineDragState {
+    dragging_playhead: bool,
+    dragging_key: Option<DraggedKeyframe>,
 }
 
 impl canvas::Program<Message> for TimelineScrubber {
-    type State = bool; // dragging playhead
+    type State = TimelineDragState;
 
     fn update(
         &self,
-        dragging: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -56,25 +93,68 @@ impl canvas::Program<Message> for TimelineScrubber {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
-                *dragging = true;
+                if let Some((track, origin_frame)) = self.hit_keyframe(pos, bounds) {
+                    state.dragging_key = Some(DraggedKeyframe {
+                        track,
+                        origin_frame,
+                        target_frame: origin_frame,
+                    });
+                    state.dragging_playhead = false;
+                    return Some(
+                        Action::publish(Message::Studio3D(Studio3DMessage::ScrubFrame(origin_frame)))
+                            .and_capture(),
+                    );
+                }
+                state.dragging_playhead = true;
+                state.dragging_key = None;
                 let frame = self.x_to_frame(pos.x, bounds.width);
                 Some(Action::publish(Message::Studio3D(Studio3DMessage::ScrubFrame(frame))).and_capture())
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) if *dragging => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let local_x = position.x - bounds.x;
-                let frame = self.x_to_frame(local_x, bounds.width);
-                if frame != self.current_frame {
-                    Some(Action::publish(Message::Studio3D(Studio3DMessage::ScrubFrame(frame))).and_capture())
-                } else {
-                    Some(Action::capture())
+                if let Some(dk) = state.dragging_key.as_mut() {
+                    let frame = self.x_to_frame(local_x, bounds.width);
+                    dk.target_frame = frame;
+                    return Some(Action::request_redraw().and_capture());
                 }
+                if state.dragging_playhead {
+                    let frame = self.x_to_frame(local_x, bounds.width);
+                    if frame != self.current_frame {
+                        return Some(
+                            Action::publish(Message::Studio3D(Studio3DMessage::ScrubFrame(frame)))
+                                .and_capture(),
+                        );
+                    }
+                    return Some(Action::capture());
+                }
+                None
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Window(iced::window::Event::Unfocused)
-                if *dragging =>
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(dk) = state.dragging_key.take() {
+                    if dk.target_frame != dk.origin_frame {
+                        return Some(
+                            Action::publish(Message::Studio3D(Studio3DMessage::MoveKeyframe {
+                                target: dk.track.into(),
+                                from_frame: dk.origin_frame,
+                                to_frame: dk.target_frame,
+                            }))
+                            .and_capture(),
+                        );
+                    }
+                    return Some(Action::request_redraw().and_capture());
+                }
+                if state.dragging_playhead {
+                    state.dragging_playhead = false;
+                    return Some(Action::capture());
+                }
+                None
+            }
+            Event::Window(iced::window::Event::Unfocused)
+                if state.dragging_playhead || state.dragging_key.is_some() =>
             {
-                *dragging = false;
-                Some(Action::capture())
+                state.dragging_playhead = false;
+                state.dragging_key = None;
+                Some(Action::request_redraw())
             }
             _ => None,
         }
@@ -82,7 +162,7 @@ impl canvas::Program<Message> for TimelineScrubber {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -96,7 +176,7 @@ impl canvas::Program<Message> for TimelineScrubber {
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.bg);
 
         // Ruler bar (top 16px)
-        let ruler_h = 16.0;
+        let ruler_h = Self::RULER_H;
         frame.fill_rectangle(
             Point::ORIGIN,
             Size::new(w, ruler_h),
@@ -196,7 +276,51 @@ impl canvas::Program<Message> for TimelineScrubber {
         });
         frame.fill(&head, self.accent);
 
+        // Highlight ghost diamond when dragging a keyframe directly on its track
+        if let Some(dk) = state.dragging_key {
+            let row = match dk.track {
+                "node" => 0usize,
+                "camera" => 1,
+                _ => 2,
+            };
+            let y_mid = ruler_h + row as f32 * row_h + row_h * 0.5;
+            let gx = self.frame_to_x(dk.target_frame, w);
+            let r = 5.5;
+            let ghost = Path::new(|b| {
+                b.move_to(Point::new(gx, y_mid - r));
+                b.line_to(Point::new(gx + r, y_mid));
+                b.line_to(Point::new(gx, y_mid + r));
+                b.line_to(Point::new(gx - r, y_mid));
+                b.close();
+            });
+            frame.fill(&ghost, Color::from_rgb8(234, 88, 12));
+            frame.fill_text(Text {
+                content: format!("→{}", dk.target_frame),
+                position: Point::new(gx + 7.0, y_mid - 6.0),
+                color: Color::from_rgb8(234, 88, 12),
+                size: 9.8.into(),
+                ..Text::default()
+            });
+        }
+
         vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.dragging_key.is_some() || state.dragging_playhead {
+            return mouse::Interaction::Grabbing;
+        }
+        if let Some(pos) = cursor.position_in(bounds)
+            && self.hit_keyframe(pos, bounds).is_some()
+        {
+            return mouse::Interaction::Grab;
+        }
+        mouse::Interaction::default()
     }
 }
 
@@ -320,7 +444,7 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             p,
             Message::Studio3D(Studio3DMessage::ResetPhysicsPreview),
         ),
-        text(if phys_active { "预览不改原姿" } else { "拖动轨道可实时预览" })
+        text(if phys_active { "预览不改原姿" } else { "拖标尺预览 · 拖菱形移帧" })
             .size(10.0)
             .font(ui_font())
             .shaping(text::Shaping::Advanced)
@@ -349,4 +473,62 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         .width(Length::Fill)
         .style(move |_| flat_surface(p.bg_paper, 0.0.into()))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canvas::Program;
+
+    #[test]
+    fn dragging_keyframe_diamond_publishes_move_keyframe() {
+        let scrubber = TimelineScrubber {
+            frame_start: 1,
+            frame_end: 100,
+            current_frame: 1,
+            node_frames: vec![20],
+            camera_frames: vec![],
+            lighting_frames: vec![],
+            bg: Color::WHITE,
+            ink2: Color::BLACK,
+            accent: Color::BLACK,
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 62.0));
+        let mut state = TimelineDragState::default();
+        let x20 = scrubber.frame_to_x(20, bounds.width);
+        let x60 = scrubber.frame_to_x(60, bounds.width);
+        let y_node = TimelineScrubber::RULER_H + 6.0;
+
+        let _ = scrubber.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(Point::new(x20, y_node)),
+        );
+        assert!(state.dragging_key.is_some());
+        let _ = scrubber.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x60, y_node),
+            }),
+            bounds,
+            mouse::Cursor::Available(Point::new(x60, y_node)),
+        );
+        let rel = scrubber
+            .update(
+                &mut state,
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(x60, y_node)),
+            )
+            .expect("releasing dragged keyframe must publish MoveKeyframe");
+        assert!(matches!(
+            rel.into_inner().0,
+            Some(Message::Studio3D(Studio3DMessage::MoveKeyframe {
+                target,
+                from_frame: 20,
+                to_frame: 60,
+            })) if target == "node"
+        ));
+    }
 }

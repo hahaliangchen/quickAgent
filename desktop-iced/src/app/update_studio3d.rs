@@ -134,7 +134,15 @@ impl QuickAgentApp {
                     rgba,
                 ));
                 self.state.studio3d.offscreen_sig = sig;
-                self.state.studio3d.error = None;
+                if self
+                    .state
+                    .studio3d
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("WGPU 离屏渲染失败："))
+                {
+                    self.state.studio3d.error = None;
+                }
             }
             Err(err) => {
                 self.state.studio3d.error = Some(format!("WGPU 离屏渲染失败：{err:#}"));
@@ -183,7 +191,11 @@ impl QuickAgentApp {
                 let st = &mut self.state.studio3d;
                 st.gizmo = channel;
                 st.scene.show_gizmo = true;
-                if st.tool == ViewportTool::BoxSelect { st.tool = ViewportTool::Orbit; }
+                st.painting_stroke = false;
+                st.last_paint_hit = None;
+                if matches!(st.tool, ViewportTool::BoxSelect | ViewportTool::TexturePaint) {
+                    st.tool = ViewportTool::Orbit;
+                }
             }
             Studio3DMessage::CurvePoint(i)=>{
                 self.state.studio3d.curve_point=i;
@@ -250,6 +262,10 @@ impl QuickAgentApp {
             }
             Studio3DMessage::SetTool(tool) => {
                 self.state.studio3d.tool = tool;
+                if tool != ViewportTool::TexturePaint {
+                    self.state.studio3d.painting_stroke = false;
+                    self.state.studio3d.last_paint_hit = None;
+                }
             }
             Studio3DMessage::SetPreviewQuality(quality) => {
                 self.state.studio3d.preview_quality = quality;

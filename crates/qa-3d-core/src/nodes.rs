@@ -692,13 +692,37 @@ pub fn paint_texture_dab_on_node(
     strength: f32,
     resolution: Option<u32>,
 ) -> Result<u32> {
+    paint_texture_stroke_on_node(scene, target_id, None, uv, radius, color, strength, resolution)
+}
+
+/// Paint a continuous interpolated stroke segment (or single dab when `from_uv` is `None` or crosses a UV seam)
+/// onto a node's dedicated writable `base_color_tex`.
+pub fn paint_texture_stroke_on_node(
+    scene: &mut Scene3D,
+    target_id: u64,
+    from_uv: Option<[f32; 2]>,
+    to_uv: [f32; 2],
+    radius: f32,
+    color: [f32; 4],
+    strength: f32,
+    resolution: Option<u32>,
+) -> Result<u32> {
     ensure!(
-        uv[0].is_finite()
-            && uv[1].is_finite()
-            && (0.0..=1.0).contains(&uv[0])
-            && (0.0..=1.0).contains(&uv[1]),
+        to_uv[0].is_finite()
+            && to_uv[1].is_finite()
+            && (0.0..=1.0).contains(&to_uv[0])
+            && (0.0..=1.0).contains(&to_uv[1]),
         "纹理绘制 UV 需在 0..=1 范围内"
     );
+    if let Some(prev) = from_uv {
+        ensure!(
+            prev[0].is_finite()
+                && prev[1].is_finite()
+                && (0.0..=1.0).contains(&prev[0])
+                && (0.0..=1.0).contains(&prev[1]),
+            "纹理绘制起点 UV 需在 0..=1 范围内"
+        );
+    }
     ensure!(
         radius.is_finite() && (0.002..=0.5).contains(&radius),
         "笔刷半径需在 0.002..=0.5 之间"
@@ -757,37 +781,60 @@ pub fn paint_texture_dab_on_node(
         }
     };
 
+    let mut dabs = Vec::new();
+    if let Some(prev) = from_uv {
+        let du = to_uv[0] - prev[0];
+        let dv = to_uv[1] - prev[1];
+        let dist = du.hypot(dv);
+        // Only interpolate within the same UV chart; skip large jumps across UV seams/wraps.
+        if dist > 1e-4 && dist < 0.35 {
+            let step = (radius * 0.35).max(0.004);
+            let count = ((dist / step).ceil() as usize).clamp(1, 64);
+            for i in 1..=count {
+                let t = i as f32 / count as f32;
+                dabs.push([prev[0] + du * t, prev[1] + dv * t]);
+            }
+        } else {
+            dabs.push(to_uv);
+        }
+    } else {
+        dabs.push(to_uv);
+    }
+
     let tex = &mut scene.textures[tex_idx as usize];
     let w = tex.width as i32;
     let h = tex.height as i32;
-    let cx = uv[0] * w as f32;
-    let cy = uv[1] * h as f32;
     let rx = (radius * w as f32).max(1.0);
     let ry = (radius * h as f32).max(1.0);
-    let min_x = ((cx - rx).floor() as i32).clamp(0, w - 1);
-    let max_x = ((cx + rx).ceil() as i32).clamp(0, w - 1);
-    let min_y = ((cy - ry).floor() as i32).clamp(0, h - 1);
-    let max_y = ((cy + ry).ceil() as i32).clamp(0, h - 1);
-
     let alpha_mul = (color[3].clamp(0.0, 1.0) * strength).clamp(0.0, 1.0);
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = (x as f32 + 0.5 - cx) / rx;
-            let dy = (y as f32 + 0.5 - cy) / ry;
-            let d2 = dx * dx + dy * dy;
-            if d2 >= 1.0 {
-                continue;
+
+    for uv in dabs {
+        let cx = uv[0] * w as f32;
+        let cy = uv[1] * h as f32;
+        let min_x = ((cx - rx).floor() as i32).clamp(0, w - 1);
+        let max_x = ((cx + rx).ceil() as i32).clamp(0, w - 1);
+        let min_y = ((cy - ry).floor() as i32).clamp(0, h - 1);
+        let max_y = ((cy + ry).ceil() as i32).clamp(0, h - 1);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5 - cx) / rx;
+                let dy = (y as f32 + 0.5 - cy) / ry;
+                let d2 = dx * dx + dy * dy;
+                if d2 >= 1.0 {
+                    continue;
+                }
+                let falloff = (1.0 - d2.sqrt()).clamp(0.0, 1.0);
+                let a = (falloff * falloff * (3.0 - 2.0 * falloff) * alpha_mul).clamp(0.0, 1.0);
+                let off = ((y * w + x) * 4) as usize;
+                for c in 0..3 {
+                    let dst = tex.rgba[off + c] as f32 / 255.0;
+                    let src = color[c].clamp(0.0, 1.0);
+                    tex.rgba[off + c] = ((dst * (1.0 - a) + src * a) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                tex.rgba[off + 3] = 255;
             }
-            // Smooth cubic falloff
-            let falloff = (1.0 - d2.sqrt()).clamp(0.0, 1.0);
-            let a = (falloff * falloff * (3.0 - 2.0 * falloff) * alpha_mul).clamp(0.0, 1.0);
-            let off = ((y * w + x) * 4) as usize;
-            for c in 0..3 {
-                let dst = tex.rgba[off + c] as f32 / 255.0;
-                let src = color[c].clamp(0.0, 1.0);
-                tex.rgba[off + c] = ((dst * (1.0 - a) + src * a) * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-            tex.rgba[off + 3] = 255;
         }
     }
     scene.nodes[active_idx].material_graph = None;
@@ -826,6 +873,8 @@ impl Scene3D {
     }
 
     /// Apply a named GeometryGraph to every node referencing `name`, keeping downstream modifiers intact.
+    /// Compatible and disabled modifiers are never deleted; only an enabled legacy box-only `Modifier::Bevel`
+    /// that cannot evaluate against the new non-box topology is gracefully disabled in-place (preserving the stack).
     pub fn apply_geometry_graph(&mut self, name: &str) -> Result<usize> {
         let graph = self
             .geometry_graphs
@@ -840,11 +889,26 @@ impl Scene3D {
                 node.model.curve = None;
                 node.model.primitive = None;
                 node.model.bevel_edges.clear();
-                node.modifiers
-                    .retain(|m| !matches!(m.modifier, Modifier::Bevel { .. }));
                 node.mesh = base_mesh.clone();
                 node.source_mesh = None;
-                node.set_modifiers(node.modifiers.clone())?;
+                let existing = node.modifiers.clone();
+                if let Err(first_err) = node.set_modifiers(existing.clone()) {
+                    // Only retry by disabling enabled legacy box-only Bevel modifiers (never deleting them).
+                    let has_enabled_bevel = existing
+                        .iter()
+                        .any(|m| m.enabled && matches!(m.modifier, Modifier::Bevel { .. }));
+                    if has_enabled_bevel {
+                        let mut adjusted = existing;
+                        for m in &mut adjusted {
+                            if m.enabled && matches!(m.modifier, Modifier::Bevel { .. }) {
+                                m.enabled = false;
+                            }
+                        }
+                        node.set_modifiers(adjusted).with_context(|| format!("{first_err:#}"))?;
+                    } else {
+                        return Err(first_err);
+                    }
+                }
                 updated += 1;
             }
         }
@@ -1059,5 +1123,142 @@ mod tests {
         let center = ((32 * 64 + 32) * 4) as usize;
         assert!(tex.rgba[center] > 200 && tex.rgba[center + 1] < 50);
         let _ = a;
+    }
+
+    #[test]
+    fn pick_surface_uv_applies_material_uv_transform_and_stroke_interpolates_without_seam_streaks() {
+        let mut s = crate::default_cube_scene();
+        let id = s.nodes[0].id;
+        // Pick default UV (identity transform)
+        let (hit_id, uv_id) = s.pick_surface_uv(0.5, 0.5, 16.0 / 9.0).unwrap();
+        assert_eq!(hit_id, id);
+
+        // Apply scale=2.0, rotation=90°, offset=[0.25, 0.1] and verify pick_surface_uv matches PbrMaterial::transform_uv
+        s.nodes[0].material.uv_scale = 2.0;
+        s.nodes[0].material.uv_rotation_deg = 90.0;
+        s.nodes[0].material.uv_offset = [0.25, 0.10];
+        let expected = s.nodes[0].material.transform_uv(uv_id);
+        let (_, uv_xf) = s.pick_surface_uv(0.5, 0.5, 16.0 / 9.0).unwrap();
+        assert!((uv_xf[0] - expected[0]).abs() < 1e-4);
+        assert!((uv_xf[1] - expected[1]).abs() < 1e-4);
+
+        // Continuous stroke interpolation fills midpoint between two close UV samples
+        let tid = paint_texture_stroke_on_node(
+            &mut s,
+            id,
+            Some([0.20, 0.50]),
+            [0.45, 0.50],
+            0.04,
+            [0.95, 0.05, 0.05, 1.0],
+            1.0,
+            Some(64),
+        )
+        .unwrap();
+        let mid_px = ((32 * 64 + 21) * 4) as usize; // u ≈ 0.325, v = 0.5
+        assert!(
+            s.textures[tid as usize].rgba[mid_px] > 200
+                && s.textures[tid as usize].rgba[mid_px + 1] < 60,
+            "continuous stroke should paint midpoint pixel"
+        );
+
+        // Large UV jump across a seam (>= 0.35) must NOT paint a streak across the middle
+        paint_texture_stroke_on_node(
+            &mut s,
+            id,
+            Some([0.05, 0.15]),
+            [0.95, 0.15],
+            0.04,
+            [0.05, 0.95, 0.05, 1.0],
+            1.0,
+            Some(64),
+        )
+        .unwrap();
+        let seam_mid = ((10 * 64 + 32) * 4) as usize; // u = 0.5, v ≈ 0.15
+        assert!(
+            s.textures[tid as usize].rgba[seam_mid + 1] < 200
+                || s.textures[tid as usize].rgba[seam_mid] > 100,
+            "UV seam jump should not draw streak across midpoint"
+        );
+    }
+
+    #[test]
+    fn apply_geometry_graph_preserves_compatible_or_disabled_bevel_and_only_disables_incompatible() {
+        // 1. Single-box geometry graph keeps compatible enabled Bevel active!
+        let mut s = crate::default_cube_scene();
+        let box_graph = GeometryGraph {
+            nodes: vec![
+                GeometryNode {
+                    id: 1,
+                    kind: GeometryNodeKind::Primitive {
+                        primitive: ParametricPrimitive::Box {
+                            width: 0.6,
+                            height: 0.6,
+                            depth: 0.6,
+                        },
+                    },
+                },
+                GeometryNode {
+                    id: 2,
+                    kind: GeometryNodeKind::GroupOutput { input: 1 },
+                },
+            ],
+        };
+        s.geometry_graphs.insert("box_only".into(), box_graph);
+        s.nodes[0].geometry_graph = Some("box_only".into());
+        s.apply_geometry_graph("box_only").unwrap();
+        assert_eq!(s.nodes[0].modifiers.len(), 1);
+        assert!(s.nodes[0].modifiers[0].enabled, "compatible Bevel stays enabled");
+
+        // 2. Disabled Bevel is never deleted when applying an array geometry graph
+        let arr_graph = GeometryGraph {
+            nodes: vec![
+                GeometryNode {
+                    id: 1,
+                    kind: GeometryNodeKind::Primitive {
+                        primitive: ParametricPrimitive::Box {
+                            width: 0.3,
+                            height: 0.3,
+                            depth: 0.3,
+                        },
+                    },
+                },
+                GeometryNode {
+                    id: 2,
+                    kind: GeometryNodeKind::Array {
+                        input: 1,
+                        axis: Axis::X,
+                        count: 3,
+                        offset: 0.4,
+                    },
+                },
+                GeometryNode {
+                    id: 3,
+                    kind: GeometryNodeKind::GroupOutput { input: 2 },
+                },
+            ],
+        };
+        s.geometry_graphs.insert("arr".into(), arr_graph);
+        s.nodes[0].geometry_graph = Some("arr".into());
+        // Currently Bevel is enabled -> incompatible with 3-box array -> disabled in-place (NOT deleted!)
+        s.apply_geometry_graph("arr").unwrap();
+        assert_eq!(s.nodes[0].modifiers.len(), 1, "Bevel must remain in stack, not deleted");
+        assert!(!s.nodes[0].modifiers[0].enabled, "incompatible Bevel should be disabled");
+        assert_eq!(s.nodes[0].mesh.triangle_count(), 36);
+
+        // Re-applying while Bevel is already disabled keeps it intact in stack
+        s.apply_geometry_graph("arr").unwrap();
+        assert_eq!(s.nodes[0].modifiers.len(), 1);
+        assert!(!s.nodes[0].modifiers[0].enabled);
+
+        // 3. Timeline::move_keyframe relocates keyframes and preserves interpolation
+        let id = s.nodes[0].id;
+        s.timeline
+            .set_node_keyframe(id, 10, s.nodes[0].transform, crate::Interpolation::Step)
+            .unwrap();
+        assert!(s.timeline.move_keyframe("node", Some(id), 10, 42).unwrap());
+        let track = &s.timeline.node_tracks[&id];
+        assert_eq!(track.len(), 1);
+        assert_eq!(track[0].frame, 42);
+        assert_eq!(track[0].interpolation, crate::Interpolation::Step);
     }
 }

@@ -253,6 +253,21 @@ impl PbrMaterial {
         self
     }
 
+    /// Transform raw mesh UV using the exact same pivot-centered rotation, scale, and offset
+    /// formula used by both the WGPU fragment shader (`xform_uv`) and CPU path tracer (`eval_surface`).
+    #[inline]
+    pub fn transform_uv(&self, uv_in: [f32; 2]) -> [f32; 2] {
+        let (sn, cs) = self.uv_rotation_deg.to_radians().sin_cos();
+        let cx = uv_in[0] - 0.5;
+        let cy = uv_in[1] - 0.5;
+        let rx = cx * cs - cy * sn + 0.5;
+        let ry = cx * sn + cy * cs + 0.5;
+        [
+            (rx * self.uv_scale + self.uv_offset[0]).rem_euclid(1.0),
+            (ry * self.uv_scale + self.uv_offset[1]).rem_euclid(1.0),
+        ]
+    }
+
     pub fn with_emissive(mut self, r: f32, g: f32, b: f32) -> Self {
         self.emissive = [r, g, b];
         self
@@ -943,7 +958,8 @@ impl Scene3D {
         self.pick_surface_uv(nx, ny, aspect).map(|(id, _)| id)
     }
 
-    /// Pick the nearest visible mesh surface under normalized viewport `(nx, ny)` and return `(node_id, [u, v])`.
+    /// Pick the nearest visible mesh surface under normalized viewport `(nx, ny)` and return
+    /// `(node_id, [u, v])` in the material's transformed texture UV space (matching `shaders.wgsl::xform_uv`).
     pub fn pick_surface_uv(&self, nx: f32, ny: f32, aspect: f32) -> Option<(u64, [f32; 2])> {
         let ray = self.camera.screen_ray(nx, ny, aspect);
         let mut best: Option<(f32, u64, [f32; 2])> = None;
@@ -954,8 +970,8 @@ impl Scene3D {
             let model = node.transform.matrix();
             if let Some((t, uv)) = node.mesh.intersect_ray_world_uv(&ray, model) {
                 if best.is_none_or(|(bt, _, _)| t < bt) {
-                    let wrapped = [uv[0].rem_euclid(1.0), uv[1].rem_euclid(1.0)];
-                    best = Some((t, node.id, wrapped));
+                    let mapped = node.material.transform_uv(uv);
+                    best = Some((t, node.id, mapped));
                 }
             }
         }

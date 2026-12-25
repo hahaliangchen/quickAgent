@@ -14,6 +14,14 @@ pub enum ExportMeshFormat {
     Obj,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAssetSave {
+    pub id: String,
+    pub name: String,
+    pub license: String,
+    pub selection_only: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportTool {
     #[default]
@@ -118,6 +126,7 @@ pub struct Studio3DState {
     pub paint_radius: f32,
     pub paint_strength: f32,
     pub painting_stroke: bool,
+    pub last_paint_hit: Option<(u64, [f32; 2])>,
     /// P1-2: Interactive animation timeline playback & keyframe defaults.
     pub timeline_playing: bool,
     pub timeline_loop: bool,
@@ -128,11 +137,16 @@ pub struct Studio3DState {
     pub asset_diagnostics: Option<qa_3d_core::AssetDiagnostics>,
     pub asset_thumbs: std::collections::HashMap<String, iced::widget::image::Handle>,
     pub asset_save_name: String,
+    pub asset_save_license: String,
+    pub asset_search: String,
+    pub pending_asset_overwrite: Option<PendingAssetSave>,
     /// P1-4: Interactive visual Node Graph editor state.
     pub node_editor_open: bool,
     pub node_editor_tab: NodeEditorTab,
     pub node_editor_selected_id: Option<u32>,
     pub node_editor_positions: std::collections::BTreeMap<u32, [f32; 2]>,
+    pub node_editor_pan: [f32; 2],
+    pub node_editor_zoom: f32,
     pub action_seq: u64,
     pub action_polling: bool,
 }
@@ -192,6 +206,7 @@ impl Default for Studio3DState {
             paint_radius: 0.06,
             paint_strength: 0.90,
             painting_stroke: false,
+            last_paint_hit: None,
             timeline_playing: false,
             timeline_loop: true,
             timeline_interp: qa_3d_core::Interpolation::EaseInOut,
@@ -200,10 +215,15 @@ impl Default for Studio3DState {
             asset_diagnostics: None,
             asset_thumbs: std::collections::HashMap::new(),
             asset_save_name: String::new(),
+            asset_save_license: "Proprietary".into(),
+            asset_search: String::new(),
+            pending_asset_overwrite: None,
             node_editor_open: false,
             node_editor_tab: NodeEditorTab::Material,
             node_editor_selected_id: None,
             node_editor_positions: std::collections::BTreeMap::new(),
+            node_editor_pan: [0.0, 0.0],
+            node_editor_zoom: 1.0,
             action_seq: 0,
             action_polling: false,
         };
@@ -529,12 +549,17 @@ pub enum Studio3DMessage {
     ScrubFrame(u32),
     SetTimelineInterp(qa_3d_core::Interpolation),
     DeleteKeyframeAtCurrent(String),
+    MoveKeyframe { target: String, from_frame: u32, to_frame: u32 },
     /// P1-3: Visual local asset browser messages
     SetLeftTab(LeftSidebarTab),
     RefreshAssetBrowser,
     AssetBrowserLoaded(Result<(Vec<qa_3d_core::AssetEntry>, qa_3d_core::AssetDiagnostics, Vec<(String, Vec<u8>)>), String>),
     AssetSaveNameChanged(String),
+    AssetSaveLicenseChanged(String),
+    AssetSearchChanged(String),
     SaveCurrentToAssetLibrary { selection_only: bool },
+    ConfirmAssetOverwrite,
+    CancelAssetOverwrite,
     InstantiateLibraryAsset { id: String, shared: bool },
     ReloadLibraryAsset(String),
     /// P1-4: Interactive Node Graph editor messages
@@ -542,6 +567,9 @@ pub enum Studio3DMessage {
     SetNodeEditorTab(NodeEditorTab),
     SelectGraphNode(Option<u32>),
     MoveGraphNode(u32, [f32; 2]),
+    PanNodeEditor([f32; 2]),
+    ZoomNodeEditor(f32),
+    ResetNodeEditorView,
     AddGraphNode(String),
     RemoveGraphNode(u32),
     WireGraphNode { target_id: u32, slot: String, source_id: Option<u32> },

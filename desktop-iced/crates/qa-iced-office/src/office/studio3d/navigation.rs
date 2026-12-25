@@ -90,13 +90,19 @@ impl canvas::Program<Message> for Navigation {
             Event::Window(iced::window::Event::Unfocused)
             | Event::Mouse(mouse::Event::CursorLeft) => {
                 let drag = state.take();
-                if let Some(drag) = drag.filter(|d| d.handle.is_some()) {
-                    return publish(Msg::FinishDrag(drag.revision, None));
+                if let Some(drag) = drag {
+                    if drag.tool == ViewportTool::TexturePaint {
+                        return publish(Msg::EndPaintStroke);
+                    }
+                    if drag.handle.is_some() {
+                        return publish(Msg::FinishDrag(drag.revision, None));
+                    }
+                    return Some(Action::request_redraw());
                 }
                 if self.extend {
                     return publish(Msg::ExtendSelection(false));
                 }
-                drag.map(|_| Action::request_redraw())
+                None
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 let extend = mods.shift() || mods.command();
@@ -112,6 +118,9 @@ impl canvas::Program<Message> for Navigation {
                 ..
             }) => {
                 if let Some(drag) = state.take() {
+                    if drag.tool == ViewportTool::TexturePaint {
+                        return publish(Msg::EndPaintStroke);
+                    }
                     return publish(Msg::FinishDrag(drag.revision, None));
                 }
                 None
@@ -562,6 +571,42 @@ mod tests {
                 })
             ));
             send(&nav, &mut state, Mouse::CursorLeft, p);
+            assert!(state.is_none());
+        }
+    }
+
+    #[test]
+    fn texture_paint_ends_stroke_on_cursor_left_unfocused_and_escape() {
+        let nav = Navigation {
+            tool: ViewportTool::TexturePaint,
+            software: false,
+            ..Default::default()
+        };
+        let bounds = Rectangle::new(Point::new(260.0, 90.0), iced::Size::new(800.0, 600.0));
+        let p = Point::new(500.0, 320.0);
+        for cancel_event in [
+            Event::Mouse(Mouse::CursorLeft),
+            Event::Window(iced::window::Event::Unfocused),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+        ] {
+            let mut state = None;
+            let start = send(&nav, &mut state, Mouse::ButtonPressed(Button::Left), p);
+            assert!(matches!(start, Some(Msg::PaintSurfaceAt { begin_stroke: true, .. })));
+            let action = nav
+                .update(&mut state, &cancel_event, bounds, mouse::Cursor::Available(p))
+                .expect("cancel event must emit EndPaintStroke");
+            assert!(matches!(
+                action.into_inner().0,
+                Some(Message::Studio3D(Msg::EndPaintStroke))
+            ));
             assert!(state.is_none());
         }
     }

@@ -16,49 +16,118 @@ pub(super) fn view_asset_browser<'a>(app: &'a AppRuntime, p: Palette) -> Element
     let ink3 = rgba(p.ink_3);
     let act = |m| Message::Studio3D(m);
 
+    // License selector (never force CC0 public-domain silently)
+    let license_row = row![
+        text("许可")
+            .size(10.0)
+            .font(ui_font())
+            .shaping(text::Shaping::Advanced)
+            .color(ink3),
+        toolbar_pill(
+            "专有",
+            st.asset_save_license == "Proprietary",
+            p,
+            act(Studio3DMessage::AssetSaveLicenseChanged("Proprietary".into())),
+        ),
+        toolbar_pill(
+            "CC-BY",
+            st.asset_save_license == "CC-BY-4.0",
+            p,
+            act(Studio3DMessage::AssetSaveLicenseChanged("CC-BY-4.0".into())),
+        ),
+        toolbar_pill(
+            "CC0",
+            st.asset_save_license == "CC0-1.0",
+            p,
+            act(Studio3DMessage::AssetSaveLicenseChanged("CC0-1.0".into())),
+        ),
+        toolbar_pill(
+            "MIT",
+            st.asset_save_license == "MIT",
+            p,
+            act(Studio3DMessage::AssetSaveLicenseChanged("MIT".into())),
+        ),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+
     // Quick save current scene / selection to local asset library
-    let save_card = container(
-        column![
-            text("保存到本地资产库")
-                .size(11.2)
-                .font(semibold_font())
-                .shaping(text::Shaping::Advanced)
-                .color(ink1),
-            text_input("输入资产名称（如：原木工位）", &st.asset_save_name)
-                .on_input(|v| Message::Studio3D(Studio3DMessage::AssetSaveNameChanged(v)))
-                .on_submit(act(Studio3DMessage::SaveCurrentToAssetLibrary {
+    let mut save_col = column![
+        text("保存到本地资产库")
+            .size(11.2)
+            .font(semibold_font())
+            .shaping(text::Shaping::Advanced)
+            .color(ink1),
+        text_input("输入资产名称（如：原木工位）", &st.asset_save_name)
+            .on_input(|v| Message::Studio3D(Studio3DMessage::AssetSaveNameChanged(v)))
+            .on_submit(act(Studio3DMessage::SaveCurrentToAssetLibrary {
+                selection_only: false,
+            }))
+            .size(11.0)
+            .font(ui_font())
+            .padding([5, 7])
+            .width(Length::Fill),
+        license_row,
+        row![
+            toolbar_pill(
+                "存整场",
+                false,
+                p,
+                act(Studio3DMessage::SaveCurrentToAssetLibrary {
                     selection_only: false,
-                }))
-                .size(11.0)
-                .font(ui_font())
-                .padding([5, 7])
-                .width(Length::Fill),
-            row![
-                toolbar_pill(
-                    "存整场",
-                    false,
-                    p,
-                    act(Studio3DMessage::SaveCurrentToAssetLibrary {
-                        selection_only: false,
-                    }),
-                ),
-                toolbar_pill(
-                    "存选中",
-                    false,
-                    p,
-                    act(Studio3DMessage::SaveCurrentToAssetLibrary {
-                        selection_only: true,
-                    }),
-                ),
-                toolbar_pill("刷新", false, p, act(Studio3DMessage::RefreshAssetBrowser)),
-            ]
-            .spacing(5),
+                }),
+            ),
+            toolbar_pill(
+                "存选中",
+                false,
+                p,
+                act(Studio3DMessage::SaveCurrentToAssetLibrary {
+                    selection_only: true,
+                }),
+            ),
+            toolbar_pill("刷新", false, p, act(Studio3DMessage::RefreshAssetBrowser)),
         ]
-        .spacing(6),
-    )
-    .padding(9)
-    .width(Length::Fill)
-    .style(move |_| flat_surface(p.bg_paper, 10.0.into()));
+        .spacing(5),
+    ]
+    .spacing(6);
+
+    if let Some(pending) = &st.pending_asset_overwrite {
+        save_col = save_col.push(
+            container(
+                column![
+                    text(format!("「{}」({}) 已存在，是否覆盖？", pending.name, pending.id))
+                        .size(10.2)
+                        .font(semibold_font())
+                        .shaping(text::Shaping::Advanced)
+                        .color(Color::from_rgb8(146, 64, 14)),
+                    row![
+                        toolbar_pill(
+                            "确认覆盖",
+                            true,
+                            p,
+                            act(Studio3DMessage::ConfirmAssetOverwrite),
+                        ),
+                        toolbar_pill(
+                            "取消",
+                            false,
+                            p,
+                            act(Studio3DMessage::CancelAssetOverwrite),
+                        ),
+                    ]
+                    .spacing(5),
+                ]
+                .spacing(5),
+            )
+            .padding(7)
+            .width(Length::Fill)
+            .style(|_| flat_surface(Color::from_rgb8(254, 243, 199), 7.0.into())),
+        );
+    }
+
+    let save_card = container(save_col)
+        .padding(9)
+        .width(Length::Fill)
+        .style(move |_| flat_surface(p.bg_paper, 10.0.into()));
 
     // Diagnostics summary badge
     let diag_text = match &st.asset_diagnostics {
@@ -76,17 +145,34 @@ pub(super) fn view_asset_browser<'a>(app: &'a AppRuntime, p: Palette) -> Element
         _ => ink2,
     };
 
+    let query = st.asset_search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = st
+        .asset_entries
+        .iter()
+        .filter(|e| {
+            query.is_empty()
+                || e.name.to_ascii_lowercase().contains(&query)
+                || e.id.to_ascii_lowercase().contains(&query)
+                || e.category.to_ascii_lowercase().contains(&query)
+                || e.license.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
     let mut list = column![].spacing(8).width(Length::Fill);
-    if st.asset_entries.is_empty() {
+    if filtered.is_empty() {
         list = list.push(
-            text("当前工作区暂无本地资产。可在上方输入名称并点击「存整场」或「存选中」，系统将自动生成缩略图与许可元数据。")
+            text(if st.asset_entries.is_empty() {
+                "当前工作区暂无本地资产。可在上方输入名称、选择许可并点击「存整场」或「存选中」。"
+            } else {
+                "没有匹配当前搜索条件的资产。"
+            })
                 .size(10.6)
                 .font(ui_font())
                 .shaping(text::Shaping::Advanced)
                 .color(ink3),
         );
     } else {
-        for entry in &st.asset_entries {
+        for entry in filtered {
             let thumb: Element<'a, Message> = if let Some(handle) = st.asset_thumbs.get(&entry.id) {
                 container(
                     image(handle.clone())
@@ -188,6 +274,12 @@ pub(super) fn view_asset_browser<'a>(app: &'a AppRuntime, p: Palette) -> Element
                 space::horizontal(),
             ]
             .align_y(Alignment::Center),
+            text_input("搜索资产名 / 分类 / 许可...", &st.asset_search)
+                .on_input(|v| Message::Studio3D(Studio3DMessage::AssetSearchChanged(v)))
+                .size(10.5)
+                .font(ui_font())
+                .padding([4, 7])
+                .width(Length::Fill),
             paper_scroll(list, p)
                 .width(Length::Fill)
                 .height(Length::Fill),

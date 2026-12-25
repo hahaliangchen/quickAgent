@@ -94,6 +94,9 @@ impl Studio3DState {
         self.repair_preview = None;
         self.physics_preview = None;
         self.pending_export_bake = None;
+        self.pending_asset_overwrite = None;
+        self.painting_stroke = false;
+        self.last_paint_hit = None;
     }
 
     pub fn commit_number(
