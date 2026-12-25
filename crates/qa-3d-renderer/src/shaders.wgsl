@@ -454,18 +454,36 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f3
     let slope = projected_n * vec2<f32>(0.5, -0.5) * dim * p.y / max(dot(normal, light_dir), 0.12);
     let grad = slope * p.w;
     let depth = ndc.z - (0.18 + 0.36 * length(slope)) * p.w;
-    // Preview estimates the penumbra with PCSS. During accumulation each map
-    // already represents a different point on the sun: do not soften it twice.
+    // Positive angular_radius: interactive PCSS soft shadow.
+    // Negative angular_radius: residual inter-sample spacing during multi-sample accumulation
+    // so sparse sun-disk samples bridge cleanly with a 5-tap PCF without banding/ghosting.
     let angular_radius = frame.render_flags.w;
-    if angular_radius <= 0.0 {
+    if angular_radius == 0.0 {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, depth);
+    }
+    if angular_radius < 0.0 {
+        let r = clamp(0.75 + (-angular_radius) * 1.15 / p.y, 0.75, 2.5);
+        var micro = array<vec2<f32>, 5>(
+            vec2<f32>(0.0, 0.0),
+            vec2<f32>(0.707, 0.707),
+            vec2<f32>(-0.707, 0.707),
+            vec2<f32>(0.707, -0.707),
+            vec2<f32>(-0.707, -0.707),
+        );
+        var vis = 0.0;
+        for (var i = 0; i < 5; i++) {
+            let offset = micro[i] * r;
+            vis += textureSampleCompareLevel(shadow_map, shadow_sampler,
+                uv + offset / dim, depth + dot(grad, offset));
+        }
+        return vis * 0.2;
     }
     let center = uv * dim;
     var search = array<vec2<f32>, 9>(
         vec2<f32>(0.0), vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
-        vec2<f32>(3.0, 3.0), vec2<f32>(-3.0, 3.0),
-        vec2<f32>(3.0, -3.0), vec2<f32>(-3.0, -3.0)
+        vec2<f32>(4.0, 4.0), vec2<f32>(-4.0, 4.0),
+        vec2<f32>(4.0, -4.0), vec2<f32>(-4.0, -4.0)
     );
     var separation = 0.0;
     var blockers = 0.0;
@@ -481,7 +499,7 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f3
     // Orthographic depth is linear. Convert the mean separation to world
     // units and then to texels using the user-selected angular radius.
     let gap_world = p.z * separation / max(blockers, 1.0);
-    let radius = clamp(0.55 + angular_radius * gap_world / p.y, 0.55, 5.0);
+    let radius = clamp(0.55 + angular_radius * gap_world / p.y, 0.55, 10.0);
     var disk = array<vec2<f32>, 16>(
         vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
         vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),

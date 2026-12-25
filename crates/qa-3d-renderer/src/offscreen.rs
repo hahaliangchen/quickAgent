@@ -805,4 +805,78 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("已取消"), "{err}");
     }
+
+    #[test]
+    fn stationary_preview_holds_interactive_frame_until_converged_to_prevent_shadow_wobble() {
+        let mut r = Offscreen3DRenderer::new().unwrap();
+        let s = workstation_lab_scene();
+        let (w, h) = (192, 108);
+        let aspect = w as f32 / h as f32;
+        let tex = r.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wobble_test_target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let read = |r: &mut Offscreen3DRenderer| -> Vec<u8> {
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            r.pipeline.render(&mut enc, &view, 0, 0, w, h);
+            let padded = (w * 4).div_ceil(256) * 256;
+            let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (padded * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            r.queue.submit(Some(enc.finish()));
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
+            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range();
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let start = row * padded as usize;
+                out.extend_from_slice(&mapped[start..start + (w * 4) as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            out
+        };
+
+        // 1. Render interactive frame (simulates end of user drag)
+        r.pipeline.prepare_interactive(&r.device, &r.queue, &s, (w, h), aspect, 777);
+        let interactive = read(&mut r);
+
+        // 2. Progressive preview samples 1..4 must hold the exact steady interactive frame (zero wobble)
+        for step in 1..4 {
+            let n = r.pipeline.prepare_preview(&r.device, &r.queue, &s, (w, h), aspect, 999, 4);
+            assert_eq!(n, step);
+            let frame = read(&mut r);
+            assert_eq!(frame, interactive, "intermediate sample {step} must not flash unconverged shadow wobble");
+        }
+        // 3. Final sample (4/4) swaps cleanly to converged multi-sample history
+        let n = r.pipeline.prepare_preview(&r.device, &r.queue, &s, (w, h), aspect, 999, 4);
+        assert_eq!(n, 4);
+        let converged = read(&mut r);
+        assert_ne!(converged, interactive, "final converged sample should present accumulated history");
+    }
 }

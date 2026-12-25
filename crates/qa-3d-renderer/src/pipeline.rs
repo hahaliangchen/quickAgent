@@ -123,6 +123,8 @@ pub struct Studio3DPipeline {
     present_pipeline: wgpu::RenderPipeline,
     history: Option<History>,
     sample: Sample,
+    sample_limit: u32,
+    motion_active: bool,
     present_only: bool,
 
     bind_group_layout: wgpu::BindGroupLayout,
@@ -944,6 +946,8 @@ impl Studio3DPipeline {
             present_pipeline,
             history: None,
             sample: Sample::default(),
+            sample_limit: 0,
+            motion_active: false,
             present_only: false,
             bind_group_layout,
             shadow_bind_group_layout,
@@ -1266,11 +1270,16 @@ impl Studio3DPipeline {
         motion_key: Option<u64>,
     ) {
         let size = (viewport_w.max(1), viewport_h.max(1));
+        self.motion_active = motion_key.is_some();
+        self.sample_limit = limit;
         if motion_key.is_none() {
-            self.motion = None;
+            // Keep a valid encoded interactive frame only as a steady display buffer while
+            // progressive samples 1..limit accumulate quietly in the background (zero shadow wobble).
+            if limit == 0 || !self.motion.as_ref().is_some_and(|m| m.size() == size && m.is_encoded()) {
+                self.motion = None;
+            }
         } else {
             self.history = None;
-
         }
         let key = (signature, viewport_aspect.to_bits());
         self.present_only = false;
@@ -1305,6 +1314,7 @@ impl Studio3DPipeline {
             let count = *h.completed.get_mut();
             self.sample = Sample::new((count + 1).min(limit));
             if count >= limit {
+                self.motion = None;
                 self.present_only = true;
                 return;
             }
@@ -1582,9 +1592,16 @@ impl Studio3DPipeline {
                 if self.target_is_srgb { 1.0 } else { 0.0 },
                 1.0 / (vw as f32),
                 1.0 / (vh as f32),
-                if self.sample.index == 0 {
-                    (scene.sun_diameter_deg.clamp(0.0, 12.0).to_radians() * 0.5).tan()
-                } else { 0.0 },
+                {
+                    let sun_rad = (scene.sun_diameter_deg.clamp(0.0, 12.0).to_radians() * 0.5).tan();
+                    if self.sample.index == 0 {
+                        sun_rad
+                    } else if sun_rad > 0.0 {
+                        -(sun_rad / (limit.max(1) as f32).sqrt())
+                    } else {
+                        0.0
+                    }
+                },
             ],
             light_pos_dir,
             light_color_int,
@@ -1667,7 +1684,9 @@ impl Studio3DPipeline {
 
         if !self.present_only {
             self.render_scene(encoder);
-            if let Some(motion) = &self.motion {
+            if self.motion_active
+                && let Some(motion) = &self.motion
+            {
                 motion.resolve(self, encoder);
             } else if self.sample.index > 0 {
                 self.accumulate(encoder);
@@ -1941,7 +1960,12 @@ impl Studio3DPipeline {
                 1.0,
             );
             cpass.set_scissor_rect(clip_x, clip_y, clip_w, clip_h);
-            if let Some(motion) = &self.motion {
+            let hold_motion = self.sample.index > 0
+                && self.sample.index < self.sample_limit
+                && self.motion.as_ref().is_some_and(temporal::Motion::is_encoded);
+            if (self.motion_active || hold_motion)
+                && let Some(motion) = &self.motion
+            {
                 cpass.set_pipeline(&self.present_pipeline);
                 cpass.set_bind_group(0, motion.present(), &[]);
             } else if self.sample.index > 0 {

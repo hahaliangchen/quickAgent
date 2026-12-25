@@ -85,6 +85,10 @@ impl Motion {
         *self.encoded.get_mut() && self.signature == key
     }
 
+    pub fn is_encoded(&self) -> bool {
+        self.encoded.load(Ordering::Relaxed)
+    }
+
     pub fn present(&self) -> &wgpu::BindGroup {
         &self.slots[self.write].sampled
     }

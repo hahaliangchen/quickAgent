@@ -653,7 +653,7 @@ pub struct Scene3D {
 }
 
 fn default_sun_diameter() -> f32 {
-    2.06
+    0.95
 }
 
 impl Scene3D {
@@ -745,7 +745,7 @@ impl Scene3D {
                         cast_shadows: false,
                     },
                 ];
-                self.sun_diameter_deg = 2.06;
+                self.sun_diameter_deg = 0.95;
                 self.ambient_intensity = 0.44;
                 self.bounce_strength = 0.35;
                 self.reflection_strength = 0.85;
