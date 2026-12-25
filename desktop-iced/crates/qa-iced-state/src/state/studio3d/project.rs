@@ -48,6 +48,7 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub stamp: Stamp,
+    pub clean_stamp: Stamp,
     pub autosave: bool,
     pub recovery: bool,
     pub agent: Option<(String, qa_iced_kernel::Studio3DRequest)>,
@@ -72,13 +73,22 @@ impl Studio3DState {
         )
     }
 
+    /// Undo-aware saved/backed-up comparison stamp (uses `doc_version` instead of monotonic `edit_revision`).
+    pub fn clean_stamp(&self) -> Stamp {
+        (
+            self.doc_version,
+            self.document_signature(),
+            self.preview_quality,
+        )
+    }
+
     pub fn dirty(&self) -> bool {
-        self.project.clean != Some(self.stamp())
+        self.project.clean != Some(self.clean_stamp())
     }
 
     pub fn needs_backup(&self) -> bool {
         let p = &self.project;
-        !p.busy && !self.dragging() && self.dirty() && p.backed_up != Some(self.stamp())
+        !p.busy && !self.dragging() && self.dirty() && p.backed_up != Some(self.clean_stamp())
     }
 
     pub fn replace_document(
@@ -101,6 +111,8 @@ impl Studio3DState {
         self.initial_camera = doc.initial_camera;
         self.preview_quality = doc.quality;
         self.edit_revision += 1;
+        self.next_doc_version += 1;
+        self.doc_version = self.next_doc_version;
         self.env_request = self.env_request.wrapping_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -110,7 +122,7 @@ impl Studio3DState {
         self.offscreen_frame = None;
         self.offscreen_sig = 0;
         self.current_file_path = None;
-        self.project.clean = path.as_ref().map(|_| self.stamp());
+        self.project.clean = path.as_ref().map(|_| self.clean_stamp());
         self.project.path = path;
         self.project.recovery_file = None;
         self.project.backed_up = None;
@@ -455,6 +467,32 @@ mod tests {
         st.replace_document(doc, st.stamp(), None)?;
         assert_eq!(st.scene.nodes.len(), 3);
         assert!(st.dirty() && st.project.path.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_back_to_saved_state_clears_dirty_and_redo_marks_dirty() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("undo_clean.q3d");
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        save(st.document(), &path, false)?;
+        let doc = load(&path)?;
+        st.replace_document(doc, st.stamp(), Some(path))?;
+        assert!(!st.dirty());
+        let saved_rev = st.edit_revision;
+
+        st.edit(&[Edit::Translate { delta: [0.2, 0.0, 0.0] }])?;
+        assert!(st.dirty());
+        assert!(st.edit_revision > saved_rev);
+
+        assert!(st.undo());
+        assert!(!st.dirty(), "undoing back to the saved state must clear dirty()");
+        assert!(!st.needs_backup());
+        assert!(st.edit_revision > saved_rev + 1, "edit_revision must remain monotonic");
+
+        assert!(st.redo());
+        assert!(st.dirty(), "redoing past the saved state must restore dirty()");
         Ok(())
     }
 }

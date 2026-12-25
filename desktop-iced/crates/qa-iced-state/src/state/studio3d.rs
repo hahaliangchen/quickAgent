@@ -31,6 +31,7 @@ pub struct Studio3DSnapshot {
     scene: Scene3D,
     preset: String,
     initial_camera: Option<Camera3D>,
+    doc_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,9 @@ pub struct Studio3DState {
     pub scene: Scene3D,
     /// Optimistic editing token, distinct from the renderer's mesh upload revision.
     pub edit_revision: u64,
+    /// Content lineage token restored across undo/redo so reverting to a saved state clears `dirty()`.
+    pub(crate) doc_version: u64,
+    pub(crate) next_doc_version: u64,
     pub geometry_token:u64,
     pub geometry_pending:bool,
     pub env_request: u64,
@@ -81,6 +85,8 @@ impl Default for Studio3DState {
             project: Default::default(),
             scene: Self::workstation(),
             edit_revision: 1,
+            doc_version: 1,
+            next_doc_version: 1,
             active_preset: "workstation".into(),
             initial_camera: None,
             tool: ViewportTool::default(),
@@ -112,7 +118,7 @@ impl Default for Studio3DState {
             action_seq: 0,
             action_polling: false,
         };
-        st.project.clean = Some(st.stamp());
+        st.project.clean = Some(st.clean_stamp());
         st
     }
 }
@@ -151,6 +157,7 @@ impl Studio3DState {
             scene: self.scene.clone(),
             preset: self.active_preset.clone(),
             initial_camera: self.initial_camera,
+            doc_version: self.doc_version,
         }
     }
 
@@ -163,6 +170,7 @@ impl Studio3DState {
         self.scene.bump_revision();
         self.scene.next_id = self.scene.next_id.max(next_id);
         self.edit_revision += 1;
+        self.doc_version = snapshot.doc_version;
         self.env_request = self.env_request.wrapping_add(1);
         self.active_preset = snapshot.preset;
         self.initial_camera = snapshot.initial_camera;
@@ -175,6 +183,8 @@ impl Studio3DState {
     fn record_undo(&mut self, previous: Studio3DSnapshot) {
         self.clear_transients();
         self.edit_revision += 1;
+        self.next_doc_version += 1;
+        self.doc_version = self.next_doc_version;
         self.undo_stack.push(previous);
         if self.undo_stack.len() > MAX_HISTORY {
             self.undo_stack.remove(0);
@@ -203,18 +213,26 @@ impl Studio3DState {
     /// Cheap fingerprint covering scene revision, camera pose, shading, selection, and overlays
     /// so software/headless offscreen rendering only re-renders when visuals actually changed.
     pub fn visual_signature(&self) -> u64 {
-        self.signature(true)
+        self.signature(true, true)
+    }
+
+    /// Document-state visual fingerprint excluding ephemeral session counters (`scene.revision`),
+    /// so undoing back to a saved snapshot matches the saved state cleanly.
+    pub fn document_signature(&self) -> u64 {
+        self.signature(true, false)
     }
 
     /// Reproject only across camera motion, never across scene edits.
     pub fn content_signature(&self) -> u64 {
-        self.signature(false)
+        self.signature(false, true)
     }
 
-    fn signature(&self, include_camera: bool) -> u64 {
+    fn signature(&self, include_camera: bool, include_scene_revision: bool) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.scene.revision.hash(&mut h);
+        if include_scene_revision {
+            self.scene.revision.hash(&mut h);
+        }
         self.scene.selected_id.hash(&mut h);
         self.scene.secondary_ids.hash(&mut h);
         self.scene.shading.as_u32().hash(&mut h);

@@ -41,8 +41,9 @@ use iced::{Event, Point, mouse};
 use iced::Size;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncBufReadExt as _;
 
 pub const BUILTIN_PRESETS: &[&str] = &[
     "hero",
@@ -294,7 +295,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
                 "cache_ms": start.elapsed().as_secs_f64() * 1000.0,
             });
             if cfg.live_kernel || remote.is_some() {
-                session.pump_task(QuickAgentApp::connect_kernel(remote), Duration::from_millis(cfg.settle_ms.max(3000))).await;
+                session.pump_task(QuickAgentApp::connect_kernel(remote), Duration::from_millis(cfg.settle_ms.max(6000))).await;
                 if let Some(error) = &session.app.state.connect_error { bail!("kernel startup failed: {error}"); }
                 anyhow::ensure!(session.startup["sidebar_ms"].is_number(), "live sidebar did not load within the headless startup budget");
             }
@@ -349,8 +350,11 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         }
 
         if cfg.repl {
-            run_repl(&mut session).await?;
-            return Ok(());
+            let res = run_repl(&mut session).await;
+            if cfg.live_kernel {
+                crate::kernel::remove_runtime_port_file_if_owned();
+            }
+            return res;
         }
 
         let mut summary = json!({
@@ -390,6 +394,20 @@ pub fn run_cli(args: &[String]) -> Result<()> {
 }
 
 async fn run_repl(session: &mut HeadlessSession) -> Result<()> {
+    let mut studio3d_rx = session
+        .app
+        .state
+        .client
+        .as_ref()
+        .is_some_and(|c| c.is_embedded())
+        .then(quickagent_bridge::studio3d::listen);
+    let base_url = session
+        .app
+        .state
+        .client
+        .as_ref()
+        .map(|c| c.base_url.clone());
+
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
@@ -399,33 +417,55 @@ async fn run_repl(session: &mut HeadlessSession) -> Result<()> {
             "backend": session.backend_name(),
             "size": [session.size.width, session.size.height],
             "scale": session.scale,
+            "base_url": base_url,
             "startup": session.startup,
         })
     )?;
     stdout.flush()?;
     drop(stdout);
 
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<HeadlessAction>(trimmed) {
-            Ok(HeadlessAction::Quit {}) => {
-                println!("{}", json!({ "ok": true, "op": "quit" }));
-                break;
+    let mut stdin_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            maybe_req = async {
+                match studio3d_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(request) = maybe_req {
+                    let task = session.app.update(crate::state::Message::Studio3D(
+                        crate::state::Studio3DMessage::Agent(request),
+                    ));
+                    session.pump_task(task, Duration::from_secs(10)).await;
+                } else {
+                    studio3d_rx = None;
+                }
             }
-            Ok(action) => match session.exec_action(action).await {
-                Ok(val) => json!({ "ok": true, "result": val }),
-                Err(err) => json!({ "ok": false, "error": format!("{err:#}") }),
-            },
-            Err(err) => json!({ "ok": false, "error": format!("invalid action JSON: {err}") }),
-        };
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{response}")?;
-        out.flush()?;
+            next_line = stdin_lines.next_line() => {
+                let Some(line) = next_line? else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let response = match serde_json::from_str::<HeadlessAction>(trimmed) {
+                    Ok(HeadlessAction::Quit {}) => {
+                        println!("{}", json!({ "ok": true, "op": "quit" }));
+                        break;
+                    }
+                    Ok(action) => match session.exec_action(action).await {
+                        Ok(val) => json!({ "ok": true, "result": val }),
+                        Err(err) => json!({ "ok": false, "error": format!("{err:#}") }),
+                    },
+                    Err(err) => json!({ "ok": false, "error": format!("invalid action JSON: {err}") }),
+                };
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{response}")?;
+                out.flush()?;
+            }
+        }
     }
     Ok(())
 }

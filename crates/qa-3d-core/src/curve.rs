@@ -117,8 +117,17 @@ impl Curve {
                 if end {
                     b = a;
                 }
-                let axis = (a.normalize_or_zero() + b.normalize_or_zero()).normalize_or_zero();
-                [p - axis * (a.length() / 3.), p + axis * (b.length() / 3.)]
+                let (la, lb) = (a.length(), b.length());
+                let (da, db) = (a.normalize_or_zero(), b.normalize_or_zero());
+                let axis = (da + db).normalize_or_zero();
+                // Clamp auto-handle lengths on sharp bends with uneven adjacent spans so a long
+                // segment doesn't overshoot laterally when meeting a short steep segment.
+                let align = da.dot(db).clamp(0.0, 1.0);
+                let blend = align * align;
+                let min_len = la.min(lb);
+                let left_len = (min_len + (la - min_len) * blend) / 3.0;
+                let right_len = (min_len + (lb - min_len) * blend) / 3.0;
+                [p - axis * left_len, p + axis * right_len]
             }
         }
     }
@@ -632,5 +641,38 @@ mod tests {
         assert!(curve.sweep().is_err());
         curve.points[1].position[0] = f32::NAN;
         assert!(curve.sweep().is_err());
+    }
+
+    #[test]
+    fn auto_handles_clamp_overshoot_on_uneven_right_angle() {
+        // Long horizontal span (0.13 m) meeting a short vertical drop (0.025 m) at 90 degrees.
+        let curve = Curve {
+            points: [
+                [0.34, 0.7555, -0.23],
+                [0.47, 0.7555, -0.24],
+                [0.48, 0.7300, -0.24],
+                [0.48, 0.5000, -0.24],
+            ]
+            .map(|position| Knot {
+                position,
+                ..Knot::default()
+            })
+            .into(),
+            closed: false,
+            caps: true,
+            radius: 0.0055,
+            sides: 16,
+            wall: 0.0,
+            tolerance: 0.001,
+            profile: Profile::Circle,
+        };
+        let rows = curve.samples().unwrap();
+        let max_y = rows.iter().map(|s| s.p.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y - 0.7555 < 0.004,
+            "uneven auto bend should not overshoot upward (got lift = {:.5} m)",
+            max_y - 0.7555
+        );
+        manifold(&curve.sweep().unwrap());
     }
 }

@@ -45,17 +45,17 @@ impl Studio3DState {
     }
 
     fn selection_changed(&mut self, object_changed: bool) {
-        let old = self.stamp();
+        let old = self.clean_stamp();
         self.clear_transients();
         self.edit_revision += 1;
         // The element selection is session-only. Protect it from stale requests,
         // but don't prompt to save an otherwise unchanged Q3D document.
         if !object_changed {
             if self.project.clean == Some(old) {
-                self.project.clean = Some(self.stamp());
+                self.project.clean = Some(self.clean_stamp());
             }
             if self.project.backed_up == Some(old) {
-                self.project.backed_up = Some(self.stamp());
+                self.project.backed_up = Some(self.clean_stamp());
             }
         }
     }
@@ -198,6 +198,7 @@ impl Studio3DState {
             scene: previous,
             preset: self.active_preset.clone(),
             initial_camera: self.initial_camera,
+            doc_version: self.doc_version,
         });
     }
 
@@ -207,7 +208,7 @@ impl Studio3DState {
             "project": {
                 "unsaved": self.dirty(), "busy": self.project.busy,
                 "file": self.project.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
-                "backed_up": self.project.backed_up == Some(self.stamp()),
+                "backed_up": self.project.backed_up == Some(self.clean_stamp()),
             },
             "mesh_edit": self.scene.mesh_edit.as_ref().map(|m| json!({
                 "object":m.object,"mode":m.mode,"space":"base_local","count":m.topology.count(m.mode),
@@ -501,7 +502,7 @@ mod tests {
     fn mesh_api_selection_partial_batch_undo_and_rebuild() -> Result<()> {
         let mut st = Studio3DState::default();
         st.scene = qa_3d_core::default_cube_scene();
-        st.project.clean = Some(st.stamp());
+        st.project.clean = Some(st.clean_stamp());
         let call = |st: &mut Studio3DState, commands: Value| {
             st.agent_tool(
                 "studio3d__edit",

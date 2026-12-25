@@ -15,8 +15,25 @@ use crate::server::{
 };
 
 tokio::task_local! { pub(super) static TASK: String; }
+tokio::task_local! { static DIRECT: bool; }
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static DESKTOP: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
+
+/// Scope a loopback direct-MCP studio tool call so `studio3d__*` tools can run
+/// against the live embedded desktop without requiring an active LLM chat task.
+pub async fn scope_direct<F: std::future::Future>(
+    workspace_root: std::path::PathBuf,
+    action: F,
+) -> F::Output {
+    let visual = VisualContext::mcp(&workspace_root);
+    let task = visual.task_id().to_owned();
+    DIRECT
+        .scope(
+            true,
+            TASK.scope(task, VISUAL.scope((workspace_root, visual), action)),
+        )
+        .await
+}
 
 /// Only installed by the embedded desktop, never a standalone or remote server.
 pub fn enable() {
@@ -57,6 +74,7 @@ pub fn listen() -> mpsc::Receiver<Request> {
 #[derive(Debug)]
 struct Call {
     task: String,
+    direct: bool,
     name: String,
     args: Value,
     reply: oneshot::Sender<Result<Reply>>,
@@ -67,6 +85,14 @@ struct Call {
 pub struct Request(Arc<Mutex<Option<Call>>>);
 
 impl Request {
+    pub fn is_direct(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.direct)
+    }
+
     pub fn respond(self, handle: impl FnOnce(&str, &str, Value) -> Result<Reply>) {
         let call = self.0.lock().unwrap().take();
         if let Some(call) = call
@@ -162,7 +188,7 @@ impl Request {
     }
 }
 
-async fn dispatch(task: String, name: String, args: Value) -> Result<Reply> {
+async fn dispatch(task: String, direct: bool, name: String, args: Value) -> Result<Reply> {
     let tx = DESKTOP
         .lock()
         .unwrap()
@@ -171,6 +197,7 @@ async fn dispatch(task: String, name: String, args: Value) -> Result<Reply> {
     let (reply, mut response) = oneshot::channel();
     let request = Request(Arc::new(Mutex::new(Some(Call {
         task,
+        direct,
         name,
         args,
         reply,
@@ -200,6 +227,7 @@ pub(super) fn package() -> Result<Option<Package>> {
             let task = TASK
                 .try_with(Clone::clone)
                 .context("studio3d requires an active desktop task")?;
+            let direct = DIRECT.try_with(|v| *v).unwrap_or(false);
             let args = if matches!(name.as_str(), SAVE_PROJECT | OPEN_PROJECT) {
                 project_args(workspace.root(), &name, args)?
             } else {
@@ -214,7 +242,7 @@ pub(super) fn package() -> Result<Option<Package>> {
                     "3D capture belongs to another task"
                 );
                 let permit = CAPTURE_SLOT.try_acquire().context("3D capture busy")?;
-                let Reply::Capture(render) = dispatch(task, name, args).await? else {
+                let Reply::Capture(render) = dispatch(task, direct, name, args).await? else {
                     bail!("missing 3D render job");
                 };
                 return tokio::task::spawn_blocking(move || {
@@ -223,13 +251,20 @@ pub(super) fn package() -> Result<Option<Package>> {
                     let meta = serde_json::json!({"source":"studio3d.capture_viewport",
                         "scene_revision":out["revision"], "views":out["views"]});
                     let artifact = visual_artifacts::save(&root, &visual, meta, &bytes)?;
+                    if direct
+                        && let Some(rel) = artifact["workspace_relative_path"].as_str()
+                    {
+                        out["saved_path"] = serde_json::json!(
+                            crate::tools::file_edit::display_path(&root.join(rel))
+                        );
+                    }
                     out["artifact_id"] = artifact["artifact_id"].clone();
                     out["visual_artifact"] = artifact;
                     Ok(out)
                 })
                 .await?;
             }
-            let Reply::Data(value) = dispatch(task, name, args).await? else {
+            let Reply::Data(value) = dispatch(task, direct, name, args).await? else {
                 bail!("unexpected 3D render job");
             };
             Ok(value)
@@ -399,5 +434,21 @@ mod tests {
                 .contains("in time")
         );
         request.respond(|_, _, _| panic!("expired command executed"));
+
+        // Direct MCP scope marks Request::is_direct() == true and saves capture with saved_path
+        let direct_call = (tools[CAPTURE].handler)(workspace.clone(), CAPTURE.into(), json!({}));
+        let direct_job = tokio::spawn(scope_direct(tmp.path().to_owned(), direct_call));
+        let direct_req = rx.recv().await.unwrap();
+        assert!(direct_req.is_direct());
+        direct_req.respond(|_, name, _| {
+            assert_eq!(name, CAPTURE);
+            Ok(Reply::Capture(Box::new(|| {
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                image::RgbaImage::new(4, 4).write_to(&mut bytes, image::ImageFormat::Png)?;
+                Ok((json!({"revision":10,"views":["current"]}), bytes.into_inner()))
+            })))
+        });
+        let direct_out = direct_job.await.unwrap().unwrap();
+        assert!(direct_out["saved_path"].as_str().is_some_and(|p| p.ends_with(".png")));
     }
 }

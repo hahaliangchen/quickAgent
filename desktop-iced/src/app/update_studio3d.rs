@@ -20,6 +20,32 @@ const OFFSCREEN_W: u32 = 960;
 const OFFSCREEN_H: u32 = 540;
 
 impl QuickAgentApp {
+    fn studio3d_export_stem(&self, fallback: &str) -> String {
+        self.state
+            .studio3d
+            .project
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                            || c.is_control()
+                        {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
     pub(super) fn refresh_studio3d_offscreen_if_needed(&mut self) {
         if !self.state.graphics.software() {
             return;
@@ -317,10 +343,11 @@ impl QuickAgentApp {
                     return self.project_request(task, name, args, reply);
                 }
                 let mut changed = false;
+                let direct = request.is_direct();
                 request.respond(|task, name, args| {
                     let active = self.state.active_task_id.as_deref() == Some(task);
                     let side = self.state.code_chat.open && self.state.code_chat.task_id.as_deref() == Some(task);
-                    anyhow::ensure!(active || side, "3D request is not from the current desktop conversation");
+                    anyhow::ensure!(direct || active || side, "3D request is not from the current desktop conversation");
                     let st = &mut self.state.studio3d;
                     if name == CAPTURE {
                         let snapshot = capture::Snapshot::new(st, args)?;
@@ -460,11 +487,12 @@ impl QuickAgentApp {
             Studio3DMessage::ExportGlb => {
                 let dir = self.state.effective_download_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let slug = if self.state.studio3d.active_preset == "default_cube" {
+                let fallback = if self.state.studio3d.active_preset == "default_cube" {
                     "quickagent-cube"
                 } else {
                     "quickagent-workstation-3d"
                 };
+                let slug = self.studio3d_export_stem(fallback);
                 let out = dir.join(format!("{slug}.glb"));
                 match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_glb(&s, &out)) {
                     Ok(saved) => {
@@ -483,7 +511,8 @@ impl QuickAgentApp {
             Studio3DMessage::ExportObj => {
                 let dir = self.state.effective_download_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join("quickagent-scene-3d.obj");
+                let slug = self.studio3d_export_stem("quickagent-scene-3d");
+                let out = dir.join(format!("{slug}.obj"));
                 match self.state.studio3d.scene.export_geometry().and_then(|s|export_scene_obj_mtl(&s, &out)) {
                     Ok((obj_p, _)) => {
                         let msg = format!("已导出 OBJ/MTL：{obj_p}");
@@ -532,8 +561,16 @@ impl QuickAgentApp {
                 if self.state.studio3d.exporting_png {
                     return Task::none();
                 }
-                let scene = self.state.studio3d.scene.clone();
+                let mut scene = self.state.studio3d.scene.clone();
+                scene.show_gizmo = false;
+                scene.show_grid = false;
+                scene.select_one(None);
                 let dir = self.state.effective_download_dir();
+                let png_name = if self.state.studio3d.project.path.is_some() {
+                    format!("{}-render.png", self.studio3d_export_stem("quickagent-3d"))
+                } else {
+                    "quickagent-3d-render.png".to_owned()
+                };
                 self.state.studio3d.exporting_png = true;
                 self.state.studio3d.error = None;
                 self.state.studio3d.notice = Some(format!("正在后台渲染 PNG · {EXPORT_SAMPLES} 次采样…"));
@@ -542,7 +579,7 @@ impl QuickAgentApp {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
                             let scene = scene.export_geometry()?;
-                            let out = dir.join("quickagent-3d-render.png");
+                            let out = dir.join(png_name);
                             let (w, h) = (1600, 900);
                             // A private renderer keeps the software preview mutex free.
                             let rgba = Offscreen3DRenderer::new()?.render_samples(&scene, w, h, EXPORT_SAMPLES)?;
@@ -743,5 +780,114 @@ mod tests {
         assert_eq!(app.state.studio3d.scene.title, "办公桌重建");
         assert_eq!(app.state.studio3d.scene.nodes.len(), 1);
         assert_eq!(app.state.studio3d.active_preset, "custom");
+    }
+
+    #[test]
+    fn studio3d_cancel_geometry_discards_late_result_over_newer_edit() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let target_id = app.state.studio3d.scene.nodes[0].id;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
+            kind: PrimitiveKind::Cube,
+        })));
+        let cutter_id = app.state.studio3d.scene.selected_id.unwrap();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Select { id: target_id })));
+        let start_rev = app.state.studio3d.edit_revision;
+        let mut stale_scene = app.state.studio3d.scene.clone();
+        stale_scene.nodes[0].transform.position = [9.0, 9.0, 9.0];
+
+        // Trigger background boolean job -> sets geometry_pending = true
+        let bool_cmd: Edit = serde_json::from_value(serde_json::json!({
+            "op": "set_boolean",
+            "operand": cutter_id,
+            "operation": "difference"
+        }))
+        .unwrap();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(bool_cmd)));
+        let stale_token = app.state.studio3d.geometry_token;
+        assert!(app.state.studio3d.geometry_pending);
+
+        // User cancels background geometry, then applies a newer edit
+        let _ = app.update(Message::Studio3D(Studio3DMessage::CancelGeometry));
+        assert!(!app.state.studio3d.geometry_pending);
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Translate {
+            delta: [0.25, 0.0, 0.0],
+        })));
+        let newer_pos = app.state.studio3d.scene.nodes[0].transform.position;
+        let newer_rev = app.state.studio3d.edit_revision;
+
+        // Late result from cancelled job arrives -> MUST be ignored without overwriting newer edit
+        let _ = app.update(Message::Studio3D(Studio3DMessage::GeometryReady {
+            token: stale_token,
+            revision: start_rev,
+            result: std::sync::Arc::new(Ok(stale_scene)),
+        }));
+        assert_eq!(app.state.studio3d.scene.nodes[0].transform.position, newer_pos);
+        assert_eq!(app.state.studio3d.edit_revision, newer_rev);
+    }
+
+    #[test]
+    fn studio3d_glb_and_obj_export_reimport_preserve_visible_geometry_and_render_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::state::Studio3DState::default();
+        st.scene = qa_3d_core::default_cube_scene();
+        let cube_id = st.scene.nodes[0].id;
+        st.edit(&[
+            Edit::RemoveModifier { index: 0 },
+            Edit::Polygonize {},
+            Edit::AddModifier {
+                modifier: qa_3d_core::Modifier::CatmullClark {
+                    levels: 1,
+                    render_levels: Some(2),
+                    simple: false,
+                },
+            },
+            Edit::Add { kind: PrimitiveKind::Cylinder },
+            Edit::SetVisible { id: cube_id + 1, visible: false },
+        ])
+        .unwrap();
+        let viewport_tris = st.scene.nodes[0].mesh.triangle_count();
+        assert_eq!(viewport_tris, 48);
+
+        let exported = st.scene.export_geometry().unwrap();
+        assert_eq!(exported.nodes[0].mesh.triangle_count(), 192);
+        let orig_bounds = exported.nodes[0]
+            .mesh
+            .aabb
+            .transformed(exported.nodes[0].transform.matrix());
+
+        // GLB round-trip
+        let glb_path = dir.path().join("desk_check.glb");
+        export_scene_glb(&exported, &glb_path).unwrap();
+        let (glb_items, _textures) = import_glb_scene_assets(&glb_path).unwrap();
+        assert_eq!(glb_items.len(), 1, "hidden cylinder must be excluded from GLB");
+        assert_eq!(glb_items[0].1.triangle_count(), 192);
+        assert!((glb_items[0].1.aabb.min - orig_bounds.min).length() < 1e-3);
+        assert!((glb_items[0].1.aabb.max - orig_bounds.max).length() < 1e-3);
+        assert!(glb_items[0].1.vertices.iter().all(|v| {
+            let [nx, ny, nz] = v.normal;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            len.is_finite() && (len - 1.0).abs() < 1e-2
+        }));
+
+        // OBJ/MTL round-trip
+        let obj_path = dir.path().join("desk_check.obj");
+        let (_, mtl_str) = export_scene_obj_mtl(&exported, &obj_path).unwrap();
+        assert!(Path::new(&mtl_str).is_file());
+        let obj_items = import_obj_meshes(&obj_path).unwrap();
+        assert_eq!(obj_items.len(), 1, "hidden cylinder must be excluded from OBJ");
+        assert_eq!(obj_items[0].1.triangle_count(), 192);
+        assert!((obj_items[0].1.aabb.min - orig_bounds.min).length() < 1e-3);
+        assert!((obj_items[0].1.aabb.max - orig_bounds.max).length() < 1e-3);
+    }
+
+    #[test]
+    fn studio3d_export_stem_prefers_saved_project_name_over_preset() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.studio3d.active_preset = "default_cube".into();
+        assert_eq!(app.studio3d_export_stem("quickagent-cube"), "quickagent-cube");
+        app.state.studio3d.project.path = Some(std::path::PathBuf::from("C:/work/办公桌:v2.q3d"));
+        assert_eq!(app.studio3d_export_stem("quickagent-cube"), "办公桌_v2");
     }
 }

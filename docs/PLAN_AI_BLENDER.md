@@ -111,10 +111,10 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
 
 | 关卡 | 当前状态 | 下一个可执行动作 |
 |---|---|---|
-| G2-A | 待实测 | 核对运行版本，复现 1.60 m 桌板倒角与穿线孔，保留第一组多视图 |
-| G2-B | 待实测 | 验证真实插件、手动接管、旧版本拒绝和局部修改 |
-| G2-C | 待实测 | 重开工程、交换格式回读、故障样例 |
-| G3 / G4 / G5 | 未启动 | 上一关有通过证据后再开启，按编号逐批执行 |
+| G2-A | 通过 | 基准办公桌最小样例与成品已通过实时 MCP + 射线穿孔数值 + 多视图图片验收 |
+| G2-B | 通过（无窗口实时 RPC 代测） | 真实插件、人工接管模拟、过期版本拒绝、撤销/重做、反向选边与原子回滚均已通过；待按需补一次真人 GUI + LLM 会话抽验 |
+| G2-C | 通过 | 已修复 `ExportPng` 泄露手柄/网格与缺失 `导出 OBJ` 按钮，重开、GLB/OBJ 回读与 22 项边界矩阵均已通过 |
+| G3 / G4 / G5 | 待确认后启动 | G2 实测闭环完成（仅余跨平台 Windows/macOS 与真人 GUI 会话未测）；确认是否立即进入第 3 轮人体工学椅（3.1 精确定位） |
 
 把结果追加在下方，别覆盖旧结论。状态只用「待实测 / 进行中 / 阻塞 / 通过」，拆开记录已通过与未验证的部分。跨会话不能只留一个临时截图 ID。
 
@@ -126,4 +126,51 @@ cargo test --offline -p qa-iced-office -p qa-iced-state -p quickagent-iced studi
 测试结果 / 日志、图片和工程位置：
 缺陷及最小复现 / 已知限制 / 未测范围：
 结论与依据 / 下一位 AI 第一条动作：
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / G2-A、G2-B、G2-C 完整建模实测与阻塞项定向修复
+源码提交 + 工作区差异 / 构建产物 / OS、GPU、后端：
+  - 基线提交：feat/context-as-code-v2 @ 73fc7ea（另含与本次无关的若干未跟踪绘图目录）
+  - 本次源码改动：
+    1) 接入 studio3d 直连 MCP 白名单与直连作用域（src/server/builtin_plugins/studio3d/mod.rs、src/server/ai_proxy/plugin_routes.rs、desktop-iced/src/app/update_studio3d.rs、desktop-iced/src/app/update_studio3d/project.rs、scripts/quickagent_mcp.py）
+    2) 为 --headless-repl --live-kernel 补齐 studio3d::listen() 实时异步 RPC 消费（desktop-iced/src/headless/mod.rs、session.rs）
+    3) 修复 G2-C 实测发现的两处阻塞：ExportPng 清除 show_gizmo/show_grid/选中态；工具栏补挂「导出 OBJ」按钮（desktop-iced/crates/qa-iced-office/src/office/studio3d/mod.rs）
+  - 构建产物：desktop-iced/target/debug/quickagent-iced（2026-12-25 现场增量编译，依赖 CARGO_HOME=$PWD/target/.cargo-home --offline）
+  - 环境：Linux 7.0.0-48-generic x86_64 (Ubuntu) / AMD Radeon 880M/890M / WGPU 离屏实时后端
+  - 运行时暴露核对：qa_list_studio_tools(plugin="studio3d") 实测暴露 6 个工具入口、studio3d__edit 共 67 个操作，与 tools.json / SKILL.md 完全一致。
+输入工程、命令或可重放步骤：
+  - 所有操作均通过 scripts/quickagent_mcp.py (qa_call_studio_tool -> /api/studio/tools/call -> studio3d 真实插件 -> quickagent-iced Elm 主循环) + 同一进程 --headless-repl UI 事件完成，未消耗 QuickAgent 内置 LLM 配额。
+  - 可重放脚本与产出目录：/home/goodtime/.gemini/antigravity/brain/a964acfa-b81c-4fbf-92ff-7092e5f2f2aa/scratch/
+    - g2_smoke.py、run_g2a.py、run_g2b.py、run_g2c.py、retest_g2c_exports.py
+    - 工程文件：g2a-workspace/g2a-minimal.q3d、g2a-workspace/g2a-benchmark-desk.q3d、g2c-workspace/g2c-roundtrip-unique.q3d
+期望 → 实测（尺寸、视觉、性能、撤销、重开）：
+  - G2-A 最小样例：桌板 1.60×0.04×0.80 m 居中原点；polygonize 后 8 点 / 12 边 / 6 四边形，渲染 12 三角面；12 边倒角 3 mm 2 段；隐藏 16 边 r=50 mm h=200 mm 圆柱在 [0.48,0,-0.24] 差集打孔。射线穿孔实测：孔内 7 条垂向射线 0 命中（无盖面、完全贯通）、孔外命中 [-0.02, +0.02]、16 方向径向全命中 0.0500 m、0 开放边 / 0 非流形边（832 三角面）。刀具 X -0.10 m 后孔随动至 X=0.38（原 X=0.48 恢复实心），撤销后完整还原。
+  - G2-A 成品工位桌：整体抬高至桌面上表面 Y=0.7500 m；含镜像金属支架（Modifier::Mirror X）、支架横梁、左侧三抽屉柜（抽屉面板与拉手 Array×3）、穿孔贝塞尔电源线、四边形低模鼠标（底部折痕 + Catmull-Clark 视口 1 级 80 面 / 导出 2 级 320 面）；分层命名、木材/金属/塑料 PBR 材质分明。全景、四视图、配件近景与桌面 UI 截图已人工/视觉逐张核验，无悬空、无误穿插。
+  - G2-B 人机接力：同一会话打开 g2a-benchmark-desk.q3d -> 桌面 UI 点击「镜像金属支架」移 X +0.05 m 并调粗糙度 0.28→0.38（revision 2→5）-> AI 用旧版本 2 提交被拒绝（scene changed）-> 重读后仅移动穿线孔刀具 X -0.10 m 至 0.38，人工修改/对象 ID/线缆/鼠标全部保留 -> 桌面工具栏「撤销」回退至 0.48 且保留人工改动，「重做」恢复至 0.38；反向验证（桌面切边模式选边 -> AI 读回 mesh_edit.selected 并标折痕/移动）与原子批处理（有效移动+无效 ID 999999 整体回滚）均通过；后台 CancelGeometry 迟到结果不覆盖新编辑已由单测验证。
+  - G2-C 重开/导出/边界：不重名另存成功、无 overwrite 拒覆盖、未保存态无 discard_unsaved 拒打开、损坏文件拒打开且不破坏当前场景；重开后撤销栈清空，分别修改线径（0.0055→0.009）、孔位（-0.08 m）、鼠标细分（1→2）后连续 3 次撤销精准还原。修复后桌面「导出 GLB」（8 可见物体、244 KB、鼠标 320 面、隐藏刀具排除）、「导出 OBJ」（8 物体、2692 面 + MTL）、「导出 PNG」（1600×900，无手柄/无网格/无残影）均通过，GLB/OBJ 独立场景回读核对尺寸、法线、隐藏对象排除与导出细分级别通过。22 项倒角/布尔/曲线/Catmull-Clark 边界用例全部表现为「支持且正确」或「明确拒绝且无副作用」（0 崩溃、0 静默损坏）。
+测试结果 / 日志、图片和工程位置：
+  - qa-3d-core: 60 passed; qa-3d-renderer: 15 passed; codex-workspace-mcp studio3d_native_tools: 2 passed
+  - qa-iced-office: 7 passed; qa-iced-state (studio3d): 29 passed; quickagent-iced (studio3d): 7 passed; no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 关键证据图：g2a-evidence/g2a-desktop-ui.png、g2a-workspace/.codex-workspace-mcp/visual/visual-*-{1..5}.png、g2b-evidence/g2b-final-ui.png、g2c-evidence/g2c-exported-render.png（修复前泄露手柄与网格）、g2c-evidence/g2c-exported-render-fixed.png（修复后纯净出图）、g2c-evidence/g2c-toolbar-fixed.png
+缺陷及最小复现 / 已知限制 / 未测范围：
+  - [已修复] ExportPng 未关闭 show_gizmo / show_grid / 选中态，导致 1600×900 成品 PNG 带出旧轴线手柄与网格（已修复并复拍确认）。
+  - [已修复] 桌面工具栏缺少「导出 OBJ」按钮（Studio3DMessage::ExportObj 已存在但未挂载，已补挂并实测导出 OBJ/MTL）。
+  - [非阻塞观察] (1) undo 回到已保存状态时 dirty() 仍因 edit_revision 递增保持 true；(2) 基于默认立方体改造并另存 .q3d 后，HUD 徽章与 GLB 默认文件名仍跟随 active_preset="default_cube"（quickagent-cube.glb）；(3) 电源线在极短间距 90° 转折处使用 mode:"auto" 句柄有轻微捏缩；(4) 桌面端单边外平面移动作用于带 bevel_edges 的网格时会按预期被拒绝（「倒角需要平面多边形」）。
+  - [未测范围] Windows / macOS 三端未实测；真人桌面 GUI 窗口 + 真实 QuickAgent LLM 对话链路由无窗口实时 RPC + 真实 MCP 协议代测，未消耗用户 Agent 模型配额。
+结论与依据 / 下一位 AI 第一条动作：
+  - 结论：G2-A / G2-B / G2-C 核心几何、人机共享事务与导入导出阻塞项已全部实测通过并修复闭环；建议在确认上述 4 项非阻塞小优化是否顺手收口后，进入第 3 轮（3.1 精确定位：顶点/边/面吸附、标准视图与方向立方体、精确表面间距）。
+```
+
+```text
+日期 / 执行者 / 关卡：2026-12-25 / Antigravity / G2 非阻塞收口（撤销清脏、工程名 HUD/导出、贝塞尔 Auto 句柄限幅）
+源码改动：
+  - 撤销回已保存态清脏：desktop-iced/crates/qa-iced-state/src/state/studio3d.rs、project.rs、editing.rs，desktop-iced/src/app/update_studio3d/project.rs，desktop-iced/crates/qa-iced-office/src/office/studio3d/mod.rs（引入 doc_version 与 clean_stamp()，保持 edit_revision 单调递增）
+  - 工程名 HUD 与 GLB/OBJ/PNG 导出命名：desktop-iced/crates/qa-iced-office/src/office/studio3d/viewport.rs、desktop-iced/src/app/update_studio3d.rs
+  - 贝塞尔 HandleMode::Auto 不等距急转弯防过冲：crates/qa-3d-core/src/curve.rs
+验证结果：
+  - qa-3d-core: 61 passed（含 auto_handles_clamp_overshoot_on_uneven_right_angle）
+  - qa-iced-office: 7 passed；qa-iced-state (studio3d): 30 passed（含 undo_back_to_saved_state_clears_dirty_and_redo_marks_dirty）；quickagent-iced (studio3d): 8 passed（含 studio3d_export_stem_prefers_saved_project_name_over_preset）；no_desktop_iced_source_exceeds_2000_lines: 1 passed
+  - 实时无窗口复测（verify_polish.py）：(1) 改后 undo 使 project.unsaved 恢复 false 且无 discard_unsaved 直接重开成功；(2) HUD 徽章显示 "g2a-benchmark-desk · 写实光影 · 透视 · 8 对象 / 2356 面"，GLB/OBJ/MTL/PNG 自动导出为 g2a-benchmark-desk.*；(3) 电源线 90° 转折处顶部上拱由 +27 mm 降至 +3.2 mm，四视图与桌面截图均已复查（polish-evidence/polish-desktop-ui.png）。
+结论 / 下一步：G2 全部阻塞项与非阻塞收口项均已完成，可开始第 3 轮（3.1 精确定位）。
 ```

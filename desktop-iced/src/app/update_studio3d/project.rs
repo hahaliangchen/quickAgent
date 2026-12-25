@@ -125,7 +125,7 @@ impl QuickAgentApp {
             Action::SaveAs
         };
         let st = &self.state.studio3d;
-        let error = if !self.current_3d_task(&task) || !reply.pending() {
+        let error = if (!reply.is_direct() && !self.current_3d_task(&task)) || !reply.pending() {
             Some("inactive 3D conversation")
         } else if args["expected_revision"].as_u64() != Some(st.edit_revision) {
             Some("scene changed; read get_scene again")
@@ -201,6 +201,7 @@ impl QuickAgentApp {
             action,
         };
         let stamp = st.stamp();
+        let clean_stamp = st.clean_stamp();
         st.project.busy = true;
         let agent = agent.map(|(task, request, _)| (task, request));
         Task::perform(
@@ -211,6 +212,7 @@ impl QuickAgentApp {
                     .and_then(|r| r.map_err(|e| format!("{e:#}")));
                 Completion {
                     stamp,
+                    clean_stamp,
                     autosave,
                     recovery,
                     agent,
@@ -224,6 +226,7 @@ impl QuickAgentApp {
     fn finish_project(&mut self, done: Completion) -> Task<Message> {
         let Completion {
             stamp,
+            clean_stamp,
             autosave,
             recovery,
             agent,
@@ -231,13 +234,15 @@ impl QuickAgentApp {
         } = done;
         let active = agent
             .as_ref()
-            .is_none_or(|(task, request)| self.current_3d_task(task) && request.pending());
+            .is_none_or(|(task, request)| {
+                (request.is_direct() || self.current_3d_task(task)) && request.pending()
+            });
         let st = &mut self.state.studio3d;
         st.project.busy = false;
         if autosave {
             match result {
                 Ok(Outcome::Saved(path)) => {
-                    st.project.backed_up = Some(stamp);
+                    st.project.backed_up = Some(clean_stamp);
                     st.project.recovery_file = Some(path);
                     st.project.autosave_error = None;
                 }
@@ -260,7 +265,7 @@ impl QuickAgentApp {
                 Outcome::Cancelled => return Ok((String::new(), Value::Null)),
                 Outcome::Saved(path) => {
                     st.project.path = Some(path.clone());
-                    st.project.clean = Some(stamp);
+                    st.project.clean = Some(clean_stamp);
                     st.project.autosave_error = None;
                     if !st.dirty() {
                         if let Some(backup) = st.project.recovery_file.take() {
@@ -284,7 +289,7 @@ impl QuickAgentApp {
                     if recovery {
                         st.project.previous.retain(|p| p != &path);
                         st.project.recovery_file = Some(path.clone());
-                        st.project.backed_up = Some(st.stamp());
+                        st.project.backed_up = Some(st.clean_stamp());
                     }
                     loaded = true;
                     (

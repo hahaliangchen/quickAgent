@@ -342,6 +342,13 @@ impl HeadlessSession {
                 "right_open": self.app.state.right_open,
                 "active_modal": self.app.state.active_modal.map(|m| format!("{m:?}")),
                 "kernel_connected": self.app.state.client.is_some(),
+                "base_url": self.app.state.client.as_ref().map(|c| c.base_url.as_str()),
+                "studio3d_revision": self.app.state.studio3d.edit_revision,
+                "studio3d_notice": self.app.state.studio3d.notice.as_deref(),
+                "studio3d_error": self.app.state.studio3d.error.as_deref(),
+                "studio3d_download_dir": crate::kernel::strip_verbatim_prefix(
+                    &self.app.state.effective_download_dir().to_string_lossy()
+                ).replace('\\', "/"),
             })),
             HeadlessAction::Quit {} => Ok(json!({ "op": "quit" })),
         }

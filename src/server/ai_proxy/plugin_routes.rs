@@ -769,7 +769,7 @@ pub(super) async fn get_studio_actions(
 
 /// Built-in studio plugins exposed over the loopback-only direct MCP passthrough API.
 /// Strictly limited to local document/canvas studio plugins (no shell/desktop/ssh/network execution).
-pub(super) const DIRECT_STUDIO_PLUGINS: &[&str] = &["design", "word", "excel", "pdf", "ppt"];
+pub(super) const DIRECT_STUDIO_PLUGINS: &[&str] = &["design", "studio3d", "word", "excel", "pdf", "ppt"];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -983,7 +983,17 @@ pub(super) async fn call_direct_studio_tool(
         }
     };
 
-    match catalog.execute(workspace, tool_name, args).await {
+    let exec_result = if owner == "studio3d" {
+        let ws_root = workspace.root().to_path_buf();
+        builtin_plugins::studio3d::scope_direct(
+            ws_root,
+            catalog.execute(workspace, tool_name, args),
+        )
+        .await
+    } else {
+        catalog.execute(workspace, tool_name, args).await
+    };
+    match exec_result {
         Ok(result) => Json(json!({
             "ok": true,
             "tool": tool_name,

@@ -250,10 +250,18 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     };
 
     // Subtle floating HUD pill in top-left & bottom-left of viewport
+    let scene_label = st
+        .project
+        .path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&st.scene.title);
     let top_hud = container(
         text(format!(
             "{} · {} · {} · {} 对象 / {} 面",
-            st.scene.title, mode_label, proj_label, vis_count, tris
+            scene_label, mode_label, proj_label, vis_count, tris
         ))
         .size(11.0)
         .font(ui_font())

@@ -224,7 +224,7 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
     }
     let status = if st.project.autosave_error.is_some() { "自动保存失败" }
         else if !st.dirty() { if st.project.path.is_some() { "已保存" } else { "" } }
-        else if st.project.backed_up == Some(st.stamp()) { "草稿已自动保存" } else { "有未保存的更改" };
+        else if st.project.backed_up == Some(st.clean_stamp()) { "草稿已自动保存" } else { "有未保存的更改" };
     let filename = st.project.path.as_ref().and_then(|p|p.file_name()).map(|n| n.to_string_lossy());
     let caption = match filename {
         Some(name) => format!("{} · {status}", name.chars().take(36).collect::<String>()),
@@ -292,6 +292,7 @@ pub fn view_studio3d<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message
                 multi: true, selection_only: false,
             })),
             toolbar_pill("导出 GLB", false, p, Message::Studio3D(Studio3DMessage::ExportGlb)),
+            toolbar_pill("导出 OBJ", false, p, Message::Studio3D(Studio3DMessage::ExportObj)),
             toolbar_pill(
                 if st.exporting_png { "渲染中…" } else { "导出 PNG" },
                 true, p, Message::Studio3D(Studio3DMessage::ExportPng),

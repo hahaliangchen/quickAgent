@@ -870,7 +870,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "qa_list_studio_tools",
         "description": (
-            "List QuickAgent's native built-in Studio tools (design/3D modeling, word, excel, pdf, ppt) "
+            "List QuickAgent's native built-in Studio tools (design, studio3d, word, excel, pdf, ppt) "
             "available for direct zero-LLM-quota execution via qa_call_studio_tool, along with the "
             "default chat-assets workspace path. Pass 'tool' (substring filter, e.g. 'design__model3d') "
             "or compact=false to inspect full parameter schemas."
@@ -880,7 +880,7 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "plugin": {
                     "type": "string",
-                    "enum": ["design", "word", "excel", "pdf", "ppt"],
+                    "enum": ["design", "studio3d", "word", "excel", "pdf", "ppt"],
                     "description": "Optional studio plugin filter. Omit to list all enabled studio plugins.",
                 },
                 "tool": {
@@ -900,11 +900,10 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "qa_call_studio_tool",
         "description": (
-            "Directly invoke a native QuickAgent Studio tool (design__*, including Mini-Blender procedural "
-            "3D modeling design__model3d_init/add/modify/scene/export_obj, painting design__paint_region/"
-            "draw_structure/paint_stroke/record_step/focus_view/export_png, plus word__*, excel__*, "
-            "pdf__*, ppt__*) on the locally running QuickAgent desktop app with live UI canvas sync "
-            "and ZERO QuickAgent LLM quota usage. Omit 'workspace' to save into QuickAgent's chat-assets "
+            "Directly invoke a native QuickAgent Studio tool (design__*, studio3d__* live 建模工厂 "
+            "scene editor studio3d__get_scene/edit/measure/capture_viewport/save_project/open_project, "
+            "plus word__*, excel__*, pdf__*, ppt__*) on the locally running QuickAgent desktop app "
+            "with live UI canvas sync and ZERO QuickAgent LLM quota usage. Omit 'workspace' to save into QuickAgent's chat-assets "
             "folder; call design__focus_view once after init/create_document to open and live-track the canvas."
         ),
         "inputSchema": {
