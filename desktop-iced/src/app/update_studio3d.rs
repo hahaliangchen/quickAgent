@@ -152,6 +152,16 @@ impl QuickAgentApp {
 
     pub(super) fn update_studio3d(&mut self, msg: Studio3DMessage) -> Task<Message> {
         let mut task = Task::none();
+        if !matches!(
+            msg,
+            Studio3DMessage::ToggleTopMenu(_)
+                | Studio3DMessage::TimelineTick
+                | Studio3DMessage::ActionPoll(_)
+                | Studio3DMessage::ViewportAspect(_)
+                | Studio3DMessage::RefreshOffscreen
+        ) {
+            self.state.studio3d.open_menu = None;
+        }
         match msg {
             Studio3DMessage::Project(action) => return self.handle_project(action),
             Studio3DMessage::Enter => {
@@ -262,7 +272,9 @@ impl QuickAgentApp {
             }
             Studio3DMessage::SetTool(tool) => {
                 self.state.studio3d.tool = tool;
-                if tool != ViewportTool::TexturePaint {
+                if tool == ViewportTool::TexturePaint {
+                    self.state.studio3d.inspector_tab = crate::state::Studio3DInspectorTab::Material;
+                } else {
                     self.state.studio3d.painting_stroke = false;
                     self.state.studio3d.last_paint_hit = None;
                 }

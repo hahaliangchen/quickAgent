@@ -3,13 +3,16 @@
 
 use iced::wgpu;
 use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
-use iced::widget::{canvas, column, container, image, row, stack, text};
-use iced::{Alignment, Color, Element, Event, Length, Rectangle, mouse};
-use qa_3d_core::{Channel, Scene3D};
+use iced::widget::{canvas, column, container, image, row, space, stack, text};
+use iced::{Alignment, Border, Element, Event, Length, Rectangle, mouse};
+use qa_3d_core::{Channel, Scene3D, ShadingMode};
 use qa_3d_renderer::{PREVIEW_SAMPLES, Studio3DPipeline};
 use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
 
+use super::icons::{
+    ToolIcon, ceramic_icon_btn, floating_island_surface, segment_btn, subtle_pill,
+};
 use crate::state::{AppRuntime, Message, PreviewQuality, Studio3DMessage, ViewportTool};
 use crate::theme::{Palette, flat_surface, rgba};
 use crate::views::ui_font;
@@ -158,60 +161,29 @@ impl shader::Program<Message> for Studio3DViewportProgram {
 
 pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
     let st = &app.studio3d;
-    let (vis_count, verts, tris) = st.scene.total_stats();
-    let mode_label = st.scene.shading.label();
-    let proj_label = if st.scene.camera.orthographic { "正交" } else { "透视" };
+    let (vis_count, _verts, tris) = st.scene.total_stats();
+    let shading = st.scene.shading;
     let software = app.graphics.software();
     let (quality, samples, next) = match st.preview_quality {
-        PreviewQuality::Performance => ("画质：性能", 0, PreviewQuality::Balanced),
-        PreviewQuality::Balanced => ("画质：均衡", 4, PreviewQuality::High),
-        PreviewQuality::High => ("画质：高清", PREVIEW_SAMPLES, PreviewQuality::Ultra),
-        PreviewQuality::Ultra => ("画质：极致", qa_3d_renderer::EXPORT_SAMPLES, PreviewQuality::Performance),
+        PreviewQuality::Performance => ("性能", 0, PreviewQuality::Balanced),
+        PreviewQuality::Balanced => ("均衡", 4, PreviewQuality::High),
+        PreviewQuality::High => ("高清", PREVIEW_SAMPLES, PreviewQuality::Ultra),
+        PreviewQuality::Ultra => ("极致", qa_3d_renderer::EXPORT_SAMPLES, PreviewQuality::Performance),
     };
-    let rendered = st.scene.shading == qa_3d_core::ShadingMode::Rendered;
-    let backend_label = if software {
-        "离屏 1.5×SSAA + 4×MSAA".to_owned()
-    } else if rendered && samples > 0 {
-        format!("静止后 {samples} 次采样")
+    let rendered = shading == ShadingMode::Rendered;
+    let tool_label = if st.scene.mesh_edit.is_some() {
+        "网格编辑 · 点选元素 / 拖轴移动"
     } else {
-        "4×MSAA + FXAA".to_owned()
-    };
-    let tool = |label, mode| {
-        super::toolbar_pill(label, st.tool == mode, p, Message::Studio3D(Studio3DMessage::SetTool(mode)))
-    };
-    let mut tools = row![
-        tool("旋转", ViewportTool::Orbit),
-        tool("平移", ViewportTool::Pan),
-        tool("缩放", ViewportTool::Zoom),
-        tool("框选", ViewportTool::BoxSelect),
-        tool("3D 画笔", ViewportTool::TexturePaint),
-    ];
-    if st.scene.mesh_edit.is_none(){
-        for (label,channel) in [("移动物体",Channel::Position),("旋转物体",Channel::Rotation),("缩放物体",Channel::Scale)]{
-            tools=tools.push(super::toolbar_pill(label,st.scene.show_gizmo && st.gizmo==channel,p,
-                Message::Studio3D(Studio3DMessage::SetGizmo(channel))));
+        match st.tool {
+            ViewportTool::BoxSelect => "框选 · 拖动框选物体",
+            ViewportTool::TexturePaint => "3D 画笔 · 模型表面直接涂绘",
+            ViewportTool::Orbit => "旋转视角 · 拖空白旋转",
+            ViewportTool::Pan => "平移 · 拖动平移视口",
+            ViewportTool::Zoom => "缩放 · 上下拖动缩放",
         }
-    }else{
-        tools=tools.push(super::toolbar_pill("返回物体模式",true,p,super::edit(qa_3d_core::Edit::MeshMode{mode:None})));
-    }
-    tools=tools.push(super::toolbar_pill("初始视角", false, p, Message::Studio3D(Studio3DMessage::InitialView)));
-    tools=tools.push(super::toolbar_pill("节点编辑器", st.node_editor_open, p, Message::Studio3D(Studio3DMessage::ToggleNodeEditor)));
-    if !software && rendered {
-        tools = tools.push(super::toolbar_pill(quality, false, p,
-            Message::Studio3D(Studio3DMessage::SetPreviewQuality(next))));
-    }
-    if st.geometry_pending {
-        tools=tools.push(super::toolbar_pill("取消几何更新",true,p,Message::Studio3D(Studio3DMessage::CancelGeometry)));
-    }
-    let tool_label = if st.scene.mesh_edit.is_some() { "基础网格 · 点选元素 / 拖轴移动" } else { match st.tool {
-        ViewportTool::BoxSelect => "拖框选中心点",
-        ViewportTool::TexturePaint => "3D 表面画笔 · 左键按下并拖动直接在模型表面手绘纹理",
-        ViewportTool::Orbit => "空白处拖动旋转",
-        ViewportTool::Pan => "左拖平移",
-        ViewportTool::Zoom => "左键上下拖动缩放",
-    }};
+    };
 
-    let main_view: Element<'a, Message> = if app.graphics.software() {
+    let main_view: Element<'a, Message> = if software {
         if let Some(ref handle) = st.offscreen_frame {
             container(
                 image(handle.clone())
@@ -223,7 +195,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .style(move |_| flat_surface(Color::from_rgb8(24, 28, 34), 10.0.into()))
+            .style(move |_| flat_surface(p.bg_tint_panel, 12.0.into()))
             .into()
         } else {
             container(
@@ -237,7 +209,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(move |_| flat_surface(p.bg_tint_panel, 10.0.into()))
+            .style(move |_| flat_surface(p.bg_tint_panel, 12.0.into()))
             .into()
         }
     } else {
@@ -252,45 +224,249 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         .into()
     };
 
-    // Subtle floating HUD pill in top-left & bottom-left of viewport
-    let scene_label = st
-        .project
-        .path
-        .as_ref()
-        .and_then(|path| path.file_stem())
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&st.scene.title);
-    let top_hud = container(
-        text(format!(
-            "{} · {} · {} · {} 对象 / {} 面",
-            scene_label, mode_label, proj_label, vis_count, tris
-        ))
-        .size(11.0)
-        .font(ui_font())
-        .shaping(text::Shaping::Advanced)
-        .color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)),
+    // ── Floating Frosted-Ceramic HUD Overlays ─────────────────────────────────
+    // 1. Top-left calm status micro-pill (retains "对象 /" for layout/test anchoring)
+    let top_left_hud = container(
+        text(format!("{vis_count} 对象 / {tris} 面"))
+            .size(10.6)
+            .font(ui_font())
+            .shaping(text::Shaping::Advanced)
+            .color(rgba(p.ink_2)),
     )
     .padding([5, 10])
-    .style(|_| flat_surface(Color::from_rgba8(15, 23, 42, 0.72), 8.0.into()));
+    .style(move |_| floating_island_surface(p, 9.0));
 
+    // 2. Top-right frosted-ceramic shading switcher + display icon island
+    let shading_group = container(
+        row![
+            segment_btn(
+                "线框",
+                shading == ShadingMode::Wireframe,
+                p,
+                Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Wireframe)),
+            ),
+            segment_btn(
+                "白模",
+                shading == ShadingMode::Clay,
+                p,
+                Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Clay)),
+            ),
+            segment_btn(
+                "材质",
+                shading == ShadingMode::Material,
+                p,
+                Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Material)),
+            ),
+            segment_btn(
+                "写实",
+                shading == ShadingMode::Rendered,
+                p,
+                Message::Studio3D(Studio3DMessage::SetShading(ShadingMode::Rendered)),
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center),
+    )
+    .padding(3)
+    .style(move |_| floating_island_surface(p, 10.0));
+
+    let mut display_icons = row![
+        ceramic_icon_btn(
+            ToolIcon::Grid,
+            "显示/隐藏参考网格",
+            st.scene.show_grid,
+            false,
+            26.0,
+            p,
+            Message::Studio3D(Studio3DMessage::ToggleGrid),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::Axis,
+            "显示/隐藏操作坐标轴",
+            st.scene.show_gizmo,
+            false,
+            26.0,
+            p,
+            Message::Studio3D(Studio3DMessage::ToggleGizmo),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::Projection,
+            if st.scene.camera.orthographic {
+                "切换为透视投影 (5)"
+            } else {
+                "切换为正交投影 (5)"
+            },
+            st.scene.camera.orthographic,
+            false,
+            26.0,
+            p,
+            Message::Studio3D(Studio3DMessage::ToggleProjection),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::QuadView,
+            "导出四视图快照",
+            false,
+            false,
+            26.0,
+            p,
+            Message::Studio3D(Studio3DMessage::Capture {
+                multi: true,
+                selection_only: false,
+            }),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::ResetView,
+            "回到初始视角",
+            false,
+            false,
+            26.0,
+            p,
+            Message::Studio3D(Studio3DMessage::InitialView),
+        ),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+
+    if !software && rendered {
+        display_icons = display_icons.push(subtle_pill(
+            quality,
+            false,
+            p,
+            Message::Studio3D(Studio3DMessage::SetPreviewQuality(next)),
+        ));
+    }
+
+    let display_group = container(display_icons)
+        .padding(3)
+        .style(move |_| floating_island_surface(p, 10.0));
+
+    let top_row = row![
+        top_left_hud,
+        space::horizontal(),
+        shading_group,
+        display_group,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    // 3. Left-center floating vertical frosted-ceramic tool island
+    let orbit_active = st.tool == ViewportTool::Orbit && !st.scene.show_gizmo;
+    let move_active = st.tool == ViewportTool::Orbit
+        && st.scene.show_gizmo
+        && st.gizmo == Channel::Position
+        && st.scene.mesh_edit.is_none();
+    let rot_active = st.tool == ViewportTool::Orbit
+        && st.scene.show_gizmo
+        && st.gizmo == Channel::Rotation
+        && st.scene.mesh_edit.is_none();
+    let scale_active = st.tool == ViewportTool::Orbit
+        && st.scene.show_gizmo
+        && st.gizmo == Channel::Scale
+        && st.scene.mesh_edit.is_none();
+
+    let mut tool_col = column![
+        ceramic_icon_btn(
+            ToolIcon::Orbit,
+            "旋转视角 (左键空白拖动)",
+            orbit_active,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::Orbit)),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::BoxSelect,
+            "框选工具",
+            st.tool == ViewportTool::BoxSelect,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::BoxSelect)),
+        ),
+        container(space().width(Length::Fixed(18.0)).height(Length::Fixed(1.0)))
+            .style(move |_| flat_surface(rgba(p.ink_4).scale_alpha(0.25), 0.0.into())),
+        ceramic_icon_btn(
+            ToolIcon::Move,
+            "移动物体",
+            move_active,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetGizmo(Channel::Position)),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::Rotate,
+            "旋转物体",
+            rot_active,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetGizmo(Channel::Rotation)),
+        ),
+        ceramic_icon_btn(
+            ToolIcon::Scale,
+            "缩放物体",
+            scale_active,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetGizmo(Channel::Scale)),
+        ),
+        container(space().width(Length::Fixed(18.0)).height(Length::Fixed(1.0)))
+            .style(move |_| flat_surface(rgba(p.ink_4).scale_alpha(0.25), 0.0.into())),
+        ceramic_icon_btn(
+            ToolIcon::Brush,
+            "3D 表面画笔",
+            st.tool == ViewportTool::TexturePaint,
+            true,
+            32.0,
+            p,
+            Message::Studio3D(Studio3DMessage::SetTool(ViewportTool::TexturePaint)),
+        ),
+    ]
+    .spacing(3)
+    .align_x(Alignment::Center);
+
+    if st.scene.mesh_edit.is_some() {
+        tool_col = tool_col.push(subtle_pill(
+            "物体",
+            true,
+            p,
+            super::edit(qa_3d_core::Edit::MeshMode { mode: None }),
+        ));
+    }
+    if st.geometry_pending {
+        tool_col = tool_col.push(subtle_pill(
+            "取消",
+            true,
+            p,
+            Message::Studio3D(Studio3DMessage::CancelGeometry),
+        ));
+    }
+
+    let tool_island = container(tool_col)
+        .padding(4)
+        .style(move |_| floating_island_surface(p, 12.0));
+
+    // 4. Bottom-left calm micro-hint (retains "Esc 取消" for layout/test anchoring)
     let bottom_hud = container(
-        text(format!(
-            "{tool_label} · Shift 多选 · 右键平移 · F 聚焦 · Esc 取消 · {backend_label} · {verts} 顶点"
-        ))
-        .size(10.5)
-        .font(ui_font())
-        .shaping(text::Shaping::Advanced)
-        .color(Color::from_rgba(1.0, 1.0, 1.0, 0.88)),
+        text(format!("{tool_label} · F 聚焦 · Esc 取消"))
+            .size(10.2)
+            .font(ui_font())
+            .shaping(text::Shaping::Advanced)
+            .color(rgba(p.ink_2)),
     )
     .padding([4, 10])
-    .style(|_| flat_surface(Color::from_rgba8(15, 23, 42, 0.64), 8.0.into()));
+    .style(move |_| floating_island_surface(p, 8.0));
 
     let hud_overlay = container(
-        iced::widget::column![
-            top_hud,
-            iced::widget::space::vertical(),
-            bottom_hud,
+        column![
+            top_row,
+            space::vertical(),
+            row![tool_island, space::horizontal()].align_y(Alignment::Center),
+            space::vertical(),
+            row![bottom_hud, space::horizontal()].align_y(Alignment::Center),
         ]
         .width(Length::Fill)
         .height(Length::Fill),
@@ -307,7 +483,6 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     }).map(|node| {
         let mut transform = st.preview.get(&node.id).copied().unwrap_or(node.transform);
         if let Some(mut center) = st.scene.common_center() {
-            // During rotation/scale the active mesh can orbit the pivot. Do not chase it.
             if st.gizmo == qa_3d_core::Channel::Position {
                 for (i, value) in center.iter_mut().enumerate() {
                     *value += transform.position[i] - node.transform.position[i];
@@ -317,15 +492,30 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         }
         super::gizmo::Gizmo { camera: st.scene.camera, transform, channel: st.gizmo }
     });
-    let cage=st.scene.mesh_edit.as_ref().and_then(|mesh| {
-        let node=st.scene.selected_node()?;
-        Some(super::elements::Cage{mesh:mesh.clone(),camera:st.scene.camera,model:node.transform,drag:st.mesh_drag})
-    });
-    let gizmo = if let Some(c)=&cage {
-        c.mesh.world_center(c.model).filter(|_|st.tool!=ViewportTool::BoxSelect).map(|position|super::gizmo::Gizmo{
-            camera:st.scene.camera,transform:qa_3d_core::Transform3D{position,..Default::default()},channel:Channel::Position
+    let cage = st.scene.mesh_edit.as_ref().and_then(|mesh| {
+        let node = st.scene.selected_node()?;
+        Some(super::elements::Cage {
+            mesh: mesh.clone(),
+            camera: st.scene.camera,
+            model: node.transform,
+            drag: st.mesh_drag,
         })
-    }else{gizmo};
+    });
+    let gizmo = if let Some(c) = &cage {
+        c.mesh
+            .world_center(c.model)
+            .filter(|_| st.tool != ViewportTool::BoxSelect)
+            .map(|position| super::gizmo::Gizmo {
+                camera: st.scene.camera,
+                transform: qa_3d_core::Transform3D {
+                    position,
+                    ..Default::default()
+                },
+                channel: Channel::Position,
+            })
+    } else {
+        gizmo
+    };
     let input = canvas(super::navigation::Navigation {
         cage,
         viewport_aspect: st.viewport_aspect,
@@ -336,17 +526,20 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         revision: st.edit_revision,
         extend: st.extend_selection,
     })
-        .width(Length::Fill)
-        .height(Length::Fill);
-    let viewport = container(stack![main_view, input, hud_overlay])
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(stack![main_view, input, hud_overlay])
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
-        .style(move |_| flat_surface(Color::from_rgb8(20, 24, 30), 10.0.into()));
-    column![tools.spacing(5).width(Length::Fill).wrap(), viewport]
-        .spacing(6)
-        .width(Length::Fill)
-        .height(Length::Fill)
+        .style(move |_| {
+            flat_surface(p.bg_tint_panel, 12.0.into()).border(Border {
+                color: rgba(p.ink_4).scale_alpha(0.18),
+                width: 1.0,
+                radius: 12.0.into(),
+            })
+        })
         .into()
 }
 

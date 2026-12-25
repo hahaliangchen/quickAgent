@@ -15,7 +15,9 @@ use serde_json::json;
 
 use crate::QuickAgentApp;
 use crate::kernel::desktop_data_dir;
-use crate::state::{LeftSidebarTab, Message, NodeEditorTab, PendingAssetSave, Studio3DMessage};
+use crate::state::{
+    LeftSidebarTab, Message, NodeEditorTab, PendingAssetSave, Studio3DMessage, Studio3DWorkspace,
+};
 
 /// Deterministic, collision-safe asset ID generator supporting ASCII and CJK names.
 /// Identical names map to the same ID (so overwrite protection catches duplicates),
@@ -299,7 +301,10 @@ impl QuickAgentApp {
                 Some(Task::none())
             }
             Studio3DMessage::AssetSaveLicenseChanged(license) => {
-                self.state.studio3d.asset_save_license = license;
+                self.state.studio3d.asset_save_license = license.clone();
+                if let Some(pending) = self.state.studio3d.pending_asset_overwrite.as_mut() {
+                    pending.license = license;
+                }
                 Some(Task::none())
             }
             Studio3DMessage::AssetSearchChanged(q) => {
@@ -408,13 +413,65 @@ impl QuickAgentApp {
 
             // ── P1-4: Interactive Node Graph Editor ──────────────────────────
             Studio3DMessage::ToggleNodeEditor => {
-                self.state.studio3d.node_editor_open = !self.state.studio3d.node_editor_open;
+                let open = !self.state.studio3d.node_editor_open;
+                self.state.studio3d.node_editor_open = open;
+                self.state.studio3d.workspace = if open {
+                    self.state.studio3d.timeline_expanded = false;
+                    Studio3DWorkspace::Nodes
+                } else if self.state.studio3d.timeline_expanded {
+                    Studio3DWorkspace::Animation
+                } else {
+                    Studio3DWorkspace::Modeling
+                };
                 Some(Task::none())
             }
             Studio3DMessage::SetNodeEditorTab(tab) => {
                 self.state.studio3d.node_editor_open = true;
+                self.state.studio3d.timeline_expanded = false;
+                self.state.studio3d.workspace = Studio3DWorkspace::Nodes;
                 self.state.studio3d.node_editor_tab = tab;
                 self.state.studio3d.node_editor_selected_id = None;
+                Some(Task::none())
+            }
+            Studio3DMessage::SetWorkspace(ws) => {
+                let st = &mut self.state.studio3d;
+                st.workspace = ws;
+                st.open_menu = None;
+                match ws {
+                    Studio3DWorkspace::Modeling => {
+                        st.node_editor_open = false;
+                        st.timeline_expanded = false;
+                    }
+                    Studio3DWorkspace::Nodes => {
+                        st.node_editor_open = true;
+                        st.timeline_expanded = false;
+                    }
+                    Studio3DWorkspace::Animation => {
+                        st.node_editor_open = false;
+                        st.timeline_expanded = true;
+                    }
+                }
+                Some(Task::none())
+            }
+            Studio3DMessage::SetInspectorTab(tab) => {
+                self.state.studio3d.inspector_tab = tab;
+                self.state.studio3d.open_menu = None;
+                Some(Task::none())
+            }
+            Studio3DMessage::ToggleTopMenu(menu) => {
+                let st = &mut self.state.studio3d;
+                st.open_menu = if st.open_menu == menu { None } else { menu };
+                Some(Task::none())
+            }
+            Studio3DMessage::ToggleTimelineExpanded => {
+                let st = &mut self.state.studio3d;
+                st.timeline_expanded = !st.timeline_expanded;
+                if st.timeline_expanded {
+                    st.node_editor_open = false;
+                    st.workspace = Studio3DWorkspace::Animation;
+                } else if !st.node_editor_open {
+                    st.workspace = Studio3DWorkspace::Modeling;
+                }
                 Some(Task::none())
             }
             Studio3DMessage::SelectGraphNode(id) => {
@@ -1177,6 +1234,17 @@ mod tests {
             selection_only: false,
         }));
         assert!(app.state.studio3d.pending_asset_overwrite.is_some());
+        // Changing the license while confirmation is pending must update the pending request.
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveLicenseChanged("CC0-1.0".into())));
+        assert_eq!(
+            app.state.studio3d.pending_asset_overwrite.as_ref().unwrap().license,
+            "CC0-1.0"
+        );
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetSaveLicenseChanged("MIT".into())));
+        assert_eq!(
+            app.state.studio3d.pending_asset_overwrite.as_ref().unwrap().license,
+            "MIT"
+        );
         assert_eq!(
             AssetLibrary::load(&lib_dir).unwrap().get(&lib.entries[0].id).unwrap().license,
             "Proprietary",

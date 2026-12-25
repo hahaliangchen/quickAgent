@@ -46,6 +46,29 @@ pub enum NodeEditorTab {
     Geometry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Studio3DWorkspace {
+    #[default]
+    Modeling,
+    Nodes,
+    Animation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Studio3DInspectorTab {
+    #[default]
+    Transform,
+    Material,
+    Modifiers,
+    Lighting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Studio3DTopMenu {
+    File,
+    Export,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PreviewQuality {
     Performance,
@@ -147,6 +170,11 @@ pub struct Studio3DState {
     pub node_editor_positions: std::collections::BTreeMap<u32, [f32; 2]>,
     pub node_editor_pan: [f32; 2],
     pub node_editor_zoom: f32,
+    /// Redesigned soft-ceramic UI chrome state (workspace mode, inspector tab, popovers, timeline dock).
+    pub workspace: Studio3DWorkspace,
+    pub inspector_tab: Studio3DInspectorTab,
+    pub open_menu: Option<Studio3DTopMenu>,
+    pub timeline_expanded: bool,
     pub action_seq: u64,
     pub action_polling: bool,
 }
@@ -224,6 +252,10 @@ impl Default for Studio3DState {
             node_editor_positions: std::collections::BTreeMap::new(),
             node_editor_pan: [0.0, 0.0],
             node_editor_zoom: 1.0,
+            workspace: Studio3DWorkspace::Modeling,
+            inspector_tab: Studio3DInspectorTab::Transform,
+            open_menu: None,
+            timeline_expanded: false,
             action_seq: 0,
             action_polling: false,
         };
@@ -574,6 +606,11 @@ pub enum Studio3DMessage {
     RemoveGraphNode(u32),
     WireGraphNode { target_id: u32, slot: String, source_id: Option<u32> },
     AdjustGraphParam { node_id: u32, param: String, delta: f32 },
+    /// Redesigned soft-ceramic chrome & workspace messages
+    SetWorkspace(Studio3DWorkspace),
+    SetInspectorTab(Studio3DInspectorTab),
+    ToggleTopMenu(Option<Studio3DTopMenu>),
+    ToggleTimelineExpanded,
     ViewportAspect(f32),
     Capture { multi: bool, selection_only: bool },
     PngFinished(String, Result<std::path::PathBuf, String>),

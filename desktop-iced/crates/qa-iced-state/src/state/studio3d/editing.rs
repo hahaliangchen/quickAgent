@@ -97,6 +97,7 @@ impl Studio3DState {
         self.pending_asset_overwrite = None;
         self.painting_stroke = false;
         self.last_paint_hit = None;
+        self.open_menu = None;
     }
 
     pub fn commit_number(

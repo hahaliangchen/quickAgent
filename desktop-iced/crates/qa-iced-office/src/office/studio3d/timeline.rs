@@ -7,10 +7,11 @@ use iced::widget::{canvas as canvas_widget, column, container, row, space, text}
 use iced::{Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
 use qa_3d_core::{Edit, Interpolation};
 
+use super::icons::{CORAL_ACCENT, ToolIcon, ceramic_icon_btn, paper_card, subtle_pill};
 use super::{edit, toolbar_pill};
 use crate::state::{AppRuntime, Message, Studio3DMessage};
-use crate::theme::{Palette, flat_surface, rgba};
-use crate::views::{mono_font, semibold_font, ui_font};
+use crate::theme::{Palette, rgba};
+use crate::views::mono_font;
 
 struct TimelineScrubber {
     frame_start: u32,
@@ -44,7 +45,7 @@ impl TimelineScrubber {
     }
 
     fn hit_keyframe(&self, pos: Point, bounds: Rectangle) -> Option<(&'static str, u32)> {
-        if pos.y < Self::RULER_H || pos.x < Self::LABEL_W - 6.0 {
+        if bounds.height <= 34.0 || pos.y < Self::RULER_H || pos.x < Self::LABEL_W - 6.0 {
             return None;
         }
         let row_h = ((bounds.height - Self::RULER_H) / 3.0).max(12.0);
@@ -171,6 +172,50 @@ impl canvas::Program<Message> for TimelineScrubber {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
+
+        // Compact single-rail mode for the collapsed 34px timeline strip
+        if h <= 34.0 {
+            let y_mid = h * 0.5;
+            let x0 = self.frame_to_x(self.frame_start, w);
+            let x1 = self.frame_to_x(self.frame_end, w);
+            frame.fill_rectangle(
+                Point::new(x0, y_mid - 1.0),
+                Size::new((x1 - x0).max(1.0), 2.0),
+                Color::from_rgba(0.0, 0.0, 0.0, 0.12),
+            );
+            let tracks: [(&[u32], Color); 3] = [
+                (&self.node_frames, CORAL_ACCENT),
+                (&self.camera_frames, Color::from_rgb8(58, 143, 166)),
+                (&self.lighting_frames, Color::from_rgb8(18, 151, 111)),
+            ];
+            for (keys, col) in tracks {
+                for &kf in keys {
+                    let x = self.frame_to_x(kf, w);
+                    let r = 4.0;
+                    let diamond = Path::new(|b| {
+                        b.move_to(Point::new(x, y_mid - r));
+                        b.line_to(Point::new(x + r, y_mid));
+                        b.line_to(Point::new(x, y_mid + r));
+                        b.line_to(Point::new(x - r, y_mid));
+                        b.close();
+                    });
+                    frame.fill(&diamond, col);
+                }
+            }
+            let px = self.frame_to_x(self.current_frame, w);
+            frame.stroke(
+                &Path::line(Point::new(px, 3.0), Point::new(px, h - 3.0)),
+                Stroke::default().with_width(1.8).with_color(Color::from_rgb8(51, 65, 85)),
+            );
+            let head = Path::new(|b| {
+                b.move_to(Point::new(px - 4.0, 2.0));
+                b.line_to(Point::new(px + 4.0, 2.0));
+                b.line_to(Point::new(px, 7.0));
+                b.close();
+            });
+            frame.fill(&head, Color::from_rgb8(51, 65, 85));
+            return vec![frame.into_geometry()];
+        }
 
         // Track background
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.bg);
@@ -349,13 +394,8 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
     let lighting_frames: Vec<u32> = tl.lighting_track.iter().map(|k| k.frame).collect();
 
     let transport = row![
-        text("时间轴")
-            .size(11.2)
-            .font(semibold_font())
-            .shaping(text::Shaping::Advanced)
-            .color(rgba(p.ink_1)),
         toolbar_pill(
-            if st.timeline_playing { "⏸ 暂停" } else { "▶ 播放" },
+            if st.timeline_playing { "⏸" } else { "▶" },
             st.timeline_playing,
             p,
             Message::Studio3D(Studio3DMessage::ToggleTimelinePlay),
@@ -364,8 +404,8 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         toolbar_pill("◀", false, p, Message::Studio3D(Studio3DMessage::ScrubFrame(prev))),
         toolbar_pill("▶", false, p, Message::Studio3D(Studio3DMessage::ScrubFrame(next))),
         toolbar_pill("⏭", cur == end, p, Message::Studio3D(Studio3DMessage::ScrubFrame(end))),
-        text(format!("帧 {cur}/{end} · {}fps · {key_count} 关键帧", tl.fps))
-            .size(10.6)
+        text(format!("{cur}/{end} · {key_count}帧"))
+            .size(10.4)
             .font(mono_font())
             .color(rgba(p.ink_2)),
         toolbar_pill(
@@ -375,7 +415,7 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             Message::Studio3D(Studio3DMessage::SetTimelineInterp(Interpolation::Linear)),
         ),
         toolbar_pill(
-            "缓入缓出",
+            "缓动",
             interp == Interpolation::EaseInOut,
             p,
             Message::Studio3D(Studio3DMessage::SetTimelineInterp(Interpolation::EaseInOut)),
@@ -387,7 +427,7 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             Message::Studio3D(Studio3DMessage::SetTimelineInterp(Interpolation::Step)),
         ),
         toolbar_pill(
-            "+ 物体帧",
+            "+物体",
             false,
             p,
             edit(Edit::SetKeyframe {
@@ -400,7 +440,7 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             }),
         ),
         toolbar_pill(
-            "+ 相机帧",
+            "+相机",
             false,
             p,
             edit(Edit::SetKeyframe {
@@ -413,7 +453,7 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
             }),
         ),
         toolbar_pill(
-            "+ 灯光帧",
+            "+灯光",
             false,
             p,
             edit(Edit::SetKeyframe {
@@ -433,24 +473,25 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         ),
         space::horizontal(),
         toolbar_pill(
-            if phys_active { "物理预览中" } else { "刚体预览" },
+            if phys_active { "物理中" } else { "刚体" },
             phys_active,
             p,
             Message::Studio3D(Studio3DMessage::SimulatePhysicsPreview(cur.max(24))),
         ),
         toolbar_pill(
-            "刚体复位",
+            "复位",
             false,
             p,
             Message::Studio3D(Studio3DMessage::ResetPhysicsPreview),
         ),
-        text(if phys_active { "预览不改原姿" } else { "拖标尺预览 · 拖菱形移帧" })
-            .size(10.0)
-            .font(ui_font())
-            .shaping(text::Shaping::Advanced)
-            .color(rgba(p.ink_3)),
+        subtle_pill(
+            "收起 ▾",
+            false,
+            p,
+            Message::Studio3D(Studio3DMessage::ToggleTimelineExpanded),
+        ),
     ]
-    .spacing(5)
+    .spacing(4)
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
@@ -463,16 +504,85 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         lighting_frames,
         bg: p.bg_tint_panel,
         ink2: rgba(p.ink_3),
-        accent: Color::from_rgb8(220, 38, 38),
+        accent: CORAL_ACCENT,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(62.0));
+    .height(Length::Fixed(64.0));
 
     container(column![transport, scrubber].spacing(5).width(Length::Fill))
-        .padding([6, 12])
+        .padding([7, 12])
         .width(Length::Fill)
-        .style(move |_| flat_surface(p.bg_paper, 0.0.into()))
+        .style(move |_| paper_card(p, 11.0))
         .into()
+}
+
+/// Ultra-slim 34px collapsed ceramic timeline strip shown in Modeling mode so the 3D stage breathes.
+pub(super) fn view_timeline_strip<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a, Message> {
+    let st = &app.studio3d;
+    let tl = &st.scene.timeline;
+    let cur = tl.current_frame;
+    let start = tl.frame_start;
+    let end = tl.frame_end;
+
+    let mut node_frames: Vec<u32> = tl
+        .node_tracks
+        .values()
+        .flat_map(|v| v.iter().map(|k| k.frame))
+        .collect();
+    node_frames.sort_unstable();
+    node_frames.dedup();
+    let camera_frames: Vec<u32> = tl.camera_track.iter().map(|k| k.frame).collect();
+    let lighting_frames: Vec<u32> = tl.lighting_track.iter().map(|k| k.frame).collect();
+
+    let mini_scrubber = canvas_widget(TimelineScrubber {
+        frame_start: start,
+        frame_end: end,
+        current_frame: cur,
+        node_frames,
+        camera_frames,
+        lighting_frames,
+        bg: Color::TRANSPARENT,
+        ink2: rgba(p.ink_3),
+        accent: CORAL_ACCENT,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(24.0));
+
+    container(
+        row![
+            ceramic_icon_btn(
+                if st.timeline_playing {
+                    ToolIcon::Pause
+                } else {
+                    ToolIcon::Play
+                },
+                if st.timeline_playing { "暂停" } else { "播放时间轴" },
+                st.timeline_playing,
+                true,
+                26.0,
+                p,
+                Message::Studio3D(Studio3DMessage::ToggleTimelinePlay),
+            ),
+            text(format!("帧 {cur} / {end} · {}fps", tl.fps))
+                .size(10.8)
+                .font(mono_font())
+                .color(rgba(p.ink_2)),
+            mini_scrubber,
+            subtle_pill(
+                "展开时间轴 ▴",
+                false,
+                p,
+                Message::Studio3D(Studio3DMessage::ToggleTimelineExpanded),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding([4, 10])
+    .width(Length::Fill)
+    .style(move |_| paper_card(p, 10.0))
+    .into()
 }
 
 #[cfg(test)]

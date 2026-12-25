@@ -123,7 +123,7 @@ impl OrientationCube {
     pub fn center(image: Rectangle) -> Point {
         Point::new(
             image.x + image.width - CUBE_MARGIN - CUBE_RADIUS,
-            image.y + CUBE_MARGIN + CUBE_RADIUS,
+            image.y + image.height - CUBE_MARGIN - CUBE_RADIUS - 34.0,
         )
     }
 
