@@ -70,19 +70,28 @@ impl NodeGraphCanvas {
         None
     }
 
-    fn hit_input_socket(&self, screen_pos: Point, exclude_id: u32) -> Option<(u32, &'static str, Point)> {
+    fn hit_input_socket(
+        &self,
+        screen_pos: Point,
+        exclude_id: u32,
+    ) -> Option<(u32, &'static str, Point)> {
+        let hit_radius = 14.0;
+        let mut best: Option<(f32, u32, &'static str, Point)> = None;
         for n in self.nodes.iter().rev() {
             if n.id == exclude_id {
                 continue;
             }
             for (slot_i, &(slot_name, _)) in n.input_slots.iter().enumerate() {
                 let pt = self.input_socket_screen(n, slot_i);
-                if pt.distance(screen_pos) <= 14.0 {
-                    return Some((n.id, slot_name, pt));
+                let distance = pt.distance(screen_pos);
+                if distance <= hit_radius
+                    && best.as_ref().is_none_or(|(best_distance, ..)| distance < *best_distance)
+                {
+                    best = Some((distance, n.id, slot_name, pt));
                 }
             }
         }
-        None
+        best.map(|(_, node_id, slot_name, point)| (node_id, slot_name, point))
     }
 
     fn hit_node(&self, screen_pos: Point) -> Option<u32> {
@@ -244,13 +253,12 @@ impl canvas::Program<Message> for NodeGraphCanvas {
         let grid = (24.0 * self.zoom).clamp(12.0, 56.0);
         let ox = self.pan[0].rem_euclid(grid);
         let oy = self.pan[1].rem_euclid(grid);
+        let grid_col = self.ink2.scale_alpha(0.10);
         let mut gx = ox;
         while gx < bounds.width {
             frame.stroke(
                 &Path::line(Point::new(gx, 0.0), Point::new(gx, bounds.height)),
-                Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.035)),
+                Stroke::default().with_width(1.0).with_color(grid_col),
             );
             gx += grid;
         }
@@ -258,9 +266,7 @@ impl canvas::Program<Message> for NodeGraphCanvas {
         while gy < bounds.height {
             frame.stroke(
                 &Path::line(Point::new(0.0, gy), Point::new(bounds.width, gy)),
-                Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.035)),
+                Stroke::default().with_width(1.0).with_color(grid_col),
             );
             gy += grid;
         }
@@ -323,7 +329,7 @@ impl canvas::Program<Message> for NodeGraphCanvas {
                     .with_color(if sel {
                         Color::from_rgb8(234, 88, 12)
                     } else {
-                        Color::from_rgba(0.0, 0.0, 0.0, 0.16)
+                        self.ink2.scale_alpha(0.32)
                     }),
             );
             // Colored header bar
@@ -900,6 +906,35 @@ pub(super) fn view_node_editor<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
 mod tests {
     use super::*;
     use canvas::Program;
+
+    #[test]
+    fn hit_input_socket_prefers_nearest_slot_at_any_zoom() {
+        let mut canvas = NodeGraphCanvas {
+            nodes: vec![VisualNode {
+                id: 4,
+                title: "颜色混合".into(),
+                subtitle: "".into(),
+                accent: Color::BLACK,
+                pos: Point::new(240.0, 20.0),
+                input_slots: vec![("a", Some(2)), ("b", Some(3))],
+                is_output: false,
+            }],
+            selected_id: None,
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            bg: Color::WHITE,
+            card_bg: Color::WHITE,
+            ink1: Color::BLACK,
+            ink2: Color::BLACK,
+        };
+        for zoom in [1.0, 0.88, 0.55] {
+            canvas.zoom = zoom;
+            let b = canvas.input_socket_screen(&canvas.nodes[0], 1);
+            let hit = canvas.hit_input_socket(b, 2).expect("B socket should be hit");
+            assert_eq!(hit.0, 4);
+            assert_eq!(hit.1, "b");
+        }
+    }
 
     #[test]
     fn dragging_output_socket_to_input_socket_publishes_wire_message() {

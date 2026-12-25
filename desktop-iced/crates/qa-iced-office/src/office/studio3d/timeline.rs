@@ -181,7 +181,7 @@ impl canvas::Program<Message> for TimelineScrubber {
             frame.fill_rectangle(
                 Point::new(x0, y_mid - 1.0),
                 Size::new((x1 - x0).max(1.0), 2.0),
-                Color::from_rgba(0.0, 0.0, 0.0, 0.12),
+                self.ink2.scale_alpha(0.32),
             );
             let tracks: [(&[u32], Color); 3] = [
                 (&self.node_frames, CORAL_ACCENT),
@@ -205,7 +205,7 @@ impl canvas::Program<Message> for TimelineScrubber {
             let px = self.frame_to_x(self.current_frame, w);
             frame.stroke(
                 &Path::line(Point::new(px, 3.0), Point::new(px, h - 3.0)),
-                Stroke::default().with_width(1.8).with_color(Color::from_rgb8(51, 65, 85)),
+                Stroke::default().with_width(1.8).with_color(self.accent),
             );
             let head = Path::new(|b| {
                 b.move_to(Point::new(px - 4.0, 2.0));
@@ -213,7 +213,7 @@ impl canvas::Program<Message> for TimelineScrubber {
                 b.line_to(Point::new(px, 7.0));
                 b.close();
             });
-            frame.fill(&head, Color::from_rgb8(51, 65, 85));
+            frame.fill(&head, self.accent);
             return vec![frame.into_geometry()];
         }
 
@@ -225,7 +225,7 @@ impl canvas::Program<Message> for TimelineScrubber {
         frame.fill_rectangle(
             Point::ORIGIN,
             Size::new(w, ruler_h),
-            Color::from_rgba(0.0, 0.0, 0.0, 0.04),
+            self.ink2.scale_alpha(0.08),
         );
 
         let span = self.frame_end.saturating_sub(self.frame_start).max(1);
@@ -237,7 +237,7 @@ impl canvas::Program<Message> for TimelineScrubber {
                 &Path::line(Point::new(x, ruler_h - 5.0), Point::new(x, h)),
                 Stroke::default()
                     .with_width(1.0)
-                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.06)),
+                    .with_color(self.ink2.scale_alpha(0.14)),
             );
             frame.fill_text(Text {
                 content: format!("{f}"),
@@ -267,7 +267,7 @@ impl canvas::Program<Message> for TimelineScrubber {
                 frame.fill_rectangle(
                     Point::new(0.0, y_top),
                     Size::new(w, row_h),
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.025),
+                    self.ink2.scale_alpha(0.05),
                 );
             }
             frame.fill_text(Text {
