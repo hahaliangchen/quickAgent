@@ -258,7 +258,27 @@ pub(super) fn execute(workspace: &Path, name: &str, args: Value) -> Result<Value
         }
         "blueprint__prune_stale" => {
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-            serde_json::to_value(verify::prune_stale(&store, dry_run)?)?
+            let report = verify::prune_stale(&store, dry_run)?;
+            #[cfg(all(feature = "experimental-smart-search", not(test)))]
+            if !dry_run {
+                let mut rec_ids: Vec<String> = report
+                    .pruned_entities
+                    .iter()
+                    .map(|e| format!("bp:module:{}", e.trim_start_matches("js:")))
+                    .collect();
+                rec_ids.extend(
+                    report
+                        .pruned_semantic_relations
+                        .iter()
+                        .map(|r| format!("bp:rel:{r}")),
+                );
+                crate::server::builtin_plugins::smart_search::spawn_background_invalidate(
+                    workspace.to_path_buf(),
+                    rec_ids,
+                    Vec::new(),
+                );
+            }
+            serde_json::to_value(report)?
         }
         "blueprint__upsert_entities" => {
             let all = store.upsert_entities(serde_json::from_value(args)?)?;

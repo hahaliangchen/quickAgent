@@ -1557,6 +1557,14 @@ impl AppRuntime {
         !title.starts_with("[观察者]")
     }
 
+    /// Whether the loaded Observer state indicates the Observer is actively engaged on this session
+    /// (global switch enabled with linked observer, active autonomous goal, or observer currently running).
+    pub fn observer_session_is_active(obs: &ObserverStateResponse) -> bool {
+        obs.link.goal.enabled
+            || obs.observer_status == "running"
+            || (obs.config.enabled && obs.link.observer_task_id.is_some())
+    }
+
     /// Whether the Blueprint Observer is switched ON for the currently active session (`watched_task_id`).
     pub fn observer_enabled_for_active(&self) -> bool {
         if !self.can_observe_active_task() {
@@ -1571,7 +1579,7 @@ impl AppRuntime {
         self.observer
             .state
             .as_ref()
-            .map(|s| s.config.enabled && s.link.observer_task_id.is_some())
+            .map(Self::observer_session_is_active)
             .unwrap_or(false)
     }
 
@@ -1596,6 +1604,14 @@ impl AppRuntime {
 
     pub fn observer_is_running(&self) -> bool {
         if self.observer.sending {
+            return true;
+        }
+        if self.observer.state.as_ref().is_some_and(|s| {
+            matches!(
+                s.observer_status.as_str(),
+                "running" | "queued" | "in_progress"
+            )
+        }) {
             return true;
         }
         let Some(obs_tid) = self
@@ -1703,6 +1719,61 @@ impl AppRuntime {
             && !change.target_path.trim().is_empty()
             && !same_workspace_path(&change.old_path, &change.target_path)
             && self.projects.iter().any(|p| p.path == change.target_path)
+    }
+}
+
+#[cfg(test)]
+mod observer_state_tests {
+    use super::*;
+
+    #[test]
+    fn observer_session_is_active_for_goal_and_running_status() {
+        let mut obs = ObserverStateResponse::default();
+        obs.config.enabled = false;
+        obs.link.watched_task_id = "task_main_1".to_owned();
+        obs.link.observer_task_id = Some("task_obs_1".to_owned());
+        assert!(!AppRuntime::observer_session_is_active(&obs));
+
+        obs.link.goal.enabled = true;
+        obs.link.goal.status = "active".to_owned();
+        assert!(AppRuntime::observer_session_is_active(&obs));
+
+        obs.link.goal.enabled = false;
+        obs.observer_status = "running".to_owned();
+        assert!(AppRuntime::observer_session_is_active(&obs));
+
+        obs.observer_status = "completed".to_owned();
+        obs.config.enabled = true;
+        assert!(AppRuntime::observer_session_is_active(&obs));
+    }
+
+    #[test]
+    fn settings_draft_observer_config_load_and_reset() {
+        let mut draft = SettingsDraftState::default();
+        let cfg = ObserverConfig {
+            enabled: true,
+            auto_inspect: true,
+            auto_apply_blueprint: false,
+            provider: Some("deepseek-design".to_owned()),
+            model: Some("deepseek-v4.1-flash-1214".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            fast_mode: true,
+        };
+        draft.load_observer_config(&cfg);
+        assert!(draft.observer_config_loaded);
+        assert!(!draft.observer_dirty);
+        assert_eq!(draft.observer_provider, "deepseek-design");
+        assert_eq!(draft.observer_model, "deepseek-v4.1-flash-1214");
+        assert_eq!(draft.observer_effort, "high");
+        assert!(draft.observer_fast_mode);
+
+        draft.observer_model = "other".to_owned();
+        draft.observer_fast_mode = false;
+        draft.observer_dirty = true;
+        draft.reset_observer_from_saved();
+        assert!(!draft.observer_dirty);
+        assert_eq!(draft.observer_model, "deepseek-v4.1-flash-1214");
+        assert!(draft.observer_fast_mode);
     }
 }
 

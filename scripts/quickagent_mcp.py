@@ -929,6 +929,198 @@ TOOLS: List[Dict[str, Any]] = [
             "required": ["tool"],
         },
     },
+    {
+        "name": "qa_ext_open_session",
+        "description": (
+            "Mount an external AI agent (e.g. Antigravity) as a live sidebar session inside "
+            "QuickAgent (`provider='external'`) with ZERO QuickAgent main-LLM quota usage. "
+            "Initializes turn 1 with QuickAgent's persistent Rust JS VM (`io`, `code_index`, "
+            "`blueprint`, `BP.*`, `studio3d`, `headless_ui`, `git`, `process`, ...) and optionally "
+            "arms the Blueprint Observer Goal loop so Observer (e.g. DeepSeek) can review each turn "
+            "and autonomously dispatch the next turn back to the external agent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {
+                    "type": "string",
+                    "description": "Absolute project directory path for code sessions. Optional for chat sessions.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Initial user task prompt for turn 1. Omit or leave empty to create an idle external session waiting for inbox input.",
+                    "default": "",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional display title in QuickAgent's sidebar.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["code", "chat"],
+                    "default": "code",
+                    "description": "Session kind: 'code' or 'chat'.",
+                },
+                "model": {
+                    "type": "string",
+                    "default": "Antigravity",
+                    "description": "Display label for the external brain shown in QuickAgent UI (e.g. 'Antigravity').",
+                },
+                "permission_mode": {
+                    "type": "string",
+                    "enum": ["read_only", "workspace_write", "ask", "auto_review", "full_access"],
+                    "default": "auto_review",
+                    "description": "Permission mode enforced when executing host library calls inside the JS VM.",
+                },
+                "observer_goal": {
+                    "type": "string",
+                    "description": "Optional autonomous Observer Goal description to immediately arm the Observer review -> auto-continue loop.",
+                },
+                "observer_max_auto_turns": {
+                    "type": "integer",
+                    "description": "Optional max autonomous turns for Observer Goal (default 8).",
+                },
+            },
+        },
+    },
+    {
+        "name": "qa_ext_contracts",
+        "description": (
+            "Inspect QuickAgent's native host library `.d.ts` declarations and method schemas "
+            "available inside `qa_ext_run_js` (e.g. `io`, `code_index`, `blueprint`, `studio3d`, "
+            "`headless_ui`, `git`, `process`, `plan`, `db`, `ssh`). ZERO QuickAgent LLM quota usage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "External session task_id returned by qa_ext_open_session.",
+                },
+                "libraries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of library names (e.g. ['io', 'code_index', 'blueprint', 'studio3d']).",
+                },
+                "methods": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of qualified method names (e.g. ['io.read', 'blueprint.search']).",
+                },
+                "overview": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, return compact library/method overview instead of full .d.ts declarations.",
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "qa_ext_run_js",
+        "description": (
+            "Execute incremental JavaScript statements inside an external session's persistent "
+            "per-turn QuickAgent Rust JS VM (Context-as-Code v2). Calls pre-bound host libraries "
+            "(`io`, `git`, `code_index`, `blueprint`, `BP.*`, `studio3d`, `headless_ui`, `process`, ...) "
+            "natively, streams tool calls into QuickAgent's sidebar & Flow graph, preserves live VM "
+            "variables and `ResourceHandle`s across steps, and returns real output plus any live "
+            "mid-turn user/observer interjections. ZERO QuickAgent LLM quota usage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "External session task_id.",
+                },
+                "code": {
+                    "type": "string",
+                    "description": "Pure JavaScript statements to execute inside the live per-turn VM (no markdown fences).",
+                },
+                "buffers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional raw string buffers mounted into `buf.read(id)` for large edits/writes.",
+                },
+                "progress_note": {
+                    "type": "string",
+                    "description": "Optional concise 1-sentence progress note displayed above this step.",
+                },
+            },
+            "required": ["task_id", "code"],
+        },
+    },
+    {
+        "name": "qa_ext_finish_turn",
+        "description": (
+            "Seal the active turn of an external session with the final Markdown assistant reply, "
+            "destroying the per-turn VM and automatically triggering QuickAgent's Blueprint Archivist "
+            "and Blueprint Observer post-turn hooks. Optionally waits for Observer feedback or the "
+            "next autonomous/user turn."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "External session task_id.",
+                },
+                "reply": {
+                    "type": "string",
+                    "description": "Final Markdown reply for this turn.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If false (default), aborts seal and returns pending mid-turn interjections if any arrived.",
+                },
+                "trigger_archivist": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to trigger background Blueprint Archivist after this turn (default true).",
+                },
+                "trigger_observer": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to trigger Blueprint Observer inspection / Goal auto-continue after this turn (default true).",
+                },
+            },
+            "required": ["task_id", "reply"],
+        },
+    },
+    {
+        "name": "qa_ext_wait_input",
+        "description": (
+            "Long-poll an external session's bidirectional inbox for: (1) a new turn dispatched by "
+            "the QuickAgent desktop user or by Blueprint Observer's autonomous Goal loop "
+            "(`source='observer_goal'`), (2) mid-turn interjections, or (3) a fresh Observer "
+            "review/suggestion (`after_observer_seq`). Enables closed-loop Antigravity <-> Observer autonomy."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "External session task_id.",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "default": 60,
+                    "description": "Max seconds to long-poll (0-120, default 60).",
+                },
+                "consume": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Mark returned inbox turn items as consumed (default true).",
+                },
+                "after_observer_seq": {
+                    "type": "integer",
+                    "description": "Optional observer_latest_seq watermark; wakes immediately when Observer publishes a newer review even if Goal auto-continue is off.",
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
 ]
 
 
@@ -1191,6 +1383,104 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if workspace:
             body["workspace"] = workspace
         return _api(base_url, "POST", "/api/studio/tools/call", payload=body, timeout=120.0)
+
+    if name == "qa_ext_open_session":
+        body: Dict[str, Any] = {
+            "prompt": str(args.get("prompt") or ""),
+            "kind": str(args.get("kind") or "code"),
+            "model": str(args.get("model") or "Antigravity"),
+            "permission_mode": str(args.get("permission_mode") or "auto_review"),
+        }
+        workspace = str(args.get("workspace") or "").strip()
+        if workspace:
+            body["workspace"] = workspace
+        title = str(args.get("title") or "").strip()
+        if title:
+            body["title"] = title
+        observer_goal = str(args.get("observer_goal") or "").strip()
+        if observer_goal:
+            body["observer_goal"] = observer_goal
+        if args.get("observer_max_auto_turns") is not None:
+            body["observer_max_auto_turns"] = int(args["observer_max_auto_turns"])
+        return _api(base_url, "POST", "/agent/external/sessions", payload=body, timeout=60.0)
+
+    if name == "qa_ext_contracts":
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        encoded_id = urllib.parse.quote(task_id, safe="")
+        qp: List[Tuple[str, str]] = []
+        libs = args.get("libraries")
+        if isinstance(libs, list) and libs:
+            qp.append(("libraries", ",".join(str(x).strip() for x in libs if str(x).strip())))
+        methods = args.get("methods")
+        if isinstance(methods, list) and methods:
+            qp.append(("methods", ",".join(str(x).strip() for x in methods if str(x).strip())))
+        if args.get("overview") is not None:
+            qp.append(("overview", "true" if bool(args["overview"]) else "false"))
+        qs = f"?{urllib.parse.urlencode(qp)}" if qp else ""
+        return _api(base_url, "GET", f"/agent/external/sessions/{encoded_id}/contracts{qs}", timeout=30.0)
+
+    if name == "qa_ext_run_js":
+        task_id = str(args.get("task_id") or "").strip()
+        code = str(args.get("code") or "")
+        if not task_id or not code.strip():
+            raise ValueError("task_id and code are required")
+        encoded_id = urllib.parse.quote(task_id, safe="")
+        body = {"code": code}
+        buffers = args.get("buffers")
+        if isinstance(buffers, dict) and buffers:
+            body["buffers"] = {str(k): str(v) for k, v in buffers.items()}
+        note = str(args.get("progress_note") or "").strip()
+        if note:
+            body["progress_note"] = note
+        return _api(
+            base_url,
+            "POST",
+            f"/agent/external/sessions/{encoded_id}/run_js",
+            payload=body,
+            timeout=150.0,
+        )
+
+    if name == "qa_ext_finish_turn":
+        task_id = str(args.get("task_id") or "").strip()
+        reply = str(args.get("reply") or "").strip()
+        if not task_id or not reply:
+            raise ValueError("task_id and reply are required")
+        encoded_id = urllib.parse.quote(task_id, safe="")
+        body = {
+            "reply": reply,
+            "force": bool(args.get("force") or False),
+            "trigger_archivist": bool(args.get("trigger_archivist", True)),
+            "trigger_observer": bool(args.get("trigger_observer", True)),
+        }
+        return _api(
+            base_url,
+            "POST",
+            f"/agent/external/sessions/{encoded_id}/finish_turn",
+            payload=body,
+            timeout=60.0,
+        )
+
+    if name == "qa_ext_wait_input":
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        encoded_id = urllib.parse.quote(task_id, safe="")
+        wait_sec = max(0, min(120, int(args.get("wait_seconds") if args.get("wait_seconds") is not None else 60)))
+        qp = [
+            ("wait_seconds", str(wait_sec)),
+            ("consume", "true" if bool(args.get("consume", True)) else "false"),
+        ]
+        if args.get("after_observer_seq") is not None:
+            qp.append(("after_observer_seq", str(int(args["after_observer_seq"]))))
+        qs = urllib.parse.urlencode(qp)
+        return _api(
+            base_url,
+            "GET",
+            f"/agent/external/sessions/{encoded_id}/inbox?{qs}",
+            timeout=float(wait_sec + 15),
+        )
 
     raise KeyError(f"Unknown tool: {name}")
 

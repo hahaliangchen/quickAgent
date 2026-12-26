@@ -402,10 +402,30 @@ async fn wait_with(
     if detail.len() > 2_000 {
         detail = format!("{}…", detail.chars().take(2_000).collect::<String>());
     }
+    struct PendingApprovalGuard {
+        root: PathBuf,
+        task: String,
+        call_id: String,
+    }
+    impl Drop for PendingApprovalGuard {
+        fn drop(&mut self) {
+            if let Ok(conn) = open(&self.root) {
+                let _ = conn.execute(
+                    "DELETE FROM tool_approval_pending WHERE task_id=?1 AND call_id=?2",
+                    params![self.task, self.call_id],
+                );
+            }
+        }
+    }
     open(&root)?.execute(
         "INSERT OR IGNORE INTO tool_approval_pending VALUES (?1,?2)",
         params![task, call_id],
     )?;
+    let _pending_guard = PendingApprovalGuard {
+        root: root.clone(),
+        task: task.to_owned(),
+        call_id: call_id.to_owned(),
+    };
     append(
         &root,
         task,
@@ -457,11 +477,8 @@ async fn wait_with(
         }
     }
     .await;
-    // Cleared on every exit, so the task list never shows a stale "awaiting approval".
-    open(&root)?.execute(
-        "DELETE FROM tool_approval_pending WHERE task_id=?1 AND call_id=?2",
-        params![task, call_id],
-    )?;
+    // Cleared explicitly here and guaranteed by `_pending_guard` on early drop/cancel.
+    drop(_pending_guard);
     let decision = waited?;
     let conn = open(&root)?;
     let chosen_base = match decision.as_str() {
@@ -526,14 +543,39 @@ async fn wait_with(
     Ok(())
 }
 
-/// Whether the task is paused on an approval card (for the task list).
+/// Whether the task is paused on an undecided approval card (for the task list).
 pub fn awaiting(conn: &Connection, task: &str) -> bool {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tool_approval_pending WHERE task_id=?1)",
+        "SELECT EXISTS(
+            SELECT 1 FROM tool_approval_pending p
+            JOIN agent_tasks t ON t.id = p.task_id
+            WHERE p.task_id = ?1
+              AND t.status = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM tool_approvals a
+                  WHERE a.task_id = p.task_id AND a.call_id = p.call_id
+              )
+        )",
         [task],
         |r| r.get(0),
     )
     .unwrap_or(false)
+}
+
+fn record_decision(root: &FsPath, task: &str, call_id: &str, decision: &str) -> Result<()> {
+    anyhow::ensure!(DECISIONS.contains(&decision), "未知的审批选项");
+    let mut conn = open(root)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO tool_approvals(task_id,call_id,decision) VALUES (?1,?2,?3)",
+        params![task, call_id, decision],
+    )?;
+    tx.execute(
+        "DELETE FROM tool_approval_pending WHERE task_id=?1 AND call_id=?2",
+        params![task, call_id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -546,17 +588,13 @@ pub async fn decide(
     Path(task): Path<String>,
     Json(input): Json<DecisionInput>,
 ) -> Response {
-    let result = (|| {
-        anyhow::ensure!(
-            DECISIONS.contains(&input.decision.as_str()),
-            "未知的审批选项"
-        );
-        open(state.workspace.root())?.execute(
-            "INSERT OR IGNORE INTO tool_approvals(task_id,call_id,decision) VALUES (?1,?2,?3)",
-            params![task, input.call_id, input.decision],
-        )?;
-        Ok(json!({"ok":true}))
-    })();
+    let result = record_decision(
+        state.workspace.root(),
+        &task,
+        &input.call_id,
+        &input.decision,
+    )
+    .map(|()| json!({"ok":true}));
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
@@ -806,5 +844,45 @@ mod tests {
         .await;
         assert!(ungranted.is_err(), "repo_c must still require its own approval");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn decide_and_terminal_status_clear_awaiting_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(dir.path()).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tasks(id,prompt,model,status,created_at,updated_at) VALUES ('t1','hi','m','running',0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tool_approval_pending(task_id,call_id) VALUES ('t1','c1')",
+            [],
+        )
+        .unwrap();
+        assert!(awaiting(&conn, "t1"));
+
+        // Recording a decision must immediately clear tool_approval_pending even if waiter never wakes.
+        record_decision(dir.path(), "t1", "c1", "once").unwrap();
+        assert!(!awaiting(&conn, "t1"));
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tool_approval_pending WHERE task_id='t1' AND call_id='c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // Even if a stale pending row remains on a completed task, awaiting() must return false.
+        conn.execute(
+            "INSERT INTO tool_approval_pending(task_id,call_id) VALUES ('t1','c2')",
+            [],
+        )
+        .unwrap();
+        assert!(awaiting(&conn, "t1"));
+        conn.execute("UPDATE agent_tasks SET status='completed' WHERE id='t1'", [])
+            .unwrap();
+        assert!(!awaiting(&conn, "t1"));
     }
 }

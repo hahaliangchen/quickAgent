@@ -197,7 +197,14 @@ pub fn decorate_batch(conn: &Connection, root: &FsPath, mut tasks: Vec<Value>) -
 
     let mut awaiting_set: HashSet<String> = HashSet::new();
     if let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT DISTINCT task_id FROM tool_approval_pending WHERE task_id IN ({placeholders})"
+        "SELECT DISTINCT p.task_id FROM tool_approval_pending p
+         JOIN agent_tasks t ON t.id = p.task_id
+         WHERE p.task_id IN ({placeholders})
+           AND t.status = 'running'
+           AND NOT EXISTS (
+               SELECT 1 FROM tool_approvals a
+               WHERE a.task_id = p.task_id AND a.call_id = p.call_id
+           )"
     )) && let Ok(rows) = stmt.query_map(param_refs.as_slice(), |r| r.get::<_, String>(0))
     {
         for id in rows.flatten() {

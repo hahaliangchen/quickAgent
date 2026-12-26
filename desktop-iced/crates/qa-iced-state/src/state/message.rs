@@ -542,6 +542,7 @@ pub enum Message {
         result: Result<UsageStatsReport, String>,
     },
     FullSettingsLoaded(Result<FullSettingsData, String>),
+    ObserverConfigLoaded(Result<ObserverConfig, String>),
     ShellStatusLoaded(Result<ShellEnvStatus, String>),
     DetectShellNow,
     HistoryQueryChanged(String),
@@ -630,6 +631,9 @@ pub enum Message {
     SettingsSetSpecialModel(SpecialModelRole, String, String),
     SettingsSetBlueprintArchivistMode(String),
     SettingsSetBlueprintArchivistEffort(String),
+    SettingsSetHermitCrabTeacherMode(String),
+    SettingsSetObserverEffort(String),
+    SettingsToggleObserverFastMode,
     SettingsToggleSpecialPicker(SpecialPickerSlot),
     SettingsSpecialPickerFilter(String),
     SettingsSetWebSearch(String),
@@ -784,6 +788,8 @@ pub enum SpecialModelRole {
     Visual,
     Delegate,
     BlueprintArchivist,
+    Observer,
+    HermitCrabTeacher,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

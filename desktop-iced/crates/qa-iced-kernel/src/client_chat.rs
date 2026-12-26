@@ -1176,6 +1176,11 @@ impl KernelClient {
         self.get_json(&format!("/api/blueprint/observer/state?watched_task_id={wid}"), true)
     }
 
+    pub fn get_observer_config(&self) -> Result<ObserverConfig> {
+        let res: ObserverConfigWrap = self.get_json("/api/blueprint/observer/config", true)?;
+        Ok(res.config)
+    }
+
     pub fn patch_observer_config(&self, patch: Value) -> Result<ObserverConfig> {
         let res: ObserverConfigWrap = self.send_json(
             reqwest::Method::PUT,

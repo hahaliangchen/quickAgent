@@ -58,8 +58,14 @@ impl LspManager {
             return Err(anyhow!("当前无有效工作区路径"));
         }
         let key = (ws_key.clone(), kind);
-        if let Some(existing) = self.clients.lock().await.get(&key).cloned() {
-            return Ok(existing);
+        {
+            let mut guard = self.clients.lock().await;
+            if let Some(existing) = guard.get(&key).cloned() {
+                if existing.is_alive() {
+                    return Ok(existing);
+                }
+                guard.remove(&key);
+            }
         }
         if self.unavailable.lock().await.contains(&key) {
             return Err(anyhow!("本机未安装 {}", kind.display_name()));
@@ -70,13 +76,14 @@ impl LspManager {
                 Ok(client)
             }
             Err(err) => {
-                if err.to_string().contains("未在 PATH 中找到") {
+                let err_text = err.to_string();
+                if err_text.contains("未在 PATH 中找到") || err_text.contains("未安装组件") {
                     self.unavailable.lock().await.insert(key);
                 } else {
                     let _ = self.event_tx.send(LspEvent::Status {
                         workspace: ws_key,
                         kind,
-                        status: LspServerStatus::Error(err.to_string()),
+                        status: LspServerStatus::Error(err_text),
                     });
                 }
                 Err(err)

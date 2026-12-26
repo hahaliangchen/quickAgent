@@ -856,11 +856,19 @@ impl QuickAgentApp {
             );
         }
         if self.state.active_dock == ActiveDock::Studio3D && self.state.studio3d.timeline_playing {
-            let ms = (1000 / self.state.studio3d.scene.timeline.fps.clamp(1, 60)) as u64;
-            subscriptions.push(
-                time::every(Duration::from_millis(ms.max(16)))
-                    .map(|_| Message::Studio3D(crate::state::Studio3DMessage::TimelineTick)),
-            );
+            if self.state.graphics.software() {
+                let ms = (1000 / self.state.studio3d.scene.timeline.fps.clamp(1, 60)) as u64;
+                subscriptions.push(
+                    time::every(Duration::from_millis(ms.max(16)))
+                        .map(|_| Message::Studio3D(crate::state::Studio3DMessage::TimelineTick)),
+                );
+            } else {
+                // VSync-locked 60 FPS continuous float-frame interpolation (zero timer jitter).
+                subscriptions.push(
+                    window::frames()
+                        .map(|now| Message::Studio3D(crate::state::Studio3DMessage::TimelineFrame(now))),
+                );
+            }
         }
         if self.state.active_dock == ActiveDock::Nes {
             subscriptions.push(event::listen_with(|ev, status, _id| {

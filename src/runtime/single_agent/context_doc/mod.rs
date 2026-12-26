@@ -220,6 +220,11 @@ impl ContextDocument {
             .filter(|t| t.assistant_reply.is_none())
     }
 
+    pub fn last_segment_output(&self) -> Option<(String, bool)> {
+        let seg = self.turns.last()?.segments.last()?;
+        Some((format_tool_output(seg), seg.is_rejection))
+    }
+
     /// Start a brand-new user turn. If a previous turn was interrupted without
     /// a final reply, seal it first so `(user, assistant)` pairs stay aligned.
     pub fn begin_turn(&mut self, turn: usize, user_text: impl Into<String>) {

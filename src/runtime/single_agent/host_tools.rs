@@ -798,12 +798,8 @@ pub(super) async fn business_tool_inner(
                                     args.clone(),
                                 ),
                             );
-                            if name == crate::server::builtin_plugins::studio3d::CAPTURE {
-                                let mut visual = visual_context(s, node)?;
-                                visual.source_tool_call_id = call_id.to_owned();
-                                visual.source_event_id = format!("{}:tool:{call_id}", s.task);
-                                let scope = (s.state.workspace.root().to_path_buf(), visual);
-                                crate::server::builtin_plugins::studio3d::VISUAL.scope(scope, run_plugin).await
+                            if crate::server::builtin_plugins::studio3d::needs_visual_context(name) {
+                                scope_studio3d_visual_if_needed(s, node, call_id, name, run_plugin).await
                             } else if approved_db_reads.is_empty() {
                                 run_plugin.await
                             } else {
@@ -1337,4 +1333,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(outside);
     }
 
+    #[tokio::test]
+    async fn studio3d_visual_scope_injected_for_capture_offline_and_sequence() {
+        use crate::server::agent_service::{AgentServiceState, PermissionMode};
+        use crate::server::builtin_plugins::studio3d::{
+            CAPTURE, RENDER_OFFLINE, RENDER_SEQUENCE, VISUAL,
+        };
+        use crate::tools::Workspace;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentServiceState {
+            workspace: Arc::new(Workspace::new(dir.path().to_path_buf()).unwrap()),
+            model_client: reqwest::Client::new(),
+            model_request_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            provider_url: String::new(),
+            api_key: String::new(),
+            provider_name: String::new(),
+            provider_routes: HashMap::new(),
+            default_model: String::new(),
+            model_map: HashMap::new(),
+            reasoning_effort: None,
+            fast_mode: false,
+            permission_mode: PermissionMode::AutoReview,
+            visual: Default::default(),
+            visual_tool_settings: Default::default(),
+            image_generation_settings: Default::default(),
+            delegate_agent_settings: Default::default(),
+            blueprint_archivist_settings: Default::default(),
+            blueprint_archivist_mode: "off".into(),
+            config: None,
+            config_path: None,
+            tool_catalog: None,
+            plugin_cancel: CancellationToken::new(),
+            cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let cancel = CancellationToken::new();
+        let session = crate::runtime::single_agent::Session {
+            agent_id: None,
+            task_node_id: None,
+            plugin: None,
+            state: &state,
+            task: "task_visual_test",
+            model: "test-model",
+            turn: 1,
+            cancel: &cancel,
+            ban_execution: false,
+            scope: "main".into(),
+            parent: None,
+            input_budget: 64_000,
+        };
+
+        for tool in [CAPTURE, RENDER_OFFLINE, RENDER_SEQUENCE] {
+            let call_id = format!("call_{tool}");
+            let observed = super::scope_studio3d_visual_if_needed(
+                &session,
+                "step_1_1",
+                &call_id,
+                tool,
+                async {
+                    let (root, ctx) = VISUAL
+                        .try_with(Clone::clone)
+                        .expect("VISUAL task-local must be injected");
+                    Ok((
+                        root,
+                        ctx.task_id().to_owned(),
+                        ctx.source_tool_call_id.clone(),
+                        ctx.source_event_id.clone(),
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed.0, state.workspace.root());
+            assert_eq!(observed.1, "task_visual_test");
+            assert_eq!(observed.2, call_id);
+            assert_eq!(observed.3, format!("task_visual_test:tool:{call_id}"));
+        }
+
+        let non_visual_present = super::scope_studio3d_visual_if_needed(
+            &session,
+            "step_1_1",
+            "call_edit",
+            "studio3d__edit",
+            async { Ok(VISUAL.try_with(|_| ()).is_ok()) },
+        )
+        .await
+        .unwrap();
+        assert!(!non_visual_present, "non-visual tools must not receive VISUAL scope");
+    }
+
+}
+
+async fn scope_studio3d_visual_if_needed<F, T>(
+    s: &Session<'_>,
+    node: &str,
+    call_id: &str,
+    name: &str,
+    action: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if crate::server::builtin_plugins::studio3d::needs_visual_context(name) {
+        let mut visual = visual_context(s, node)?;
+        visual.source_tool_call_id = call_id.to_owned();
+        visual.source_event_id = format!("{}:tool:{call_id}", s.task);
+        let scope = (s.state.workspace.root().to_path_buf(), visual);
+        crate::server::builtin_plugins::studio3d::VISUAL
+            .scope(scope, action)
+            .await
+    } else {
+        action.await
+    }
 }

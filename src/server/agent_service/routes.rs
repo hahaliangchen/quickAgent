@@ -339,6 +339,12 @@ pub(crate) async fn send_message(
     task_id: String,
     mut request: ContinueTaskRequest,
 ) -> (StatusCode, Value) {
+    // External-brain sessions (`provider_name = "external"`) never invoke
+    // QuickAgent's own LLM provider; route both user follow-ups and Observer
+    // Goal auto-dispatches into the bidirectional external inbox + live VM.
+    if super::external::is_external_task(state.workspace.root(), &task_id) {
+        return super::external::handle_external_send_message(state, task_id, request).await;
+    }
     let mut state = state.with_latest_config().await;
     if let Err(error) = crate::model::model_catalog::prepare_turn(&mut state, &task_id, &mut request).await
     {

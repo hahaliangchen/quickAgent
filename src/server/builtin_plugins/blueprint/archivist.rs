@@ -100,6 +100,9 @@ async fn archive_turn(job: &Job) -> Result<()> {
     let (nodes, edges) = child_touches(latest_state.workspace.root(), &child)?;
     let status = if nodes.is_empty() && edges.is_empty() { "skipped" } else { "applied" };
     let root = job.project_workspace.clone();
+    let card_for_memory = card.clone();
+    let nodes_for_memory = nodes.clone();
+    let edges_for_memory = edges.clone();
     let coverage = if card.edited_files.is_empty() && nodes.is_empty() && edges.is_empty() {
         Value::Null
     } else {
@@ -109,12 +112,53 @@ async fn archive_turn(job: &Job) -> Result<()> {
             move || audit_coverage(&root, &card, &nodes, &edges)
         }).await?.unwrap_or_else(|err| json!({"error":clip(&err.to_string(), 160)}))
     };
-    set_status(latest_state.workspace.root(), &job.task_id, turn, status, json!({
+    let status_res = set_status(latest_state.workspace.root(), &job.task_id, turn, status, json!({
         "coverage":coverage,
         "summary":if assistant_summary.trim().is_empty() { "本轮无需更新蓝图".to_owned() } else { clip(&assistant_summary, 280) },
         "touched_nodes":nodes, "touched_edges":edges, "undo_id":null,
         "child_task_id":child,
-    })).await
+    })).await;
+
+    #[cfg(all(feature = "experimental-smart-search", not(test)))]
+    {
+        let mut anchors = card_for_memory.edited_files.clone();
+        for f in card_for_memory.read_files.iter().take(6) {
+            if !anchors.contains(f) {
+                anchors.push(f.clone());
+            }
+        }
+        for n in &nodes_for_memory {
+            if !anchors.contains(n) {
+                anchors.push(n.clone());
+            }
+        }
+        let mut tags = nodes_for_memory.clone();
+        tags.extend(card_for_memory.touched_symbols.iter().take(8).cloned());
+        let content = format!(
+            "{}\n{}\n{}",
+            card_for_memory.user_intent,
+            card_for_memory.assistant_summary,
+            card_for_memory.key_errors.join("\n")
+        );
+        let payload = json!({
+            "record_id": format!("turn:{}:{}", job.task_id, turn),
+            "scope": "project",
+            "source_kind": "turn_evidence",
+            "source_ref": format!("{}#turn:{}", job.task_id, turn),
+            "title": clip(&card_for_memory.user_intent, 140),
+            "content": content,
+            "anchors": anchors,
+            "tags": tags,
+        });
+        crate::server::builtin_plugins::smart_search::spawn_background_turn_ingest(
+            job.project_workspace.clone(),
+            payload,
+            !nodes_for_memory.is_empty() || !edges_for_memory.is_empty(),
+        );
+    }
+
+    let _ = (card_for_memory, nodes_for_memory, edges_for_memory);
+    status_res
 }
 
 fn dir_contains_file(dir: &Path, required_ext: Option<&str>) -> bool {

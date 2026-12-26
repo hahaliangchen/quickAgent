@@ -51,21 +51,28 @@ pub(crate) async fn review(
     if let Some(paths) = outside {
         operation.push_str(&format!("\nIt reads these paths outside the workspace: {}", paths.join(", ")));
     }
-    let body = json!({"model":model,"stream":true,"max_tokens":2048,"messages":[
+    let (review_model, upstream_model) = resolve_review_model(state, model);
+    ensure!(!review_model.is_empty(), "approval reviewer model is not configured");
+    let chat_body = json!({"model":upstream_model,"stream":true,"max_tokens":2048,"messages":[
         {"role":"system","content":PROMPT},
         {"role":"user","content":operation}]});
-    // A Messages route gets the same request as its own blocks.
-    let body = crate::model::anthropic_messages::wire_body(state, model, &body);
+    let body = build_wire_body(state, &review_model, &chat_body);
     let request_id = crate::server::agent_service::uuid_like();
     let log = crate::model::model_transport::ModelRequestLog::for_agent(
         state,
         json!({"actor":"approval_reviewer","request_id":request_id,"task_id":task,
-            "provider":state.provider_name,"model":model}),
+            "provider":state.provider_name,"model":review_model}),
         &body,
     ).await;
     log.sending();
     let pending = async {
-        let response = crate::model::anthropic_messages::send(state, task, "", &body)
+        let response = crate::model::anthropic_messages::send_for_model(
+            state,
+            &review_model,
+            task,
+            "",
+            &body,
+        )
             .header("x-client-request-id", request_id.as_str())
             .send()
             .await?;
@@ -101,6 +108,41 @@ fn user_requests(root: &std::path::Path, task: &str) -> Result<Vec<String>> {
     Ok(texts)
 }
 
+/// Resolve `(alias, upstream_model)` for the active provider route, falling back
+/// to `state.default_model` when the caller passed an external label such as `"Antigravity"`.
+fn resolve_review_model(state: &AgentServiceState, requested: &str) -> (String, String) {
+    let route = state.provider_routes.get(&state.provider_name);
+    let alias = if let Some(route) = route {
+        if !requested.trim().is_empty() && route.models.contains_key(requested) {
+            requested.to_owned()
+        } else if !state.default_model.trim().is_empty() {
+            state.default_model.clone()
+        } else {
+            requested.to_owned()
+        }
+    } else if !requested.trim().is_empty() {
+        requested.to_owned()
+    } else {
+        state.default_model.clone()
+    };
+    let upstream = route
+        .and_then(|r| r.models.get(&alias).cloned())
+        .or_else(|| state.model_map.get(&alias).cloned())
+        .unwrap_or_else(|| alias.clone());
+    (alias, upstream)
+}
+
+/// Project the chat-shaped review payload into the active route's wire format
+/// (OpenAI Responses `input`, Google Gemini `contents`, Anthropic Messages, or Chat Completions).
+fn build_wire_body(state: &AgentServiceState, model: &str, chat: &Value) -> Value {
+    let route = state.provider_routes.get(&state.provider_name);
+    if route.is_some_and(|r| r.responses) {
+        crate::model::model_stream::responses_request(chat)
+    } else {
+        crate::model::anthropic_messages::wire_body(state, model, chat)
+    }
+}
+
 /// Anything other than a clear allow or deny goes to the user.
 fn parse(text: &str) -> Verdict {
     let json = text.find('{').zip(text.rfind('}')).filter(|(start, end)| start < end)
@@ -128,5 +170,102 @@ mod tests {
         assert!(matches!(parse("{\"decision\":\"maybe\"}"), Verdict::Ask(_)));
         assert!(matches!(parse("allow"), Verdict::Ask(_)));
         assert!(matches!(parse(""), Verdict::Ask(_)));
+    }
+
+    #[test]
+    fn build_wire_body_supports_responses_gemini_and_external_model_fallback() {
+        use crate::server::agent_service::{AgentProviderRoute, PermissionMode};
+        use crate::tools::Workspace;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_state = |provider: &str, route: AgentProviderRoute| {
+            let mut routes = HashMap::new();
+            routes.insert(provider.to_owned(), route);
+            AgentServiceState {
+                workspace: Arc::new(Workspace::new(dir.path().to_path_buf()).unwrap()),
+                model_client: reqwest::Client::new(),
+                model_request_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                provider_url: "https://example.invalid/v1".into(),
+                api_key: "k".into(),
+                provider_name: provider.into(),
+                provider_routes: routes,
+                default_model: "gpt-6.3-astra".into(),
+                model_map: HashMap::new(),
+                reasoning_effort: None,
+                fast_mode: false,
+                permission_mode: PermissionMode::AutoReview,
+                visual: Default::default(),
+                visual_tool_settings: Default::default(),
+                image_generation_settings: Default::default(),
+                delegate_agent_settings: Default::default(),
+                blueprint_archivist_settings: Default::default(),
+                blueprint_archivist_mode: "off".into(),
+                config: None,
+                config_path: None,
+                tool_catalog: None,
+                plugin_cancel: CancellationToken::new(),
+                cancellations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            }
+        };
+
+        let mut models = HashMap::new();
+        models.insert("gpt-6.3-astra".into(), "gpt-6.3-astra".into());
+        let resp_state = make_state(
+            "gpt",
+            AgentProviderRoute {
+                responses: true,
+                messages: false,
+                gemini: false,
+                messages_capabilities: HashMap::new(),
+                url: "https://api.openai.com/v1".into(),
+                api_key: "k".into(),
+                models: models.clone(),
+                max_output_tokens: HashMap::new(),
+                context_windows: HashMap::new(),
+                long_context_thresholds: HashMap::new(),
+                model_costs: HashMap::new(),
+            },
+        );
+        let (alias, upstream) = resolve_review_model(&resp_state, "Antigravity");
+        assert_eq!(alias, "gpt-6.3-astra");
+        assert_eq!(upstream, "gpt-6.3-astra");
+
+        let chat = json!({
+            "model": upstream,
+            "stream": true,
+            "max_tokens": 2048,
+            "messages": [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": "Operation: run_program"}
+            ]
+        });
+        let resp_wire = build_wire_body(&resp_state, &alias, &chat);
+        assert!(resp_wire.get("input").is_some(), "Responses API must use `input`: {resp_wire}");
+        assert!(resp_wire.get("messages").is_none(), "Responses API must not send `messages`: {resp_wire}");
+
+        let mut gemini_models = HashMap::new();
+        gemini_models.insert("gemini-3-flash".into(), "gemini-3-flash".into());
+        let gemini_state = make_state(
+            "google",
+            AgentProviderRoute {
+                responses: false,
+                messages: false,
+                gemini: true,
+                messages_capabilities: HashMap::new(),
+                url: "https://generativelanguage.googleapis.com/v1beta".into(),
+                api_key: "k".into(),
+                models: gemini_models,
+                max_output_tokens: HashMap::new(),
+                context_windows: HashMap::new(),
+                long_context_thresholds: HashMap::new(),
+                model_costs: HashMap::new(),
+            },
+        );
+        let gemini_wire = build_wire_body(&gemini_state, "gemini-3-flash", &chat);
+        assert!(gemini_wire.get("contents").is_some(), "Gemini API must use `contents`: {gemini_wire}");
+        assert!(gemini_wire.get("messages").is_none(), "Gemini API must not send `messages`: {gemini_wire}");
     }
 }

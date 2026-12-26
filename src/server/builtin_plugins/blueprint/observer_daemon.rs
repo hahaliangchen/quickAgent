@@ -22,10 +22,63 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 const OBSERVER_TITLE_PREFIX: &str = "[观察者] ";
 const OBSERVER_COOLDOWN_MS: i64 = 45_000;
+
+/// Tracks observer tasks whose post-turn sync / auto-continue dispatch is currently in-flight.
+/// Prevents `external_poll_inbox` from waking prematurely between `agent_tasks.status = 'completed'`
+/// and `dispatch_internal_turn` committing the next turn into `agent_external_inbox`.
+static OBSERVER_POST_TURN_INFLIGHT: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn is_observer_post_turn_pending(observer_task_id: &str) -> bool {
+    OBSERVER_POST_TURN_INFLIGHT
+        .lock()
+        .map(|m| m.get(observer_task_id).copied().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+struct ObserverPostTurnGuard {
+    observer_task_id: String,
+    watched_task_id: Option<String>,
+}
+
+impl ObserverPostTurnGuard {
+    fn acquire(observer_task_id: String) -> Self {
+        if let Ok(mut map) = OBSERVER_POST_TURN_INFLIGHT.lock() {
+            *map.entry(observer_task_id.clone()).or_insert(0) += 1;
+        }
+        Self {
+            observer_task_id,
+            watched_task_id: None,
+        }
+    }
+
+    fn set_watched(&mut self, watched_task_id: String) {
+        self.watched_task_id = Some(watched_task_id);
+    }
+}
+
+impl Drop for ObserverPostTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = OBSERVER_POST_TURN_INFLIGHT.lock() {
+            if let Some(cnt) = map.get_mut(&self.observer_task_id) {
+                if *cnt <= 1 {
+                    map.remove(&self.observer_task_id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+        if let Some(watched) = self.watched_task_id.as_deref() {
+            agent_service::notify_external_task(watched);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserverConfig {
@@ -402,6 +455,7 @@ fn save_link_goal_conn(conn: &Connection, link: &ObserverLinkState) -> Result<()
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(watched_task_id) DO UPDATE SET
             observer_task_id = CASE WHEN excluded.observer_task_id != '' THEN excluded.observer_task_id ELSE blueprint_observer_links.observer_task_id END,
+            last_applied_seq = MAX(blueprint_observer_links.last_applied_seq, excluded.last_applied_seq),
             last_suggestion_json = excluded.last_suggestion_json,
             goal_enabled = excluded.goal_enabled,
             goal_text = excluded.goal_text,
@@ -1265,6 +1319,7 @@ pub(crate) fn handle_observer_turn_finished_sync(
         link.latest_suggestion = Some(sug);
     }
 
+    link.last_applied_seq = link.last_applied_seq.max(seq);
     save_link_goal_conn(&conn, &link)?;
     Ok(post_action)
 }
@@ -1407,14 +1462,16 @@ pub(crate) async fn dispatch_observer_prompt(
         tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, Option<String>, Option<String>, Option<bool>)> {
             let mut conn = open_db(&root)?;
             let cfg = load_config_conn(&conn)?;
-            // Inherit watched task's provider/model when observer config doesn't pin one explicitly.
+            // Inherit watched task's provider/model when observer config doesn't pin one explicitly,
+            // EXCEPT when the watched task is hosted by an external brain (`provider = "external"`).
             let watched_model: Option<(Option<String>, Option<String>)> = conn
                 .query_row(
                     "SELECT provider_name, model FROM agent_tasks WHERE id = ?1",
                     [&watched],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
                 )
-                .optional()?;
+                .optional()?
+                .filter(|(p, _)| !agent_service::is_external_provider(p.as_deref()));
             let eff_provider = cfg
                 .provider
                 .clone()
@@ -1518,6 +1575,10 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
     if state.plugin_cancel.is_cancelled() {
         return;
     }
+    // Synchronously mark this task as post-turn in-flight BEFORE spawning the async task so
+    // `external_poll_inbox` cannot observe a completed observer task before `dispatch_internal_turn`
+    // inserts the next turn into `agent_external_inbox`.
+    let mut post_turn_guard = ObserverPostTurnGuard::acquire(task_id.clone());
     tokio::spawn(async move {
         let root = state.workspace.root().to_path_buf();
         let tid = task_id.clone();
@@ -1533,6 +1594,7 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
         .flatten();
 
         if let Some(watched_task_id) = watched_opt {
+            post_turn_guard.set_watched(watched_task_id.clone());
             let root_apply = root.clone();
             let obs_id = tid.clone();
             let wid = watched_task_id.clone();
@@ -1589,8 +1651,12 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
                 }
                 _ => {}
             }
+            // Drop guard here: clears in-flight marker BEFORE waking external inbox waiters.
+            drop(post_turn_guard);
             return;
         }
+        // Not an observer task; clear the guard immediately before Branch 2.
+        drop(post_turn_guard);
 
         // Branch 2: Main task finished -> evaluate whether kernel should automatically wake its Observer.
         let decision = tokio::task::spawn_blocking(move || -> Result<Option<(String, Option<String>, i64)>> {
@@ -1722,4 +1788,27 @@ pub(crate) fn on_task_turn_finished(state: AgentServiceState, task_id: String) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_turn_guard_tracks_inflight_lifecycle() {
+        let obs_id = format!("obs_test_{}", uuid_like());
+        assert!(!is_observer_post_turn_pending(&obs_id));
+        {
+            let g1 = ObserverPostTurnGuard::acquire(obs_id.clone());
+            assert!(is_observer_post_turn_pending(&obs_id));
+            {
+                let g2 = ObserverPostTurnGuard::acquire(obs_id.clone());
+                assert!(is_observer_post_turn_pending(&obs_id));
+                drop(g2);
+            }
+            assert!(is_observer_post_turn_pending(&obs_id));
+            drop(g1);
+        }
+        assert!(!is_observer_post_turn_pending(&obs_id));
+    }
 }

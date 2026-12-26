@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   One-click Windows x64 build & installer packager for QuickAgent (`desktop-iced`).
 
@@ -23,8 +23,6 @@ param(
   [string]$OutDir = "",
   [string]$WorkRoot = "",
   [string]$Version = "0.2.1",
-  [string]$SmartSearchEngineBin = "D:\project\bert-simple\dist_engine\dist\smart-search-engine.exe",
-  [string]$SmartSearchSeedDir = "D:\project\bert-simple\outputs\big_chinese_tree",
   [switch]$InstallDeps,
   [switch]$SkipInstaller,
   [switch]$Fast,
@@ -121,9 +119,17 @@ try {
     Write-Host "  -> Fast low-RAM mode: LTO off + jobs=4" -ForegroundColor Yellow
     $icedCargoArgs += @("-j", "4", "--config", "profile.release.lto=false")
   }
+  $icedFeatures = @()
   if ($InternalDailyReport) {
-    Write-Host "  -> Enabling Cargo feature: internal-daily-report" -ForegroundColor Yellow
-    $icedCargoArgs += @("--features", "internal-daily-report")
+    $icedFeatures += "internal-daily-report"
+  }
+  if ($IncludeSmartSearch) {
+    $icedFeatures += "experimental-smart-search"
+  }
+  if ($icedFeatures.Count -gt 0) {
+    $featList = $icedFeatures -join ","
+    Write-Host "  -> Enabling Cargo features: $featList" -ForegroundColor Yellow
+    $icedCargoArgs += @("--features", $featList)
   }
   & cargo @icedCargoArgs
   if ($LASTEXITCODE -ne 0) {
@@ -220,38 +226,8 @@ if (Test-Path $McpBridgeSrc) {
   }
 }
 
-# Stage standalone 3x6 Smart Search model executable + pretrained weights only when -IncludeSmartSearch is passed
-if ($IncludeSmartSearch) {
-  $ResolvedEngineBin = if (Test-Path $SmartSearchEngineBin) {
-    $SmartSearchEngineBin
-  } else {
-    Join-Path $BuildRepo "engines\smart_search\bin\smart-search-engine.exe"
-  }
-  if (Test-Path $ResolvedEngineBin) {
-    Write-Step "Staging standalone Smart Search 3x6 engine binary + pretrained seed weights"
-    $EngineBinDst = Join-Path $StageDir "engines\smart_search\bin"
-    $EngineBrainDst = Join-Path $StageDir "engines\smart_search\brain"
-    New-Item -ItemType Directory -Force -Path $EngineBinDst, $EngineBrainDst | Out-Null
-    Copy-Item -LiteralPath $ResolvedEngineBin -Destination (Join-Path $EngineBinDst "smart-search-engine.exe") -Force
-    $SeedFiles = @(
-      "code_locator_3x6.npz",
-      "code_locator_3x6_meta.json",
-      "contradiction_3x6.npz",
-      "contradiction_3x6_meta.json"
-    )
-    foreach ($sf in $SeedFiles) {
-      $srcSeed = Join-Path $SmartSearchSeedDir $sf
-      if (-not (Test-Path $srcSeed)) {
-        $srcSeed = Join-Path $BuildRepo ("engines\smart_search\brain\" + $sf)
-      }
-      if (Test-Path $srcSeed) {
-        Copy-Item -LiteralPath $srcSeed -Destination (Join-Path $EngineBrainDst $sf) -Force
-      }
-    }
-  } else {
-    throw "Standalone smart-search-engine.exe not found at $ResolvedEngineBin."
-  }
-}
+# In-process HermitCrab (`qa-hermitcrab`) is compiled directly into `quickagent-iced.exe`
+# when `-IncludeSmartSearch` is passed — zero external engine `.exe` or Python files to bundle!
 
 # Stage optional FBNeo libretro arcade core if placed in `cores\` (or %USERPROFILE%\.quickagent\cores\)
 $FbneoCandidates = @(

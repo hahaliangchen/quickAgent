@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 mod context_doc;
 pub(crate) mod context_engine;
+pub(crate) mod external_driver;
 mod flow_runtime;
 mod host_folder;
 mod host_tools;

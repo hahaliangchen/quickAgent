@@ -62,6 +62,7 @@ fn submit_parts(
         params![task, seq, text],
     )?;
     tx.commit()?;
+    agent_service::notify_external_task(task);
     Ok(seq)
 }
 

@@ -661,6 +661,7 @@ impl QuickAgentApp {
                 | Message::SelectUsageBarMode(..)
                 | Message::UsageStatsLoaded { .. }
                 | Message::FullSettingsLoaded(..)
+                | Message::ObserverConfigLoaded(..)
                 | Message::ShellStatusLoaded(..)
                 | Message::DetectShellNow
                 | Message::HistoryQueryChanged(..)
@@ -723,6 +724,9 @@ impl QuickAgentApp {
                 | Message::SettingsSetSpecialModel(..)
                 | Message::SettingsSetBlueprintArchivistMode(..)
                 | Message::SettingsSetBlueprintArchivistEffort(..)
+                | Message::SettingsSetHermitCrabTeacherMode(..)
+                | Message::SettingsSetObserverEffort(..)
+                | Message::SettingsToggleObserverFastMode
                 | Message::SettingsToggleSpecialPicker(..)
                 | Message::SettingsSpecialPickerFilter(..)
                 | Message::SettingsSetWebSearch(..)

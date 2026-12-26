@@ -431,6 +431,10 @@ pub(super) fn cleanup_terminal_task_data(
         )"
     );
     tx.execute(&sql, [task_id])?;
+    let _ = tx.execute(
+        &format!("DELETE FROM tool_approval_pending WHERE task_id IN ({task_selector})"),
+        [task_id],
+    );
 
     // Actual role inputs and their conversation references are durable audit
     // records. Completion and startup recovery must not erase them.

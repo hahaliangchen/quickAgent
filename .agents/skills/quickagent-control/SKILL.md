@@ -44,6 +44,14 @@ studios).
   QuickAgent LLM quota usage. Omit `workspace` to save into QuickAgent's `chat-assets` folder,
   and call `design__focus_view` once after `init`/`create_document` so QuickAgent's Design
   Studio opens and live-tracks every step!
+- `qa_ext_open_session` / `qa_ext_contracts` / `qa_ext_run_js` / `qa_ext_finish_turn` / `qa_ext_wait_input` —
+  **External-Brain Bidirectional Bridge (ZERO QuickAgent main-LLM quota)**: mount Antigravity
+  itself as a live QuickAgent sidebar session (`provider="external"`), execute incremental
+  Context-as-Code `run_js` programs directly inside QuickAgent's Rust JS VM (`io`, `code_index`,
+  `blueprint`, `BP.*`, `studio3d`, `headless_ui`, `git`, `process`, ...), trigger QuickAgent's
+  `Blueprint Archivist` and `Blueprint Observer` on `qa_ext_finish_turn`, and long-poll
+  `qa_ext_wait_input` to receive user follow-ups, mid-turn interjections, or Observer Goal
+  autonomous next-turn instructions (`source="observer_goal"`).
 
 ## Standard Delegation Procedure
 

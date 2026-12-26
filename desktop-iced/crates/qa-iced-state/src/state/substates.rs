@@ -216,6 +216,10 @@ pub enum SpecialPickerSlot {
     DelegateModel,
     BlueprintArchivistProvider,
     BlueprintArchivistModel,
+    ObserverProvider,
+    ObserverModel,
+    HermitCrabTeacherProvider,
+    HermitCrabTeacherModel,
 }
 
 #[derive(Default)]
@@ -233,6 +237,16 @@ pub struct SettingsDraftState {
     pub blueprint_archivist_model: String,
     pub blueprint_archivist_effort: String,
     pub blueprint_archivist_mode: String,
+    pub hermitcrab_teacher_provider: String,
+    pub hermitcrab_teacher_model: String,
+    pub hermitcrab_teacher_mode: String,
+    pub observer_provider: String,
+    pub observer_model: String,
+    pub observer_effort: String,
+    pub observer_fast_mode: bool,
+    pub observer_config_loaded: bool,
+    pub observer_dirty: bool,
+    pub saved_observer_config: Option<ObserverConfig>,
     pub special_picker_open: Option<SpecialPickerSlot>,
     pub special_picker_filter: String,
     pub providers: Vec<EditableProvider>,
@@ -259,6 +273,14 @@ impl SettingsDraftState {
         } else {
             fs.blueprint_archivist_mode.clone()
         };
+        self.hermitcrab_teacher_provider = fs.hermitcrab_teacher_provider.clone();
+        self.hermitcrab_teacher_model = fs.hermitcrab_teacher_model.clone();
+        self.hermitcrab_teacher_mode = if fs.hermitcrab_teacher_mode.trim().is_empty() {
+            "ask_when_uncertain".to_owned()
+        } else {
+            fs.hermitcrab_teacher_mode.clone()
+        };
+        self.reset_observer_from_saved();
         self.special_picker_open = None;
         self.special_picker_filter.clear();
         self.providers = fs
@@ -290,6 +312,26 @@ impl SettingsDraftState {
             })
             .collect();
         self.editing_provider_idx = None;
+    }
+
+    pub fn load_observer_config(&mut self, cfg: &ObserverConfig) {
+        self.saved_observer_config = Some(cfg.clone());
+        self.observer_config_loaded = true;
+        self.observer_dirty = false;
+        self.observer_provider = cfg.provider.clone().unwrap_or_default();
+        self.observer_model = cfg.model.clone().unwrap_or_default();
+        self.observer_effort = cfg.reasoning_effort.clone().unwrap_or_default();
+        self.observer_fast_mode = cfg.fast_mode;
+    }
+
+    pub fn reset_observer_from_saved(&mut self) {
+        self.observer_dirty = false;
+        if let Some(cfg) = self.saved_observer_config.clone() {
+            self.observer_provider = cfg.provider.unwrap_or_default();
+            self.observer_model = cfg.model.unwrap_or_default();
+            self.observer_effort = cfg.reasoning_effort.unwrap_or_default();
+            self.observer_fast_mode = cfg.fast_mode;
+        }
     }
 }
 

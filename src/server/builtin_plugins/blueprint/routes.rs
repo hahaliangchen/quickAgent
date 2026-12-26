@@ -727,7 +727,20 @@ async fn get_observer_state(
     match tokio::task::spawn_blocking(move || -> Result<Value> {
         let config = observer_daemon::load_config(&root)?;
         let link = observer_daemon::load_link(&root, &watched)?;
-        Ok(json!({ "config": config, "link": link }))
+        let observer_status: String = link
+            .observer_task_id
+            .as_deref()
+            .and_then(|obs_id| {
+                let conn = crate::server::agent_service::open_db(&root).ok()?;
+                conn.query_row(
+                    "SELECT status FROM agent_tasks WHERE id = ?1",
+                    [obs_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        Ok(json!({ "config": config, "link": link, "observer_status": observer_status }))
     })
     .await
     {

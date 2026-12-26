@@ -278,6 +278,26 @@ impl<'s, 'a> ContextEngine<'s, 'a> {
         Self { session }
     }
 
+    // Load the prior document without recording a new rewind snapshot (used by
+    // step-by-step external drivers within an already-started turn).
+    pub(super) async fn load_saved_window_only(&self) -> Result<Option<Window>> {
+        let s = self.session;
+        let task_copy = s.task.to_owned();
+        let root = s.state.workspace.root();
+        let saved_raw: Option<String> = db(root, move |conn| {
+            let main: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM agent_runtime_windows WHERE task_id=?1 AND scope='main'",
+                    [&task_copy],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(main)
+        })
+        .await?;
+        saved_raw.as_deref().map(decode_window_state).transpose()
+    }
+
     // Load the prior document and record the rewind snapshot before mutation.
     async fn load_window(&self) -> Result<Window> {
         let s = self.session;

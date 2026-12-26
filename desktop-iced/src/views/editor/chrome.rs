@@ -430,7 +430,10 @@ pub fn view_status_bar<'a>(
     let (lsp_dot, lsp_label) = match active_lsp_status {
         Some(LspServerStatus::Ready(bin)) => (brand, bin.clone()),
         Some(LspServerStatus::Starting(bin)) => (rgba(p.ochre), format!("启动中 {bin}")),
-        Some(LspServerStatus::Unavailable(bin)) => (ink3, format!("未装 {bin}")),
+        Some(LspServerStatus::Unavailable(bin)) => {
+            let short = bin.split('（').next().unwrap_or(bin).trim();
+            (ink3, format!("未装 {short}"))
+        }
         Some(LspServerStatus::Error(_)) => (rgba(p.coral), "LSP 异常".into()),
         _ => match active_kind {
             Some(k) => (ink3, k.display_name().to_owned()),
@@ -491,11 +494,9 @@ pub fn view_status_bar<'a>(
         Message::Editor(EditorMessage::ToggleBottomPanel(Some(EditorBottomTab::Terminal))),
     ));
     if !lsp_label.is_empty() {
-        let lsp_failed = matches!(
-            active_lsp_status,
-            Some(LspServerStatus::Error(_) | LspServerStatus::Unavailable(_))
-        );
-        let lsp_msg = if lsp_failed {
+        let lsp_error = matches!(active_lsp_status, Some(LspServerStatus::Error(_)));
+        let lsp_unavailable = matches!(active_lsp_status, Some(LspServerStatus::Unavailable(_)));
+        let lsp_msg = if lsp_error || lsp_unavailable {
             Message::Editor(EditorMessage::ToggleBottomPanel(Some(EditorBottomTab::Output)))
         } else {
             Message::Editor(EditorMessage::LspRestart)
@@ -509,7 +510,7 @@ pub fn view_status_bar<'a>(
                         .font(mono_font())
                         .wrapping(text::Wrapping::None)
                         .shaping(text::Shaping::Advanced)
-                        .color(if lsp_failed { rgba(p.coral) } else { ink2 }),
+                        .color(if lsp_error { rgba(p.coral) } else if lsp_unavailable { ink3 } else { ink2 }),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),

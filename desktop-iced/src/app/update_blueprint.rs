@@ -11,13 +11,21 @@ impl QuickAgentApp {
         match msg {
             Message::ObserverStateLoaded(Ok(obs)) => {
                 self.state.observer.loading = false;
+                if !obs.link.watched_task_id.is_empty()
+                    && self.state.active_task_id.as_deref()
+                        != Some(obs.link.watched_task_id.as_str())
+                {
+                    return Task::none();
+                }
+                if !self.state.settings_draft.saving && !self.state.settings_draft.observer_dirty {
+                    self.state.settings_draft.load_observer_config(&obs.config);
+                }
                 let obs_tid = obs.link.observer_task_id.clone();
-                if let Some(tid) = self.state.active_task_id.clone() {
-                    self.state
-                        .observer
-                        .enabled_sessions
-                        .entry(tid)
-                        .or_insert(obs.config.enabled && obs_tid.is_some());
+                if let Some(tid) = self.state.active_task_id.clone()
+                    && AppRuntime::observer_session_is_active(&obs)
+                    && !self.state.observer.enabled_sessions.contains_key(&tid)
+                {
+                    self.state.observer.enabled_sessions.insert(tid, true);
                 }
                 self.state.observer.state = Some(obs);
                 if let (Some(client), Some(otid)) = (self.state.client.clone(), obs_tid) {
@@ -1183,5 +1191,106 @@ impl QuickAgentApp {
             Message::ObserverStateLoaded,
         )
     }
+}
 
+#[cfg(test)]
+mod observer_ui_tests {
+    use super::*;
+    use iced::Size;
+
+    #[test]
+    fn observer_state_loaded_lights_toggle_on_active_goal_and_respects_manual_off() {
+        let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
+        app.state.hero_mode = false;
+        app.state.active_task_id = Some("task_main_1".into());
+        app.state.tasks.push(TaskItem {
+            task_id: "task_main_1".into(),
+            title: Some("Main Task".into()),
+            status: "completed".into(),
+            ..Default::default()
+        });
+
+        // Initial idle load must NOT poison `enabled_sessions` with `false`.
+        let mut idle_obs = ObserverStateResponse::default();
+        idle_obs.link.watched_task_id = "task_main_1".into();
+        let _ = app.update(Message::ObserverStateLoaded(Ok(idle_obs)));
+        assert!(!app.state.observer_enabled_for_active());
+        assert!(!app.state.observer.enabled_sessions.contains_key("task_main_1"));
+
+        // Later load with active goal automatically lights up the toggle.
+        let mut goal_obs = ObserverStateResponse::default();
+        goal_obs.link.watched_task_id = "task_main_1".into();
+        goal_obs.link.observer_task_id = Some("task_obs_1".into());
+        goal_obs.link.goal.enabled = true;
+        goal_obs.link.goal.status = "active".into();
+        goal_obs.observer_status = "running".into();
+        let _ = app.update(Message::ObserverStateLoaded(Ok(goal_obs)));
+        assert!(app.state.observer_enabled_for_active());
+        assert!(app.state.observer_is_running());
+
+        // Explicit user toggle OFF stays OFF even on subsequent state loads.
+        let _ = app.update(Message::ObserverToggleSessionEnabled);
+        assert!(!app.state.observer_enabled_for_active());
+        let mut later_obs = ObserverStateResponse::default();
+        later_obs.link.watched_task_id = "task_main_1".into();
+        later_obs.link.goal.enabled = true;
+        let _ = app.update(Message::ObserverStateLoaded(Ok(later_obs)));
+        assert!(!app.state.observer_enabled_for_active());
+    }
+
+    #[test]
+    fn settings_observer_model_controls_mark_draft_dirty_and_sync_config() {
+        let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
+        let cfg = ObserverConfig {
+            enabled: true,
+            auto_inspect: true,
+            auto_apply_blueprint: false,
+            provider: Some("deepseek-design".into()),
+            model: Some("deepseek-v4.1-flash-1214".into()),
+            reasoning_effort: Some("high".into()),
+            fast_mode: false,
+        };
+        let _ = app.update(Message::ObserverConfigLoaded(Ok(cfg)));
+        assert_eq!(app.state.settings_draft.observer_provider, "deepseek-design");
+        assert_eq!(
+            app.state.settings_draft.observer_model,
+            "deepseek-v4.1-flash-1214"
+        );
+        assert!(!app.state.settings_draft.dirty);
+
+        let _ = app.update(Message::SettingsSetSpecialModel(
+            SpecialModelRole::Observer,
+            "openai".into(),
+            "gpt-5".into(),
+        ));
+        assert!(app.state.settings_draft.dirty);
+        assert!(app.state.settings_draft.observer_dirty);
+        assert_eq!(app.state.settings_draft.observer_model, "gpt-5");
+        assert!(app.state.settings_draft.observer_effort.is_empty());
+
+        let _ = app.update(Message::SettingsSetObserverEffort("medium".into()));
+        let _ = app.update(Message::SettingsToggleObserverFastMode);
+        assert_eq!(app.state.settings_draft.observer_effort, "medium");
+        assert!(app.state.settings_draft.observer_fast_mode);
+    }
+
+    #[test]
+    fn settings_hermitcrab_teacher_controls_update_draft_and_close_picker_when_off() {
+        let mut app = QuickAgentApp::boot_headless(Size::new(1280.0, 800.0), 1.0);
+        app.state.settings_draft.hermitcrab_teacher_mode = "ask_when_uncertain".into();
+        let _ = app.update(Message::SettingsSetSpecialModel(
+            SpecialModelRole::HermitCrabTeacher,
+            "local-201".into(),
+            "qwen4-35b-a3b".into(),
+        ));
+        assert!(app.state.settings_draft.dirty);
+        assert_eq!(app.state.settings_draft.hermitcrab_teacher_provider, "local-201");
+        assert_eq!(app.state.settings_draft.hermitcrab_teacher_model, "qwen4-35b-a3b");
+
+        app.state.settings_draft.special_picker_open =
+            Some(SpecialPickerSlot::HermitCrabTeacherModel);
+        let _ = app.update(Message::SettingsSetHermitCrabTeacherMode("off".into()));
+        assert_eq!(app.state.settings_draft.hermitcrab_teacher_mode, "off");
+        assert!(app.state.settings_draft.special_picker_open.is_none());
+    }
 }

@@ -1044,6 +1044,8 @@ impl Default for ObserverGoalState {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ObserverLink {
+    #[serde(default)]
+    pub watched_task_id: String,
     pub observer_task_id: Option<String>,
     pub last_apply_notice: Option<String>,
     pub latest_suggestion: Option<ObserverSuggestion>,

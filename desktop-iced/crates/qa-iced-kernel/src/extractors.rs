@@ -1109,6 +1109,9 @@ pub struct FullSettingsData {
     pub blueprint_archivist_model: String,
     pub blueprint_archivist_effort: String,
     pub blueprint_archivist_mode: String,
+    pub hermitcrab_teacher_provider: String,
+    pub hermitcrab_teacher_model: String,
+    pub hermitcrab_teacher_mode: String,
     pub raw: Value,
 }
 
@@ -1392,6 +1395,22 @@ pub fn parse_full_settings(raw: Value) -> FullSettingsData {
             "off" => "off".to_owned(),
             _ => "existing_only".to_owned(),
         },
+        hermitcrab_teacher_provider: raw["hermitcrab_teacher"]["provider"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        hermitcrab_teacher_model: raw["hermitcrab_teacher"]["model"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        hermitcrab_teacher_mode: match raw["hermitcrab_teacher_mode"]
+            .as_str()
+            .unwrap_or("ask_when_uncertain")
+            .trim()
+        {
+            "off" => "off".to_owned(),
+            _ => "ask_when_uncertain".to_owned(),
+        },
         raw,
     }
 }
@@ -1640,6 +1659,8 @@ pub fn extract_context_usage(events: &[AgentEventItem]) -> Option<ContextUsageSu
 pub struct ObserverStateResponse {
     pub config: ObserverConfig,
     pub link: ObserverLink,
+    #[serde(default)]
+    pub observer_status: String,
 }
 
 #[cfg(test)]

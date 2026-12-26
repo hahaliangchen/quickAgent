@@ -240,6 +240,15 @@ impl QuickAgentApp {
                         batch.push(self.poll_main_chat(tid));
                     }
                 }
+                if self.state.can_observe_active_task()
+                    && !self.state.observer.loading
+                    && tick.is_multiple_of(4)
+                    && (self.state.is_active_running()
+                        || self.state.observer_is_running()
+                        || self.state.observer_enabled_for_active())
+                {
+                    batch.push(self.load_observer_state());
+                }
                 if self.state.observer_enabled_for_active()
                     && (self.state.observer_is_running()
                         || (self.state.right_open
@@ -1013,6 +1022,7 @@ impl QuickAgentApp {
                     ModalKind::Settings => {
                         let c1 = client.clone();
                         let c2 = client.clone();
+                        let c3 = client.clone();
                         let mut tasks = vec![
                             Task::perform(
                                 async move {
@@ -1033,6 +1043,16 @@ impl QuickAgentApp {
                                     .unwrap_or_else(|e| Err(format!("{e}")))
                                 },
                                 Message::ShellStatusLoaded,
+                            ),
+                            Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        c3.get_observer_config().map_err(|e| format!("{e:#}"))
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("{e}")))
+                                },
+                                Message::ObserverConfigLoaded,
                             ),
                             self.update(Message::Import(ImportMessage::LoadSources)),
                         ];

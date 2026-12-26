@@ -221,18 +221,7 @@ pub(super) async fn proxy_rust_tool(
         }
         "list_skills" => handle_list_skills(s, libs.contains_key("design")),
         "read_skill" => handle_read_skill(s, &args, libs.contains_key("design")),
-        "read_tool_contracts" => handle_read_tool_contracts_with_defs(libs, &args, || {
-            {
-                let mut definitions = crate::server::agent_service::local_tools(&s.state.workspace, s.state.tool_catalog.as_deref(), s.ban_execution);
-                if let Some(catalog) = &s.state.tool_catalog {
-                    let active = catalog.packages.catalog().as_array().into_iter().flatten()
-                        .filter(|p| p["enabled"] == true)
-                        .filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
-                    definitions.extend(catalog.packages.tools(&active));
-                }
-                definitions
-            }
-        }),
+        "read_tool_contracts" => read_tool_contracts_for_session(s, libs, &args),
         "read_program_guide" => (
             json!({
                 "guide": agent_program::CAPABILITIES,
@@ -463,6 +452,33 @@ fn handle_read_skill(s: &Session<'_>, args: &Value, design: bool) -> (Value, boo
         Some(Err(err)) => (json!({"error": format!("{err:#}")}), true),
         None => (json!({"error": format!("skill '{name}' not found")}), true),
     }
+}
+
+pub(super) fn read_tool_contracts_for_session(
+    s: &Session<'_>,
+    libs: &agent_program::libraries::Libraries,
+    args: &Value,
+) -> (Value, bool) {
+    handle_read_tool_contracts_with_defs(libs, args, || {
+        let mut definitions = crate::server::agent_service::local_tools(
+            &s.state.workspace,
+            s.state.tool_catalog.as_deref(),
+            s.ban_execution,
+        );
+        if let Some(catalog) = &s.state.tool_catalog {
+            let active = catalog
+                .packages
+                .catalog()
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["enabled"] == true)
+                .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                .collect();
+            definitions.extend(catalog.packages.tools(&active));
+        }
+        definitions
+    })
 }
 
 #[cfg(test)]

@@ -15,11 +15,58 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
+
+/// Build a spec-compliant JSON-RPC 2.0 response for server-initiated requests.
+/// Notably `workspace/configuration` MUST return an array matching `params.items.len()`.
+pub(crate) fn build_server_request_reply(msg: &Value) -> Value {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let result = if method == "workspace/configuration" {
+        let count = msg
+            .get("params")
+            .and_then(|p| p.get("items"))
+            .and_then(|i| i.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        Value::Array(vec![Value::Null; count])
+    } else {
+        Value::Null
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+/// Detect rustup proxy shim failure when `~/.cargo/bin/rust-analyzer(.exe)` exists
+/// but the `rust-analyzer` component is not installed in the active toolchain.
+pub(crate) fn is_rustup_missing_component_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("unknown binary") && lower.contains("rust-analyzer"))
+        || (lower.contains("rust-analyzer")
+            && (lower.contains("is not installed")
+                || lower.contains("not available in toolchain")
+                || lower.contains("rustup component add")))
+}
+
+fn append_stderr_tail(buf: &mut String, chunk: &str) {
+    buf.push_str(chunk);
+    if buf.len() > MAX_STDERR_CAPTURE_BYTES {
+        let mut cut = buf.len() - MAX_STDERR_CAPTURE_BYTES;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
 
 /// Pure Rust cross-platform PATH binary lookup (no `which` / `where` shell dependency).
 pub fn find_binary_in_path(name: &str) -> Option<PathBuf> {
@@ -63,6 +110,8 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     doc_versions: Arc<Mutex<HashMap<String, i32>>>,
     next_id: AtomicU64,
+    alive: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     _child: Arc<Mutex<Child>>,
 }
 
@@ -99,7 +148,7 @@ impl LspClient {
             .current_dir(&workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         {
@@ -118,10 +167,32 @@ impl LspClient {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("LSP stdout 不可用"))?;
+        let stderr = child.stderr.take();
+
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut err_pipe) = stderr {
+            let stderr_buf = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match err_pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let s = String::from_utf8_lossy(&chunk[..n]);
+                            let mut guard = stderr_buf.lock().await;
+                            append_stderr_tail(&mut guard, &s);
+                        }
+                    }
+                }
+            });
+        }
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let stdin_arc = Arc::new(Mutex::new(stdin));
+        let alive = Arc::new(AtomicBool::new(true));
+        let initialized = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
         // Background stdout reader loop
         let pending_reader = Arc::clone(&pending);
@@ -129,17 +200,18 @@ impl LspClient {
         let ws_for_reader = workspace.clone();
         let ws_str_reader = ws_str.clone();
         let event_tx_reader = event_tx.clone();
+        let alive_reader = Arc::clone(&alive);
+        let init_reader = Arc::clone(&initialized);
+        let shutdown_reader = Arc::clone(&shutting_down);
+        let stderr_reader = Arc::clone(&stderr_tail);
+        let bin_label_reader = bin_label.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
                 if let Some(id_val) = msg.get("id") {
                     if msg.get("method").is_some() {
-                        // Server -> client request (e.g., workspace/configuration): reply cleanly.
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": id_val,
-                            "result": Value::Null,
-                        });
+                        // Server -> client request (e.g., workspace/configuration): reply per LSP 3.17.
+                        let reply = build_server_request_reply(&msg);
                         let mut guard = stdin_reader.lock().await;
                         let _ = write_lsp_message(&mut *guard, &reply).await;
                         continue;
@@ -170,10 +242,25 @@ impl LspClient {
                     );
                 }
             }
+            alive_reader.store(false, Ordering::SeqCst);
             // Drain any remaining callers on EOF
             let mut guard = pending_reader.lock().await;
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(anyhow!("LSP 服务已断开")));
+            }
+            drop(guard);
+            if init_reader.load(Ordering::SeqCst) && !shutdown_reader.load(Ordering::SeqCst) {
+                let tail = stderr_reader.lock().await.trim().to_owned();
+                let detail = if tail.is_empty() {
+                    format!("`{bin_label_reader}` 进程已意外退出")
+                } else {
+                    format!("`{bin_label_reader}` 已退出：{tail}")
+                };
+                let _ = event_tx_reader.send(LspEvent::Status {
+                    workspace: ws_str_reader,
+                    kind,
+                    status: LspServerStatus::Error(detail),
+                });
             }
         });
 
@@ -185,6 +272,8 @@ impl LspClient {
             pending,
             doc_versions: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
+            alive,
+            shutting_down,
             _child: Arc::new(Mutex::new(child)),
         });
 
@@ -197,6 +286,10 @@ impl LspClient {
                 "name": workspace.file_name().and_then(|s| s.to_str()).unwrap_or("workspace"),
             }],
             "capabilities": {
+                "workspace": {
+                    "configuration": true,
+                    "workspaceFolders": true,
+                },
                 "textDocument": {
                     "synchronization": {
                         "didSave": true,
@@ -221,10 +314,30 @@ impl LspClient {
             },
         });
 
-        client
+        if let Err(err) = client
             .request("initialize", init_params, Duration::from_secs(20))
             .await
-            .with_context(|| format!("LSP `{bin_label}` initialize 握手失败"))?;
+        {
+            // Give stderr reader a brief moment to finish draining fast-exit diagnostics (e.g. rustup proxy).
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let tail = stderr_tail.lock().await.trim().to_owned();
+            if kind == LspServerKind::RustAnalyzer && is_rustup_missing_component_stderr(&tail) {
+                let msg = "rust-analyzer（未安装组件：请执行 rustup component add rust-analyzer）";
+                let _ = event_tx.send(LspEvent::Status {
+                    workspace: ws_str,
+                    kind,
+                    status: LspServerStatus::Unavailable(msg.to_owned()),
+                });
+                return Err(anyhow!("未安装组件：{msg}"));
+            }
+            if !tail.is_empty() {
+                return Err(err.context(format!(
+                    "LSP `{bin_label}` initialize 握手失败：{tail}"
+                )));
+            }
+            return Err(err.context(format!("LSP `{bin_label}` initialize 握手失败")));
+        }
+        initialized.store(true, Ordering::SeqCst);
         client.notify("initialized", json!({})).await?;
 
         let _ = event_tx.send(LspEvent::Status {
@@ -233,6 +346,10 @@ impl LspClient {
             status: LspServerStatus::Ready(bin_label),
         });
         Ok(client)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     pub fn kind(&self) -> LspServerKind {
@@ -448,6 +565,8 @@ impl LspClient {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
         let _ = self.request("shutdown", Value::Null, Duration::from_secs(2)).await;
         let _ = self.notify("exit", Value::Null).await;
     }
@@ -522,4 +641,56 @@ fn handle_publish_diagnostics(
         path: rel_path,
         items,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_request_reply_returns_array_for_workspace_configuration() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "workspace/configuration",
+            "params": {
+                "items": [{ "section": "rust-analyzer" }, { "section": "files" }]
+            }
+        });
+        let reply = build_server_request_reply(&req);
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(reply["result"], json!([null, null]));
+
+        let reg = json!({
+            "jsonrpc": "2.0",
+            "id": "reg-1",
+            "method": "client/registerCapability",
+            "params": { "registrations": [] }
+        });
+        let reg_reply = build_server_request_reply(&reg);
+        assert_eq!(reg_reply["id"], json!("reg-1"));
+        assert_eq!(reg_reply["result"], Value::Null);
+    }
+
+    #[test]
+    fn detects_rustup_missing_rust_analyzer_component_stderr() {
+        assert!(is_rustup_missing_component_stderr(
+            "error: Unknown binary 'rust-analyzer.exe' in official toolchain 'stable-x86_64-pc-windows-msvc'."
+        ));
+        assert!(is_rustup_missing_component_stderr(
+            "error: component 'rust-analyzer' is not installed for toolchain 'stable'"
+        ));
+        assert!(!is_rustup_missing_component_stderr(
+            "thread 'main' panicked at cargo metadata failed"
+        ));
+    }
+
+    #[test]
+    fn stderr_tail_truncates_utf8_cleanly() {
+        let mut buf = String::new();
+        let chunk = "错误日志-".repeat(600);
+        append_stderr_tail(&mut buf, &chunk);
+        assert!(buf.len() <= MAX_STDERR_CAPTURE_BYTES);
+        assert!(buf.ends_with("错误日志-"));
+    }
 }
