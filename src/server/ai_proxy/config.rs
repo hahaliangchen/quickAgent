@@ -225,6 +225,7 @@ pub(crate) fn agent_api(api_type: &str) -> bool {
 }
 
 pub(crate) const DEFAULT_BLUEPRINT_ARCHIVIST_MODE: &str = "existing_only";
+pub(crate) const DEFAULT_HERMITCRAB_TEACHER_MODE: &str = "ask_when_uncertain";
 
 pub(crate) fn default_blueprint_archivist_mode() -> String {
     DEFAULT_BLUEPRINT_ARCHIVIST_MODE.to_owned()
@@ -251,6 +252,93 @@ pub(crate) fn normalize_blueprint_archivist_mode(raw: Option<&str>) -> anyhow::R
             "unsupported blueprint_archivist_mode `{other}` (expected existing_only, always, or off)"
         ),
     }
+}
+
+pub(crate) fn default_hermitcrab_teacher_mode() -> String {
+    DEFAULT_HERMITCRAB_TEACHER_MODE.to_owned()
+}
+
+pub(crate) fn effective_hermitcrab_teacher_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        _ => DEFAULT_HERMITCRAB_TEACHER_MODE,
+    }
+}
+
+pub(crate) fn normalize_hermitcrab_teacher_mode(raw: Option<&str>) -> anyhow::Result<String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(default_hermitcrab_teacher_mode());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "ask_when_uncertain" => Ok("ask_when_uncertain".to_owned()),
+        "off" => Ok("off".to_owned()),
+        other => anyhow::bail!(
+            "unsupported hermitcrab_teacher_mode `{other}` (expected ask_when_uncertain or off)"
+        ),
+    }
+}
+
+/// Resolved OpenAI-compatible Teacher LLM route for the HermitCrab memory engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HermitCrabTeacherRoute {
+    pub url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub mode: String,
+}
+
+static CURRENT_HERMITCRAB_TEACHER: std::sync::LazyLock<
+    std::sync::RwLock<Option<HermitCrabTeacherRoute>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+pub(crate) fn current_hermitcrab_teacher_route() -> Option<HermitCrabTeacherRoute> {
+    CURRENT_HERMITCRAB_TEACHER
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+pub(crate) fn resolve_hermitcrab_teacher_route(
+    config: &AiProxyConfig,
+) -> Option<HermitCrabTeacherRoute> {
+    let mode = effective_hermitcrab_teacher_mode(&config.hermitcrab_teacher_mode);
+    if mode == "off" {
+        return None;
+    }
+    let provider_id = config
+        .hermitcrab_teacher
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let model_id = config
+        .hermitcrab_teacher
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let provider = config.providers.get(provider_id)?;
+    let url = provider.url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let resolved_model = provider
+        .model_map
+        .get(model_id)
+        .map(String::as_str)
+        .unwrap_or(model_id)
+        .trim();
+    if resolved_model.is_empty() {
+        return None;
+    }
+    let api_key = (!provider.api_key.trim().is_empty()).then(|| provider.api_key.trim().to_owned());
+    Some(HermitCrabTeacherRoute {
+        url: url.to_owned(),
+        model: resolved_model.to_owned(),
+        api_key,
+        mode: mode.to_owned(),
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -284,6 +372,12 @@ pub(crate) struct AiProxyConfig {
     /// Trigger mode for background blueprint archiving: `"existing_only"` (default), `"always"`, or `"off"`.
     #[serde(default = "default_blueprint_archivist_mode")]
     pub(super) blueprint_archivist_mode: String,
+    /// Optional Teacher LLM for the HermitCrab memory engine (empty = pure local CPU mode).
+    #[serde(default)]
+    pub(super) hermitcrab_teacher: crate::model::model_settings::ModelSettings,
+    /// Trigger mode for HermitCrab teacher queries: `"ask_when_uncertain"` (default) or `"off"`.
+    #[serde(default = "default_hermitcrab_teacher_mode")]
+    pub(super) hermitcrab_teacher_mode: String,
     #[serde(default)]
     pub(super) plugin_models: HashMap<String, Vec<crate::model::model_catalog::ModelRef>>,
     #[serde(default)]
@@ -466,6 +560,9 @@ pub(crate) fn apply_agent_config(
     state.blueprint_archivist_settings = config.blueprint_archivist.clone();
     state.blueprint_archivist_mode =
         effective_blueprint_archivist_mode(&config.blueprint_archivist_mode).to_owned();
+    if let Ok(mut guard) = CURRENT_HERMITCRAB_TEACHER.write() {
+        *guard = resolve_hermitcrab_teacher_route(config);
+    }
     let main_name = config
         .orchestrator_provider
         .as_deref()
@@ -995,10 +1092,22 @@ pub(crate) fn load_config(config_path: &Path) -> anyhow::Result<AiProxyConfig> {
             .get("blueprint_archivist_mode")
             .and_then(Value::as_str),
     )?;
+    config.hermitcrab_teacher = serde_json::from_value(
+        generation
+            .get("hermitcrab_teacher")
+            .cloned()
+            .unwrap_or(json!({})),
+    )?;
+    config.hermitcrab_teacher_mode = normalize_hermitcrab_teacher_mode(
+        generation
+            .get("hermitcrab_teacher_mode")
+            .and_then(Value::as_str),
+    )?;
     config.visual_tool.normalize()?;
     config.image_generation.normalize()?;
     config.delegate_agent.normalize()?;
     config.blueprint_archivist.normalize()?;
+    config.hermitcrab_teacher.normalize()?;
     config.plugin_models = serde_json::from_value(
         generation
             .get("plugin_models")
@@ -1206,6 +1315,7 @@ pub(super) fn settings_view(config: &AiProxyConfig, revision: String) -> Value {
         "fast_mode": config.fast_mode,
                 "visual_tool":config.visual_tool,"image_generation":config.image_generation,"delegate_agent":config.delegate_agent,
         "blueprint_archivist":config.blueprint_archivist,"blueprint_archivist_mode":effective_blueprint_archivist_mode(&config.blueprint_archivist_mode),
+        "hermitcrab_teacher":config.hermitcrab_teacher,"hermitcrab_teacher_mode":effective_hermitcrab_teacher_mode(&config.hermitcrab_teacher_mode),
         "plugin_models":config.plugin_models,"plugin_generation":config.plugin_generation,
         "web_search_provider":config.web_search_provider,
         "model_presets": crate::model::model_presets::presets_view(),
@@ -1689,7 +1799,7 @@ pub(crate) fn scoped_catalog_view(config: &AiProxyConfig) -> Value {
     });
     json!({"version":1,"models":models,"defaults":{
         "agent":{"provider":config.orchestrator_provider,"model":config.orchestrator_model},
-        "visual_tool":config.visual_tool,"image_generation":config.image_generation,"delegate_agent":config.delegate_agent,"blueprint_archivist":config.blueprint_archivist,"blueprint_archivist_mode":effective_blueprint_archivist_mode(&config.blueprint_archivist_mode),"plugin_generation":config.plugin_generation,
+        "visual_tool":config.visual_tool,"image_generation":config.image_generation,"delegate_agent":config.delegate_agent,"blueprint_archivist":config.blueprint_archivist,"blueprint_archivist_mode":effective_blueprint_archivist_mode(&config.blueprint_archivist_mode),"hermitcrab_teacher":config.hermitcrab_teacher,"hermitcrab_teacher_mode":effective_hermitcrab_teacher_mode(&config.hermitcrab_teacher_mode),"plugin_generation":config.plugin_generation,
     }})
 }
 
@@ -1791,6 +1901,7 @@ pub(super) fn restrict_with_external(
         &mut scoped.visual_tool,
         &mut scoped.delegate_agent,
         &mut scoped.blueprint_archivist,
+        &mut scoped.hermitcrab_teacher,
     ] {
         if role.provider.is_some() || role.model.is_some() {
             let p = role

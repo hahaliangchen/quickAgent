@@ -514,7 +514,7 @@ pub(super) fn view_special_models_tab<'a>(app: &'a AppRuntime, p: Palette) -> El
         column![
             typo::title("专用模型与联网", TitleLevel::H2, p),
             typo::secondary(
-                "给子代理并发、蓝图归档与联网检索单独指定通道；不指定时默认复用当前对话的主模型。",
+                "给子代理并发、蓝图归档、观察者陪跑、寄居蟹记忆老师与联网检索单独指定通道；不指定时默认复用主模型或纯本地运行。",
                 p,
             ),
         ]
@@ -1263,6 +1263,187 @@ pub(super) fn view_special_models_tab<'a>(app: &'a AppRuntime, p: Palette) -> El
             Some(archivist_trigger_row),
             archivist_effort_row,
         ));
+
+    // Card 2.5 · Observer Model Selector (persisted globally to blueprint_observer_config)
+    let raw_obs_effort = app.settings_draft.observer_effort.trim();
+    let obs_effort_choices_opt = archivist_effort_choices(
+        app.full_settings.as_ref(),
+        providers,
+        &app.settings_draft.observer_provider,
+        &app.settings_draft.observer_model,
+        raw_obs_effort,
+    );
+    let obs_effort = match &obs_effort_choices_opt {
+        Some(list) if !raw_obs_effort.is_empty() && list.iter().any(|e| e == raw_obs_effort) => {
+            raw_obs_effort
+        }
+        _ => "",
+    };
+    let obs_has_custom_model = !app.settings_draft.observer_model.trim().is_empty();
+    let obs_pill_override = if obs_has_custom_model {
+        let prov_label = provider_display_label(providers, &app.settings_draft.observer_provider);
+        let eff_suffix = if obs_effort.is_empty() {
+            String::new()
+        } else {
+            format!(" · {obs_effort}")
+        };
+        let fast_suffix = if app.settings_draft.observer_fast_mode {
+            " · Fast"
+        } else {
+            ""
+        };
+        Some(status_badge(
+            format!(
+                "{prov_label} / {}{eff_suffix}{fast_suffix}",
+                app.settings_draft.observer_model
+            ),
+            brand,
+            brand_deep,
+            p.brand_soft,
+        ))
+    } else {
+        None
+    };
+    let obs_bottom_extra: Option<Element<'a, Message>> = if obs_has_custom_model {
+        let mut extra_row = row![].spacing(12).align_y(Alignment::Center);
+        if let Some(levels) = &obs_effort_choices_opt {
+            let mut effort_btns = row![make_seg_btn(
+                "默认",
+                obs_effort.is_empty(),
+                Some(Message::SettingsSetObserverEffort(String::new())),
+            )]
+            .spacing(3)
+            .align_y(Alignment::Center);
+            for level in levels {
+                effort_btns = effort_btns.push(make_seg_btn(
+                    effort_button_label(level),
+                    obs_effort == level.as_str(),
+                    Some(Message::SettingsSetObserverEffort(level.clone())),
+                ));
+            }
+            extra_row = extra_row
+                .push(
+                    text("思考强度")
+                        .size(11.5)
+                        .font(semibold_font())
+                        .wrapping(text::Wrapping::None)
+                        .shaping(text::Shaping::Advanced)
+                        .color(ink2),
+                )
+                .push(
+                    container(effort_btns)
+                        .padding(3)
+                        .style(move |_| flat_surface(p.bg_tint_hover, 10.5.into())),
+                );
+        }
+        extra_row = extra_row.push(
+            container(make_seg_btn(
+                "Fast 模式",
+                app.settings_draft.observer_fast_mode,
+                Some(Message::SettingsToggleObserverFastMode),
+            ))
+            .padding(3)
+            .style(move |_| flat_surface(p.bg_tint_hover, 10.5.into())),
+        );
+        Some(extra_row.into())
+    } else {
+        None
+    };
+
+    scol = scol.push(render_role_card(
+        "观察者模型",
+        "后台观察者（Observer）审阅每轮成果、发现盲区与自动驱动下一步目标时调用；全局生效于所有新会话",
+        "提示：与右侧观察者面板的模型选择双向同步；推荐指定高性价比强推理模型（如 DeepSeek），在主模型专注编码时持续把关验收。",
+        SpecialModelRole::Observer,
+        SpecialPickerSlot::ObserverProvider,
+        SpecialPickerSlot::ObserverModel,
+        &app.settings_draft.observer_provider,
+        &app.settings_draft.observer_model,
+        "跟随主会话（默认）",
+        "跟随主会话".into(),
+        obs_pill_override,
+        true,
+        None,
+        obs_bottom_extra,
+    ));
+
+    // Card 2.75 · HermitCrab Memory Engine & Teacher Model
+    let hc_mode = match app.settings_draft.hermitcrab_teacher_mode.trim() {
+        "off" => "off",
+        _ => "ask_when_uncertain",
+    };
+    let hc_teacher_enabled = hc_mode != "off";
+    let hc_trigger_row: Element<'a, Message> = row![
+        text("提问策略")
+            .size(11.5)
+            .font(semibold_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(ink2),
+        container(
+            row![
+                make_seg_btn(
+                    "自知不懂时提问（推荐）",
+                    hc_mode == "ask_when_uncertain",
+                    Some(Message::SettingsSetHermitCrabTeacherMode(
+                        "ask_when_uncertain".into()
+                    )),
+                ),
+                make_seg_btn(
+                    "已关闭（纯本地）",
+                    hc_mode == "off",
+                    Some(Message::SettingsSetHermitCrabTeacherMode("off".into())),
+                ),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding(3)
+        .style(move |_| flat_surface(p.bg_tint_hover, 10.5.into())),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into();
+
+    let hc_pill_override = if !hc_teacher_enabled {
+        Some(status_badge("已关闭 · 纯本地".into(), ink4, ink3, p.bg_paper))
+    } else if !app.settings_draft.hermitcrab_teacher_model.trim().is_empty() {
+        let prov_label =
+            provider_display_label(providers, &app.settings_draft.hermitcrab_teacher_provider);
+        Some(status_badge(
+            format!(
+                "{prov_label} / {} · 按需提问",
+                app.settings_draft.hermitcrab_teacher_model
+            ),
+            brand,
+            brand_deep,
+            p.brand_soft,
+        ))
+    } else {
+        Some(status_badge(
+            "纯本地运行（未指定老师）".into(),
+            ink4,
+            ink3,
+            p.bg_paper,
+        ))
+    };
+
+    scol = scol.push(render_role_card(
+        "寄居蟹记忆引擎 · 老师模型",
+        "本地纯 CPU 寄居蟹记忆引擎平时独立检索（0 LLM 调用）；仅在遇到生词盲区、低置信度或未解四方 V-冲突时异步向老师请教并本地自验落盘",
+        "提示：推荐指定内网本地大模型（如 201 的 qwen4-35b-a3b，零数据外发、零费用）或 DeepSeek；保存后自动下发给寄居蟹引擎生效。",
+        SpecialModelRole::HermitCrabTeacher,
+        SpecialPickerSlot::HermitCrabTeacherProvider,
+        SpecialPickerSlot::HermitCrabTeacherModel,
+        &app.settings_draft.hermitcrab_teacher_provider,
+        &app.settings_draft.hermitcrab_teacher_model,
+        "仅本地运行（不请老师）",
+        "纯本地运行".into(),
+        hc_pill_override,
+        hc_teacher_enabled,
+        Some(hc_trigger_row),
+        None,
+    ));
 
     // Card 3 · Real Web Search Credential Selector (official DeepSeek providers only)
     let cur_ws = app.settings_draft.web_search_provider.trim();

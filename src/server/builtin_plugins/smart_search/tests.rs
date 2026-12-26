@@ -1,112 +1,50 @@
 use super::*;
+use crate::server::plugin_protocol::ToolPermission;
 use serde_json::json;
 
 #[test]
-fn smart_search_package_registers_all_five_tools_in_read_only_mode() {
-    let pkg = package().expect("smart_search builtin package loads");
+fn smart_search_package_registers_all_tools_in_read_only_mode() {
+    let pkg = package().expect("smart_search built-in package loads");
     assert_eq!(pkg.manifest.id, "smart-search");
-    assert_eq!(pkg.manifest.library.as_deref(), Some("smart_search"));
-    assert_eq!(pkg.manifest.tools.len(), 6);
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__locate"));
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__feedback"));
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__learn"));
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__train_from_blueprint"));
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__index"));
-    assert!(pkg.manifest.tools.iter().any(|t| t == "smart_search__status"));
+    let native = pkg.native.as_ref().expect("native contributions exist");
+    for expected in [
+        "smart_search__recall",
+        "smart_search__ingest",
+        "smart_search__check_conflict",
+        "smart_search__invalidate",
+        "smart_search__locate",
+        "smart_search__feedback",
+        "smart_search__learn",
+        "smart_search__train_from_blueprint",
+        "smart_search__index",
+        "smart_search__status",
+    ] {
+        let tool = native
+            .tools
+            .get(expected)
+            .unwrap_or_else(|| panic!("missing tool {expected}"));
+        assert!(matches!(tool.permission, ToolPermission::ReadOnly));
+    }
 }
 
 #[test]
 fn path_normalization_strips_windows_verbatim_and_backslashes() {
     assert_eq!(
-        normalize_rel_posix(r".\desktop-iced\src\views\chat\composer_popups.rs"),
-        "desktop-iced/src/views/chat/composer_popups.rs"
+        normalize_rel_posix(r".\desktop-iced\src\views\ui.rs"),
+        "desktop-iced/src/views/ui.rs"
     );
-    let stripped = crate::tools::file_edit::strip_verbatim_prefix(Path::new(r"\\?\D:\enterpriseProject\codex-workspace-mcp"));
-    assert!(!stripped.to_string_lossy().starts_with(r"\\?\"));
-}
-
-#[test]
-fn endpoint_routing_maps_all_methods_cleanly() {
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765/", "locate").unwrap(), "http://127.0.0.1:8765/api/code_blueprint");
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765", "feedback").unwrap(), "http://127.0.0.1:8765/api/code_feedback");
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765", "learn").unwrap(), "http://127.0.0.1:8765/api/smart_search/learn");
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765", "train_from_blueprint").unwrap(), "http://127.0.0.1:8765/api/smart_search/train_from_blueprint");
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765", "index").unwrap(), "http://127.0.0.1:8765/api/code_index_repo");
-    assert_eq!(endpoint_for_method("http://127.0.0.1:8765", "status").unwrap(), "http://127.0.0.1:8765/api/smart_search/status");
-    assert!(endpoint_for_method("http://127.0.0.1:8765", "bad_method").is_err());
-}
-
-#[test]
-fn bundled_engine_and_seed_discovery_works_cross_platform() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let bin_dir = tmp.path().join("engines").join("smart_search").join("bin");
-    let brain_dir = tmp.path().join("engines").join("smart_search").join("brain");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&brain_dir).unwrap();
-    let fake_bin = bin_dir.join(engine_binary_name());
-    std::fs::write(&fake_bin, b"stub").unwrap();
-
-    let cfg = SmartSearchConfig {
-        engine_bin: Some(fake_bin.to_string_lossy().into_owned()),
-        ..Default::default()
-    };
-    let found_bin = find_bundled_engine_bin(&cfg, tmp.path()).expect("finds configured engine bin");
-    assert!(!found_bin.to_string_lossy().starts_with(r"\\?\"));
-    let found_seed = find_seed_brain_dir(&cfg, tmp.path(), &found_bin).expect("finds sibling brain seed dir");
-    assert_eq!(found_seed.file_name().and_then(|s| s.to_str()), Some("brain"));
-
-    let user_brain = default_user_brain_dir();
-    assert!(!user_brain.to_string_lossy().starts_with(r"\\?\"));
-    assert!(user_brain.to_string_lossy().contains("smart_search_brain"));
-}
-
-#[test]
-fn dev_repo_and_venv_python_discovery_works_cross_platform() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let workspace_dir = tmp.path().join("codex-workspace-mcp");
-    let sibling_repo = tmp.path().join("hermitCrab");
-    let examples_dir = sibling_repo.join("examples");
-    #[cfg(windows)]
-    let venv_python = sibling_repo.join(".venv").join("Scripts").join("python.exe");
-    #[cfg(not(windows))]
-    let venv_python = sibling_repo.join(".venv").join("bin").join("python3");
-
-    std::fs::create_dir_all(&workspace_dir).unwrap();
-    std::fs::create_dir_all(&examples_dir).unwrap();
-    std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
-
-    let standalone = examples_dir.join(STANDALONE_ENTRY_SCRIPT);
-    let legacy = examples_dir.join(LEGACY_CLI_SCRIPT);
-    std::fs::write(&legacy, b"# legacy").unwrap();
-    std::fs::write(&standalone, b"# standalone").unwrap();
-    std::fs::write(&venv_python, b"stub").unwrap();
-
-    let cfg = SmartSearchConfig::default();
-    let script = find_dev_engine_script(&cfg, &workspace_dir).expect("discovers sibling hermitCrab engine");
-    assert_eq!(script, crate::tools::file_edit::strip_verbatim_prefix(&standalone));
-    assert!(is_standalone_engine_script(&script));
-
-    let py = resolve_python_for_script(&cfg, &workspace_dir, &script);
-    assert_eq!(py, crate::tools::file_edit::strip_verbatim_prefix(&venv_python));
-
-    // Explicit relative cli_script and repo_dir resolve cleanly against workspace_root.
-    let rel_cfg = SmartSearchConfig {
-        cli_script: Some("../hermitCrab/examples/code_blueprint_cli.py".to_owned()),
-        python: Some("python3".to_owned()),
-        ..Default::default()
-    };
-    let rel_script = find_dev_engine_script(&rel_cfg, &workspace_dir).expect("resolves relative cli_script");
-    assert!(!is_standalone_engine_script(&rel_script));
-    assert_eq!(resolve_python_for_script(&rel_cfg, &workspace_dir, &rel_script), PathBuf::from("python3"));
-}
-
-#[test]
-fn loopback_endpoint_detection_handles_v4_v6_and_remote_hosts() {
-    assert!(is_loopback_endpoint("http://127.0.0.1:8765"));
-    assert!(is_loopback_endpoint("http://LOCALHOST:18765/"));
-    assert!(is_loopback_endpoint("http://[::1]:8765"));
-    assert!(!is_loopback_endpoint("http://10.0.0.8:8765"));
-    assert!(!is_loopback_endpoint("https://search.example.com"));
+    assert_eq!(
+        normalize_rel_posix("src/server/builtin_plugins/smart_search/mod.rs"),
+        "src/server/builtin_plugins/smart_search/mod.rs"
+    );
+    assert_eq!(
+        teacher_chat_endpoint("http://10.10.10.201:12891/v1/"),
+        "http://10.10.10.201:12891/v1/chat/completions"
+    );
+    assert_eq!(
+        teacher_chat_endpoint("https://api.deepseek.com/v1/chat/completions"),
+        "https://api.deepseek.com/v1/chat/completions"
+    );
 }
 
 #[tokio::test]
@@ -114,7 +52,9 @@ async fn smart_search_plugin_mounts_cleanly_into_tool_catalog() {
     use crate::server::plugin_runtime::{Plugin, PluginContext, PluginRuntime, ROOT};
     struct Services(Arc<crate::server::builtin_plugins::ToolCatalog>);
     impl Plugin for Services {
-        fn id(&self) -> &str { "smart-search-test-services" }
+        fn id(&self) -> &str {
+            "smart-search-test-services"
+        }
         fn start(&self, ctx: &PluginContext<'_>) -> Result<()> {
             ctx.provide("tools", self.0.clone())?;
             ctx.provide("skill-packages", self.0.packages.clone())
@@ -124,103 +64,162 @@ async fn smart_search_plugin_mounts_cleanly_into_tool_catalog() {
     let catalog = Arc::new(crate::server::builtin_plugins::ToolCatalog::default());
     let parent = runtime.mount(ROOT, Services(catalog.clone())).unwrap();
     runtime
-        .mount(parent, crate::server::skill_packages::PackagePlugin(package().unwrap()))
+        .mount(
+            parent,
+            crate::server::skill_packages::PackagePlugin(package().unwrap()),
+        )
         .unwrap();
     let definitions = catalog.packages.tools(&catalog.packages.enabled());
-    let libraries = crate::runtime::agent_program::libraries::catalog(&definitions, &catalog.packages.catalog());
-    assert_eq!(libraries["smart_search"]["locate"], "smart_search__locate");
-    assert_eq!(libraries["smart_search"]["feedback"], "smart_search__feedback");
-    assert_eq!(libraries["smart_search"]["learn"], "smart_search__learn");
-    assert_eq!(libraries["smart_search"]["train_from_blueprint"], "smart_search__train_from_blueprint");
-    assert_eq!(libraries["smart_search"].len(), 6);
+    let libraries = crate::runtime::agent_program::libraries::catalog(
+        &definitions,
+        &catalog.packages.catalog(),
+    );
+    assert_eq!(libraries["smart_search"]["recall"], "smart_search__recall");
+    assert_eq!(
+        libraries["smart_search"]["check_conflict"],
+        "smart_search__check_conflict"
+    );
+    assert_eq!(libraries["smart_search"]["status"], "smart_search__status");
     assert!(catalog.packages.allows(
-        "smart_search__locate",
+        "smart_search__recall",
         crate::server::agent_service::PermissionMode::ReadOnly,
         false
     ));
-    assert!(catalog.packages.allows(
-        "smart_search__feedback",
-        crate::server::agent_service::PermissionMode::ReadOnly,
-        false
-    ));
-    let _ = json!({"ok": true});
 }
 
 #[tokio::test]
-#[ignore = "requires local sibling hermitCrab/bert-simple checkout with numpy & jieba"]
-async fn live_end_to_end_managed_python_daemon_status_index_and_locate() {
+async fn inprocess_hermitcrab_engine_recall_conflict_invalidate_and_sync_e2e() {
     let ws_root = crate::resources::root();
     let cfg_dir = tempfile::tempdir().expect("temp brain dir");
     let cfg = SmartSearchConfig {
         brain_dir: Some(cfg_dir.path().to_string_lossy().into_owned()),
-        ..Default::default()
     };
 
-    let (status_res, transport_1) = dispatch_to_engine(
-        &cfg,
-        &ws_root,
-        "status",
-        &json!({ "workspace_root": crate::tools::file_edit::display_path(&ws_root) }),
-    )
-    .await
-    .expect("smart_search status succeeds");
-    assert_eq!(transport_1, "python-daemon");
-    assert_eq!(status_res["engine"], "smart-search-standalone");
+    let ws_display = crate::tools::file_edit::display_path(&ws_root);
+    let (st, tr0) = dispatch_to_engine(&cfg, &ws_root, "status", &json!({ "workspace_root": ws_display }))
+        .await
+        .expect("in-process hermitcrab status succeeds");
+    assert_eq!(tr0, "in-process");
+    assert_eq!(st["engine"], "hermitcrab-rust-inprocess");
+    assert!(st["teacher"].is_object(), "expected teacher status block: {st}");
 
-    // Index a small real Rust subtree (src/server/builtin_plugins/smart_search) to keep the live test fast.
-    let sub_root = ws_root.join("src/server/builtin_plugins/smart_search");
-    let sub_display = crate::tools::file_edit::display_path(&sub_root);
-    let (index_res, transport_2) = dispatch_to_engine(
+    // Ingest contrasting polarity rules directly in-process (0 subprocesses!)
+    let _ = dispatch_to_engine(
         &cfg,
         &ws_root,
-        "index",
-        &json!({ "workspace_root": sub_display, "repo_id": "smart-search-selfcheck" }),
-    )
-    .await
-    .expect("smart_search index succeeds");
-    assert_eq!(transport_2, "python-daemon");
-    assert_eq!(index_res["ok"], true);
-    assert!(index_res["total_chunks"].as_u64().unwrap_or(0) > 0);
-
-    let (locate_res, transport_3) = dispatch_to_engine(
-        &cfg,
-        &ws_root,
-        "locate",
+        "ingest",
         &json!({
-            "query": "ensure_managed_daemon python fallback loopback",
-            "workspace_root": sub_display,
-            "repo_id": "smart-search-selfcheck",
-            "top_k": 3
+            "workspace_root": ws_display,
+            "record_id": "rule:no_frontend_edit",
+            "scope": "project",
+            "source_kind": "decision",
+            "source_ref": "AGENTS.md#desktop-iced",
+            "title": "禁止擅自修改 frontend",
+            "content": "默认桌面端在 desktop-iced 开发，禁止擅自修改 frontend 目录。",
+            "anchors": ["frontend/"],
+            "tags": ["frontend", "desktop-iced", "禁止"],
+            "trajectories": [{ "input": "frontend", "op_clause": ["禁止", "修改"], "outcome": "规范通过" }]
         }),
     )
     .await
-    .expect("smart_search locate succeeds");
-    assert_eq!(transport_3, "python-daemon");
-    assert_eq!(locate_res["ok"], true);
-    let results = locate_res["results"].as_array().expect("results array");
-    assert!(!results.is_empty(), "locate should return at least one result: {locate_res}");
+    .expect("ingest rule 1");
+
+    let _ = dispatch_to_engine(
+        &cfg,
+        &ws_root,
+        "ingest",
+        &json!({
+            "workspace_root": ws_display,
+            "record_id": "incident:edited_frontend",
+            "scope": "project",
+            "source_kind": "incident",
+            "source_ref": "task_99#turn:2",
+            "title": "误改 frontend 导致返工",
+            "content": "允许直接修改 frontend 导致桌面端未生效返工。",
+            "anchors": ["frontend/"],
+            "tags": ["frontend", "允许"],
+            "trajectories": [{ "input": "frontend", "op_clause": ["允许", "修改"], "outcome": "桌面返工" }]
+        }),
+    )
+    .await
+    .expect("ingest rule 2");
+
+    // Recall separates aligned vs opposite-polarity hits cleanly
+    let (rec, tr1) = dispatch_to_engine(
+        &cfg,
+        &ws_root,
+        "recall",
+        &json!({ "workspace_root": ws_display, "query": "frontend 禁止 修改", "top_k": 5 }),
+    )
+    .await
+    .expect("recall succeeds");
+    assert_eq!(tr1, "in-process");
+    assert_eq!(rec["hits"][0]["record_id"], "rule:no_frontend_edit");
     assert!(
-        results.iter().any(|item| item["file_path"].as_str() == Some("mod.rs")),
-        "expected mod.rs in top results: {locate_res}"
+        rec["opposite_polarity_hits"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|h| h["record_id"] == "incident:edited_frontend")),
+        "expected opposite-polarity record separated cleanly: {rec}"
     );
 
-    let (fb_res, transport_4) = dispatch_to_engine(
+    // Check conflict catches proposing `允许 修改 frontend`
+    let (conf, _) = dispatch_to_engine(
         &cfg,
         &ws_root,
-        "feedback",
+        "check_conflict",
         &json!({
-            "query": "ensure_managed_daemon python fallback loopback",
-            "workspace_root": sub_display,
-            "repo_id": "smart-search-selfcheck",
-            "hit_file": "mod.rs",
-            "hit_symbol": "ensure_managed_daemon",
-            "lesson": "managed python daemon spawns smart_search_engine_entry.py"
+            "workspace_root": ws_display,
+            "title": "提案：允许修改 frontend",
+            "content": "尝试允许修改 frontend 目录",
+            "anchors": ["frontend/"],
+            "trajectories": [{ "input": "frontend", "op_clause": ["允许", "修改"], "outcome": "桌面返工" }]
         }),
     )
     .await
-    .expect("smart_search feedback succeeds");
-    assert_eq!(transport_4, "python-daemon");
-    assert_eq!(fb_res["ok"], true);
+    .expect("check_conflict succeeds");
+    assert_eq!(conf["has_conflict"], true, "expected conflict flagged: {conf}");
 
-    shutdown_managed_daemon();
+    // Invalidate incident record
+    let (inv, _) = dispatch_to_engine(
+        &cfg,
+        &ws_root,
+        "invalidate",
+        &json!({
+            "workspace_root": ws_display,
+            "record_id": "incident:edited_frontend",
+            "superseded_by": "rule:no_frontend_edit"
+        }),
+    )
+    .await
+    .expect("invalidate succeeds");
+    assert_eq!(inv["invalidated_count"], 1);
+
+    // Real workspace bottom-layer Code Vector Base recall (returns exact file:start-end line numbers
+    // directly from codex_state.db even for files not covered by Blueprint!)
+    if ws_root.join(".codex-workspace-mcp/codex_state.db").is_file() {
+        let (code_rec, _) = dispatch_to_engine(
+            &cfg,
+            &ws_root,
+            "locate",
+            &json!({
+                "workspace_root": ws_display,
+                "query": "AssetLibrary save library.json",
+                "top_k": 5
+            }),
+        )
+        .await
+        .expect("locate code symbol succeeds");
+        let code_hits = code_rec["code_hits"].as_array().expect("code_hits array");
+        assert!(
+            code_hits.iter().any(|h| {
+                h["file_path"] == "crates/qa-3d-core/src/assets.rs"
+                    && h["symbol"] == "AssetLibrary::save"
+                    && h["start_line"].as_u64().unwrap_or(0) > 0
+                    && h["end_line"].as_u64().unwrap_or(0) >= h["start_line"].as_u64().unwrap_or(0)
+            }),
+            "expected AssetLibrary::save with exact line numbers in code_hits: {code_hits:?}"
+        );
+    }
+
+    shutdown_inprocess_pool();
 }

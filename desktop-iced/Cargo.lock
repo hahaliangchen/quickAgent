@@ -1182,6 +1182,7 @@ dependencies = [
  "qa-3d-core",
  "qa-agent-vm",
  "qa-code-index",
+ "qa-hermitcrab",
  "qa-plugin-medical",
  "qa-plugin-nes",
  "qa-plugin-ssh",
@@ -1904,6 +1905,15 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "draco-core"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6edb8d106f96b3fa749b43a07773a49c0bda93c364754caa54f85bf6f804c508"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "dsp"
@@ -6120,6 +6130,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "draco-core",
  "glam",
  "half",
  "image",
@@ -6201,6 +6212,16 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "qa-hermitcrab"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

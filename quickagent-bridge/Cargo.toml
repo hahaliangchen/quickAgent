@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = []
 internal-daily-report = ["codex-workspace-mcp/internal-daily-report"]
+experimental-smart-search = ["codex-workspace-mcp/experimental-smart-search"]
 
 [dependencies]
 anyhow = "1"

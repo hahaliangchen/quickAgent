@@ -225,6 +225,10 @@ pub(super) struct SettingsEdit {
     #[serde(default)]
     blueprint_archivist_mode: Option<String>,
     #[serde(default)]
+    hermitcrab_teacher: Option<crate::model::model_settings::ModelSettings>,
+    #[serde(default)]
+    hermitcrab_teacher_mode: Option<String>,
+    #[serde(default)]
     plugin_models: Option<HashMap<String, Vec<crate::model::model_catalog::ModelRef>>>,
     #[serde(default)]
     plugin_generation: Option<HashMap<String, crate::model::model_settings::PluginGeneration>>,
@@ -702,6 +706,11 @@ pub(super) fn save_settings(
             request.blueprint_archivist,
             &mut config.blueprint_archivist,
         ),
+        (
+            "hermitcrab_teacher",
+            request.hermitcrab_teacher,
+            &mut config.hermitcrab_teacher,
+        ),
     ] {
         if let Some(mut edit) = edit {
             edit.normalize()?;
@@ -1021,6 +1030,14 @@ pub(super) fn save_settings(
             super::config::effective_blueprint_archivist_mode(&config.blueprint_archivist_mode)
                 .to_owned();
     }
+    if let Some(mode) = request.hermitcrab_teacher_mode.as_deref() {
+        config.hermitcrab_teacher_mode =
+            super::config::normalize_hermitcrab_teacher_mode(Some(mode))?;
+    } else {
+        config.hermitcrab_teacher_mode =
+            super::config::effective_hermitcrab_teacher_mode(&config.hermitcrab_teacher_mode)
+                .to_owned();
+    }
     let persisted_provider_compat: HashMap<_, _> = config
         .providers
         .iter()
@@ -1048,6 +1065,7 @@ pub(super) fn save_settings(
         "model_capabilities": persisted_capabilities,
                 "visual_tool":config.visual_tool,"image_generation":config.image_generation,"delegate_agent":config.delegate_agent,
         "blueprint_archivist":config.blueprint_archivist,"blueprint_archivist_mode":config.blueprint_archivist_mode,
+        "hermitcrab_teacher":config.hermitcrab_teacher,"hermitcrab_teacher_mode":config.hermitcrab_teacher_mode,
         "plugin_models":config.plugin_models,"plugin_generation":config.plugin_generation,
     });
     generation_settings

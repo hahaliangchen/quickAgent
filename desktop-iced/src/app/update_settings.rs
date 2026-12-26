@@ -149,6 +149,16 @@ impl QuickAgentApp {
                 Task::none()
             }
             Message::FullSettingsLoaded(Err(_)) => Task::none(),
+            Message::ObserverConfigLoaded(Ok(cfg)) => {
+                if !self.state.settings_draft.saving && !self.state.settings_draft.observer_dirty {
+                    self.state.settings_draft.load_observer_config(&cfg);
+                }
+                if let Some(obs) = self.state.observer.state.as_mut() {
+                    obs.config = cfg;
+                }
+                Task::none()
+            }
+            Message::ObserverConfigLoaded(Err(_)) => Task::none(),
             Message::ShellStatusLoaded(Ok(sh)) => {
                 self.state.shell_setup.busy = false;
                 if !sh.available && !sh.error.is_empty() {
@@ -1026,9 +1036,52 @@ impl QuickAgentApp {
                             self.state.settings_draft.blueprint_archivist_effort.clear();
                         }
                     }
+                    SpecialModelRole::Observer => {
+                        let changed = self.state.settings_draft.observer_provider != prov
+                            || self.state.settings_draft.observer_model != model;
+                        self.state.settings_draft.observer_provider = prov;
+                        self.state.settings_draft.observer_model = model;
+                        if changed {
+                            self.state.settings_draft.observer_effort.clear();
+                        }
+                        self.state.settings_draft.observer_dirty = true;
+                    }
+                    SpecialModelRole::HermitCrabTeacher => {
+                        self.state.settings_draft.hermitcrab_teacher_provider = prov;
+                        self.state.settings_draft.hermitcrab_teacher_model = model;
+                    }
                 }
                 self.state.settings_draft.special_picker_open = None;
                 self.state.settings_draft.special_picker_filter.clear();
+                self.state.settings_draft.dirty = true;
+                Task::none()
+            }
+            Message::SettingsSetHermitCrabTeacherMode(mode) => {
+                self.state.settings_draft.hermitcrab_teacher_mode = mode;
+                if self.state.settings_draft.hermitcrab_teacher_mode == "off"
+                    && matches!(
+                        self.state.settings_draft.special_picker_open,
+                        Some(
+                            SpecialPickerSlot::HermitCrabTeacherProvider
+                                | SpecialPickerSlot::HermitCrabTeacherModel
+                        )
+                    )
+                {
+                    self.state.settings_draft.special_picker_open = None;
+                }
+                self.state.settings_draft.dirty = true;
+                Task::none()
+            }
+            Message::SettingsSetObserverEffort(effort) => {
+                self.state.settings_draft.observer_effort = effort;
+                self.state.settings_draft.observer_dirty = true;
+                self.state.settings_draft.dirty = true;
+                Task::none()
+            }
+            Message::SettingsToggleObserverFastMode => {
+                self.state.settings_draft.observer_fast_mode =
+                    !self.state.settings_draft.observer_fast_mode;
+                self.state.settings_draft.observer_dirty = true;
                 self.state.settings_draft.dirty = true;
                 Task::none()
             }
@@ -1301,14 +1354,71 @@ impl QuickAgentApp {
                         _ => "existing_only",
                     };
                     root.insert("blueprint_archivist_mode".into(), json!(archivist_mode));
+                    let (hc_p, hc_m) = sanitize_special_model_ref(
+                        &draft.hermitcrab_teacher_provider,
+                        &draft.hermitcrab_teacher_model,
+                        &active_orch_provider,
+                        &active_orch_model,
+                        &draft.providers,
+                    );
+                    let existing_hc = fs.raw.get("hermitcrab_teacher");
+                    root.insert(
+                        "hermitcrab_teacher".into(),
+                        merge_special_model_settings(existing_hc, &hc_p, &hc_m),
+                    );
+                    let hc_mode = match draft.hermitcrab_teacher_mode.trim() {
+                        "off" => "off",
+                        _ => "ask_when_uncertain",
+                    };
+                    root.insert("hermitcrab_teacher_mode".into(), json!(hc_mode));
                 }
+                let observer_patch = if self.state.settings_draft.observer_dirty {
+                    let draft = &self.state.settings_draft;
+                    let (obs_p, obs_m) = sanitize_special_model_ref(
+                        &draft.observer_provider,
+                        &draft.observer_model,
+                        &fs.orchestrator_provider,
+                        &fs.orchestrator_model,
+                        &draft.providers,
+                    );
+                    let eff_p = if obs_p.is_empty() {
+                        fs.orchestrator_provider.as_str()
+                    } else {
+                        obs_p.as_str()
+                    };
+                    let eff_m = if obs_m.is_empty() {
+                        fs.orchestrator_model.as_str()
+                    } else {
+                        obs_m.as_str()
+                    };
+                    let obs_eff = sanitize_model_effort(
+                        &draft.observer_effort,
+                        Some(&fs),
+                        eff_p,
+                        eff_m,
+                    );
+                    Some(json!({
+                        "provider": obs_p,
+                        "model": obs_m,
+                        "reasoning_effort": if obs_m.is_empty() { "" } else { obs_eff.as_str() },
+                        "fast_mode": draft.observer_fast_mode,
+                    }))
+                } else {
+                    None
+                };
                 self.state.settings_draft.saving = true;
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            client
+                            let saved = client
                                 .save_full_settings(&payload)
-                                .map_err(|e| format!("{e:#}"))
+                                .map_err(|e| format!("{e:#}"))?;
+                            if let Some(patch) = observer_patch {
+                                client
+                                    .patch_observer_config(patch)
+                                    .map_err(|e| format!("观察者模型保存失败: {e:#}"))?;
+                            }
+                            Ok(saved)
                         })
                         .await
                         .unwrap_or_else(|e| Err(format!("{e}")))
@@ -1323,7 +1433,20 @@ impl QuickAgentApp {
                         self.state.settings_draft.load_from(&fs);
                         self.state.settings_summary = Some(parse_settings_summary(&fs.raw));
                         self.state.full_settings = Some(fs);
-                        self.notify_toast("设置已保存生效", false)
+                        let mut tasks = vec![self.notify_toast("设置已保存生效", false)];
+                        if let Some(client) = self.state.client.clone() {
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        client.get_observer_config().map_err(|e| format!("{e:#}"))
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("{e}")))
+                                },
+                                Message::ObserverConfigLoaded,
+                            ));
+                        }
+                        Task::batch(tasks)
                     }
                     Err(e) => self.notify_toast(format!("保存设置失败: {e}"), true),
                 }

@@ -10,6 +10,7 @@ description = "QuickAgent desktop UI on iced 0.14 — Pure Paper · Veined Four-
 [features]
 default = []
 internal-daily-report = ["quickagent-bridge/internal-daily-report"]
+experimental-smart-search = ["quickagent-bridge/experimental-smart-search"]
 
 [workspace]
 members = [

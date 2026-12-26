@@ -1,56 +1,50 @@
-//! Native built-in plugin integrating our pure-CPU 3x6 Smart Code Search & Continual
-//! Dynamic Post-Training engine (`bert-simple` / `hermitCrab`) directly into QuickAgent.
+//! Native in-process built-in plugin embedding QuickAgent's pure-CPU HermitCrab
+//! Incremental Geometric Memory & Self-Asking Retrieval Engine (`qa-hermitcrab`).
 //!
-//! Multi-tier zero-friction transport (Linux / Windows / macOS):
-//!   1. Fast path: localhost HTTP to running daemon (default `http://127.0.0.1:8765`, ~20 ms).
-//!   2. Managed local daemon (auto-starts once, reaped on unmount & auto-exits via `--parent-pid`):
-//!      - Bundled standalone binary `engines/smart_search/bin/smart-search-engine[.exe]` (zero Python).
-//!      - Dev checkout `smart_search_engine_entry.py --serve` using repo `.venv` Python when present.
-//!   3. One-shot CLI fallback (`smart-search-engine --cli` or dev Python CLI).
+//! Architecture (Windows / Linux / macOS / Kylin ARM64):
+//!   - **Zero child processes, zero external `.exe`, zero Python, zero local TCP ports**:
+//!     runs directly in-process inside QuickAgent via `qa_hermitcrab::WorkspaceEnginePool`
+//!     backed by per-workspace SQLite WAL (`<brain_dir>/ws_<hash>.sqlite`).
+//!   - **Hot path (`< 1-2 ms`, 0 LLM tokens)**: `recall` / `check_conflict` / `ingest` /
+//!     `invalidate` run purely on CPU via `tokio::task::spawn_blocking`.
+//!   - **Self-asking Teacher loop (HTTP + HTTPS via QuickAgent `reqwest`)**:
+//!     whenever `recall` detects uncertainty (OOV blind spot, low sparse `ReLU²` score,
+//!     or ambiguous tie) and the user configured a Teacher LLM in `设置 → 专用模型`
+//!     (e.g. local `http://10.10.10.201:12891/v1` `qwen4-35b-a3b` or HTTPS DeepSeek),
+//!     the engine queues the question asynchronously, asks the Teacher without holding
+//!     the SQLite lock, and only commits lessons that pass strict original-blueprint
+//!     self-verification (with `0-bit` rollback on rejection).
 
 use crate::server::{
+    ai_proxy::HermitCrabTeacherRoute,
     builtin_plugins::ToolHandler,
     plugin_protocol::{NativeContributions, NativeTool, ToolPermission},
     skill_packages::Package,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use qa_hermitcrab::{
+    InvalidateRequest, MemoryRecordInput, RecallRequest, TrajectoryInput, WorkspaceEnginePool,
+    build_teacher_prompt_messages, norm_ws_key, parse_teacher_lesson_response,
+    sync_workspace_sources,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
 
-const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8765";
-const STANDALONE_ENTRY_SCRIPT: &str = "smart_search_engine_entry.py";
-const LEGACY_CLI_SCRIPT: &str = "code_blueprint_cli.py";
-const SIBLING_REPO_NAMES: &[&str] = &["hermitCrab", "bert-simple"];
-
-struct ManagedDaemon {
-    key: String,
-    endpoint: String,
-    transport: &'static str,
-    child: tokio::process::Child,
-}
-
-static MANAGED_DAEMON: OnceLock<tokio::sync::Mutex<Option<ManagedDaemon>>> = OnceLock::new();
-static HTTP_CLIENT_LOOPBACK_FAST: OnceLock<reqwest::Client> = OnceLock::new();
-static HTTP_CLIENT_EXTERNAL_FAST: OnceLock<reqwest::Client> = OnceLock::new();
-static HTTP_CLIENT_MANAGED: OnceLock<reqwest::Client> = OnceLock::new();
-static HTTP_CLIENT_HEALTH: OnceLock<reqwest::Client> = OnceLock::new();
+static INPROCESS_POOL: LazyLock<Mutex<WorkspaceEnginePool>> =
+    LazyLock::new(|| Mutex::new(WorkspaceEnginePool::new()));
+static TEACHER_INFLIGHT: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static TEACHER_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SmartSearchConfig {
-    endpoint: Option<String>,
-    engine_bin: Option<String>,
     brain_dir: Option<String>,
-    seed_dir: Option<String>,
-    cli_script: Option<String>,
-    python: Option<String>,
-    repo_dir: Option<String>,
 }
 
 fn load_config(workspace_root: &Path) -> SmartSearchConfig {
@@ -59,50 +53,12 @@ fn load_config(workspace_root: &Path) -> SmartSearchConfig {
         .ok()
         .and_then(|s| serde_json::from_str::<SmartSearchConfig>(&s).ok())
         .unwrap_or_default();
-    if let Ok(ep) = std::env::var("SMART_SEARCH_URL")
-        && !ep.trim().is_empty()
-    {
-        cfg.endpoint = Some(ep.trim().to_owned());
-    }
-    if let Ok(bin) = std::env::var("SMART_SEARCH_BIN")
-        && !bin.trim().is_empty()
-    {
-        cfg.engine_bin = Some(bin.trim().to_owned());
-    }
     if let Ok(bd) = std::env::var("SMART_SEARCH_BRAIN_DIR")
         && !bd.trim().is_empty()
     {
         cfg.brain_dir = Some(bd.trim().to_owned());
     }
-    if let Ok(sd) = std::env::var("SMART_SEARCH_SEED_DIR")
-        && !sd.trim().is_empty()
-    {
-        cfg.seed_dir = Some(sd.trim().to_owned());
-    }
-    if let Ok(cli) = std::env::var("SMART_SEARCH_CLI")
-        && !cli.trim().is_empty()
-    {
-        cfg.cli_script = Some(cli.trim().to_owned());
-    }
-    if let Ok(py) = std::env::var("SMART_SEARCH_PYTHON")
-        && !py.trim().is_empty()
-    {
-        cfg.python = Some(py.trim().to_owned());
-    }
-    if let Ok(repo) = std::env::var("SMART_SEARCH_REPO")
-        && !repo.trim().is_empty()
-    {
-        cfg.repo_dir = Some(repo.trim().to_owned());
-    }
     cfg
-}
-
-pub(crate) fn engine_binary_name() -> &'static str {
-    if cfg!(windows) {
-        "smart-search-engine.exe"
-    } else {
-        "smart-search-engine"
-    }
 }
 
 pub(crate) fn default_user_brain_dir() -> PathBuf {
@@ -176,509 +132,397 @@ fn resolve_brain_dir(cfg: &SmartSearchConfig, workspace_root: &Path) -> PathBuf 
         .unwrap_or_else(default_user_brain_dir)
 }
 
-fn find_bundled_engine_bin(cfg: &SmartSearchConfig, workspace_root: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = cfg.engine_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p = resolve_config_path(explicit, workspace_root);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let bin_name = engine_binary_name();
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        roots.push(crate::tools::file_edit::strip_verbatim_prefix(dir));
-    }
-    roots.push(crate::tools::file_edit::strip_verbatim_prefix(&crate::resources::root()));
-
-    for base in roots {
-        let candidates = [
-            base.join("engines").join("smart_search").join("bin").join(bin_name),
-            base.join("bundled_plugins").join("smart_search").join("bin").join(bin_name),
-            base.join(bin_name),
-        ];
-        for cand in candidates {
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn find_seed_brain_dir(cfg: &SmartSearchConfig, workspace_root: &Path, engine_bin: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = cfg.seed_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p = resolve_config_path(explicit, workspace_root);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    if let Some(bin_dir) = engine_bin.parent() {
-        if let Some(parent) = bin_dir.parent() {
-            let sibling = parent.join("brain");
-            if sibling.is_dir() {
-                return Some(sibling);
-            }
-        }
-        let nested = bin_dir.join("brain");
-        if nested.is_dir() {
-            return Some(nested);
-        }
-    }
-    let res_seed = crate::tools::file_edit::strip_verbatim_prefix(&crate::resources::root())
-        .join("engines")
-        .join("smart_search")
-        .join("brain");
-    if res_seed.is_dir() {
-        return Some(res_seed);
-    }
-    None
-}
-
-pub(crate) fn is_standalone_engine_script(path: &Path) -> bool {
-    path.file_name().and_then(|s| s.to_str()) == Some(STANDALONE_ENTRY_SCRIPT)
-}
-
-fn candidate_dev_repos(cfg: &SmartSearchConfig, workspace_root: &Path) -> Vec<PathBuf> {
-    let mut repos: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        let clean = crate::tools::file_edit::strip_verbatim_prefix(&p);
-        if !repos.iter().any(|existing| existing == &clean) {
-            repos.push(clean);
-        }
-    };
-
-    if let Some(explicit_repo) = cfg.repo_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(resolve_config_path(explicit_repo, workspace_root));
-    }
-
-    let mut parent_bases: Vec<PathBuf> = Vec::new();
-    if let Some(ws_parent) = workspace_root.parent() {
-        parent_bases.push(crate::tools::file_edit::strip_verbatim_prefix(ws_parent));
-    }
-    let res_root = crate::tools::file_edit::strip_verbatim_prefix(&crate::resources::root());
-    if let Some(res_parent) = res_root.parent() {
-        let clean = crate::tools::file_edit::strip_verbatim_prefix(res_parent);
-        if !parent_bases.iter().any(|b| b == &clean) {
-            parent_bases.push(clean);
-        }
-    }
-
-    for base in parent_bases {
-        for name in SIBLING_REPO_NAMES {
-            push_unique(base.join(name));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        push_unique(PathBuf::from("D:/project/bert-simple"));
-        push_unique(PathBuf::from("D:/project/hermitCrab"));
-    }
-
-    repos
-}
-
-fn find_dev_engine_script(cfg: &SmartSearchConfig, workspace_root: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = cfg.cli_script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p = resolve_config_path(explicit, workspace_root);
-        return p.is_file().then_some(p);
-    }
-
-    for repo in candidate_dev_repos(cfg, workspace_root) {
-        let standalone = repo.join("examples").join(STANDALONE_ENTRY_SCRIPT);
-        if standalone.is_file() {
-            return Some(standalone);
-        }
-        let legacy = repo.join("examples").join(LEGACY_CLI_SCRIPT);
-        if legacy.is_file() {
-            return Some(legacy);
-        }
-    }
-    None
-}
-
-fn resolve_python_for_script(cfg: &SmartSearchConfig, workspace_root: &Path, script: &Path) -> PathBuf {
-    if let Some(explicit) = cfg.python.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let looks_like_path = explicit.contains('/') || explicit.contains('\\') || explicit.as_bytes().get(1) == Some(&b':');
-        if looks_like_path {
-            return resolve_config_path(explicit, workspace_root);
-        }
-        return PathBuf::from(explicit);
-    }
-
-    if let Some(repo_root) = script.parent().and_then(Path::parent) {
-        #[cfg(windows)]
-        let rel_candidates = [
-            Path::new(".venv").join("Scripts").join("python.exe"),
-            Path::new("venv").join("Scripts").join("python.exe"),
-        ];
-        #[cfg(not(windows))]
-        let rel_candidates = [
-            Path::new(".venv").join("bin").join("python3"),
-            Path::new(".venv").join("bin").join("python"),
-            Path::new("venv").join("bin").join("python3"),
-            Path::new("venv").join("bin").join("python"),
-        ];
-        for rel in rel_candidates {
-            let cand = repo_root.join(rel);
-            if cand.is_file() {
-                return crate::tools::file_edit::strip_verbatim_prefix(&cand);
-            }
-        }
-    }
-
-    if cfg!(windows) {
-        PathBuf::from("python")
-    } else {
-        PathBuf::from("python3")
-    }
-}
-
-fn find_dev_seed_dir(cfg: &SmartSearchConfig, workspace_root: &Path, script: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = cfg.seed_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p = resolve_config_path(explicit, workspace_root);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    if let Some(repo_root) = script.parent().and_then(Path::parent) {
-        let out_tree = repo_root.join("outputs").join("big_chinese_tree");
-        if out_tree.is_dir() {
-            return Some(out_tree);
-        }
-    }
-    let res_seed = crate::tools::file_edit::strip_verbatim_prefix(&crate::resources::root())
-        .join("engines")
-        .join("smart_search")
-        .join("brain");
-    if res_seed.is_dir() {
-        return Some(res_seed);
-    }
-    None
-}
-
-enum ManagedEngineSpec {
-    BundledBinary {
-        bin: PathBuf,
-        seed_dir: Option<PathBuf>,
-    },
-    PythonStandalone {
-        python: PathBuf,
-        script: PathBuf,
-        seed_dir: Option<PathBuf>,
-    },
-}
-
-fn resolve_managed_engine_spec(cfg: &SmartSearchConfig, workspace_root: &Path) -> Option<ManagedEngineSpec> {
-    if let Some(bin) = find_bundled_engine_bin(cfg, workspace_root) {
-        let seed_dir = find_seed_brain_dir(cfg, workspace_root, &bin);
-        return Some(ManagedEngineSpec::BundledBinary { bin, seed_dir });
-    }
-    if let Some(script) = find_dev_engine_script(cfg, workspace_root)
-        && is_standalone_engine_script(&script)
-    {
-        let python = resolve_python_for_script(cfg, workspace_root, &script);
-        let seed_dir = find_dev_seed_dir(cfg, workspace_root, &script);
-        return Some(ManagedEngineSpec::PythonStandalone {
-            python,
-            script,
-            seed_dir,
-        });
-    }
-    None
-}
-
-pub(crate) fn normalize_workspace_root(workspace: &crate::tools::Workspace, requested: Option<&str>) -> Result<PathBuf> {
-    let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => {
-            let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { workspace.root().join(pb) }
-        }
-        None => workspace.root().to_owned(),
+fn normalize_workspace_root(
+    workspace: &crate::tools::Workspace,
+    override_root: Option<&str>,
+) -> Result<PathBuf> {
+    let raw = match override_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => PathBuf::from(s),
+        None => workspace.root().to_path_buf(),
     };
     let canon = raw.canonicalize().unwrap_or(raw);
     Ok(crate::tools::file_edit::strip_verbatim_prefix(&canon))
 }
 
-pub(crate) fn normalize_rel_posix(path: &str) -> String {
-    let clean = path.trim().replace('\\', "/");
-    clean.strip_prefix("./").unwrap_or(&clean).to_owned()
+fn normalize_rel_posix(raw: &str) -> String {
+    raw.trim().replace('\\', "/").trim_start_matches("./").to_owned()
 }
 
-fn endpoint_for_method(base: &str, method: &str) -> Result<String> {
-    let b = base.trim_end_matches('/');
-    let suffix = match method {
-        "locate" => "/api/code_blueprint",
-        "feedback" => "/api/code_feedback",
-        "learn" => "/api/smart_search/learn",
-        "train_from_blueprint" => "/api/smart_search/train_from_blueprint",
-        "index" => "/api/code_index_repo",
-        "status" => "/api/smart_search/status",
-        _ => bail!("unknown smart_search method: {method}"),
-    };
-    Ok(format!("{b}{suffix}"))
-}
-
-fn is_loopback_endpoint(endpoint: &str) -> bool {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
-}
-
-fn http_client_for(endpoint: &str, managed: bool) -> &'static reqwest::Client {
-    if managed {
-        return HTTP_CLIENT_MANAGED.get_or_init(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_millis(800))
-                .timeout(Duration::from_secs(25))
-                .build()
-                .expect("smart_search managed http client")
-        });
-    }
-    if is_loopback_endpoint(endpoint) {
-        HTTP_CLIENT_LOOPBACK_FAST.get_or_init(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_millis(350))
-                .timeout(Duration::from_secs(25))
-                .build()
-                .expect("smart_search loopback http client")
-        })
-    } else {
-        HTTP_CLIENT_EXTERNAL_FAST.get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(350))
-                .timeout(Duration::from_secs(25))
-                .build()
-                .expect("smart_search external http client")
-        })
-    }
-}
-
-fn health_http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT_HEALTH.get_or_init(|| {
+fn teacher_http_client() -> &'static reqwest::Client {
+    TEACHER_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_millis(300))
-            .timeout(Duration::from_millis(600))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(45))
             .build()
-            .expect("smart_search health http client")
+            .expect("hermitcrab teacher reqwest client")
     })
 }
 
-async fn try_http_call(endpoint: &str, method: &str, payload: &Value, managed: bool) -> Result<Value> {
-    let url = endpoint_for_method(endpoint, method)?;
-    let client = http_client_for(endpoint, managed);
-    let resp = client.post(&url).json(payload).send().await?;
-    if !resp.status().is_success() {
-        bail!("smart_search HTTP {} from {}", resp.status(), url);
-    }
-    let body: Value = resp.json().await?;
-    Ok(body)
-}
-
-async fn check_health(endpoint: &str) -> bool {
-    let url = format!("{}/api/health", endpoint.trim_end_matches('/'));
-    match health_http_client().get(&url).send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
-    }
-}
-
-pub(crate) fn shutdown_managed_daemon() {
-    let Some(lock) = MANAGED_DAEMON.get() else {
-        return;
-    };
-    if let Ok(mut guard) = lock.try_lock() {
-        if let Some(mut d) = guard.take() {
-            let _ = d.child.start_kill();
-        }
-    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let mut guard = lock.lock().await;
-            if let Some(mut d) = guard.take() {
-                let _ = d.child.start_kill();
-                let _ = d.child.wait().await;
-            }
-        });
-    }
-}
-
-async fn ensure_managed_daemon(cfg: &SmartSearchConfig, workspace_root: &Path) -> Result<(String, &'static str)> {
-    let spec = resolve_managed_engine_spec(cfg, workspace_root)
-        .context("no bundled smart-search-engine binary or standalone Python engine script found")?;
-    let brain_dir = resolve_brain_dir(cfg, workspace_root);
-    let (daemon_key, transport_label, seed_dir) = match &spec {
-        ManagedEngineSpec::BundledBinary { bin, seed_dir } => (
-            format!(
-                "bin|{}|{}|{}",
-                bin.display(),
-                brain_dir.display(),
-                seed_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default()
-            ),
-            "bundled-daemon",
-            seed_dir.clone(),
-        ),
-        ManagedEngineSpec::PythonStandalone {
-            python,
-            script,
-            seed_dir,
-        } => (
-            format!(
-                "py|{}|{}|{}|{}",
-                python.display(),
-                script.display(),
-                brain_dir.display(),
-                seed_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default()
-            ),
-            "python-daemon",
-            seed_dir.clone(),
-        ),
-    };
-
-    let lock = MANAGED_DAEMON.get_or_init(|| tokio::sync::Mutex::new(None));
-    let mut guard = lock.lock().await;
-
-    if let Some(existing) = guard.as_mut() {
-        let still_running = matches!(existing.child.try_wait(), Ok(None));
-        if existing.key == daemon_key && still_running && check_health(&existing.endpoint).await {
-            return Ok((existing.endpoint.clone(), existing.transport));
-        }
-        if let Some(mut stale) = guard.take() {
-            let _ = stale.child.start_kill();
-            let _ = stale.child.wait().await;
-        }
-    }
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("failed to pick free local port")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-
-    let (mut cmd, display_target) = match &spec {
-        ManagedEngineSpec::BundledBinary { bin, .. } => (
-            tokio::process::Command::new(bin),
-            crate::tools::file_edit::display_path(bin),
-        ),
-        ManagedEngineSpec::PythonStandalone { python, script, .. } => {
-            let mut c = tokio::process::Command::new(python);
-            c.arg(script);
-            (c, crate::tools::file_edit::display_path(script))
-        }
-    };
-
-    cmd.arg("--serve")
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--brain-dir")
-        .arg(&brain_dir)
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    if let Some(sd) = &seed_dir {
-        cmd.arg("--seed-dir").arg(sd);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: never flash a console window!
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn smart-search daemon at {display_target}"))?;
-
-    let ep = format!("http://127.0.0.1:{port}");
-    for _ in 0..55 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if let Ok(Some(status)) = child.try_wait() {
-            bail!("smart-search daemon at {display_target} exited early with {status}");
-        }
-        if check_health(&ep).await {
-            *guard = Some(ManagedDaemon {
-                key: daemon_key,
-                endpoint: ep.clone(),
-                transport: transport_label,
-                child,
-            });
-            return Ok((ep, transport_label));
-        }
-    }
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    bail!("smart-search daemon at {display_target} did not become healthy within 8s on {ep}")
-}
-
-async fn run_cli_fallback(
-    cfg: &SmartSearchConfig,
-    workspace_root: &Path,
-    method: &str,
-    payload: &Value,
-) -> Result<(Value, &'static str)> {
-    let brain_dir = resolve_brain_dir(cfg, workspace_root);
-    let (mut cmd, transport_label) = if let Some(engine_bin) = find_bundled_engine_bin(cfg, workspace_root) {
-        let mut c = tokio::process::Command::new(&engine_bin);
-        c.arg("--cli").arg("--brain-dir").arg(&brain_dir);
-        if let Some(sd) = find_seed_brain_dir(cfg, workspace_root, &engine_bin) {
-            c.arg("--seed-dir").arg(sd);
-        }
-        (c, "bundled-cli")
-    } else if let Some(cli_path) = find_dev_engine_script(cfg, workspace_root) {
-        let python_bin = resolve_python_for_script(cfg, workspace_root, &cli_path);
-        let mut c = tokio::process::Command::new(&python_bin);
-        c.arg(&cli_path);
-        if is_standalone_engine_script(&cli_path) {
-            c.arg("--cli").arg("--brain-dir").arg(&brain_dir);
-            if let Some(sd) = find_dev_seed_dir(cfg, workspace_root, &cli_path) {
-                c.arg("--seed-dir").arg(sd);
-            }
-        }
-        (c, "python-cli-fallback")
+fn teacher_chat_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_owned()
     } else {
-        let hint = cfg
-            .cli_script
-            .as_deref()
-            .unwrap_or("sibling hermitCrab/bert-simple repo or .quickagent/smart-search.json");
-        bail!(
-            "smart_search daemon unreachable, bundled engine not found, and dev Python engine script not found (checked: {hint})"
-        );
+        format!("{trimmed}/chat/completions")
+    }
+}
+
+pub(crate) fn shutdown_inprocess_pool() {
+    if let Ok(mut guard) = INPROCESS_POOL.lock() {
+        guard.clear();
+    }
+}
+
+/// Drain pending `teacher_questions` for `(brain_dir, workspace_root)` asynchronously using
+/// QuickAgent's native `reqwest` client (supports both local HTTP & remote HTTPS teachers)
+/// without holding `INPROCESS_POOL`'s mutex across network I/O.
+async fn drain_teacher_queue_for_workspace(
+    brain_dir: PathBuf,
+    workspace_root: String,
+    route: HermitCrabTeacherRoute,
+    max_items: usize,
+) -> Result<Value> {
+    let ws_key = norm_ws_key(&workspace_root);
+    let inflight_key = (brain_dir.clone(), ws_key.clone());
+    {
+        let mut inflight = TEACHER_INFLIGHT
+            .lock()
+            .map_err(|_| anyhow!("teacher inflight lock poisoned"))?;
+        if !inflight.insert(inflight_key.clone()) {
+            return Ok(json!({ "ok": true, "processed": 0, "skipped": "already_running" }));
+        }
+    }
+    struct InflightGuard((PathBuf, String));
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut set) = TEACHER_INFLIGHT.lock() {
+                set.remove(&self.0);
+            }
+        }
+    }
+    let _guard = InflightGuard(inflight_key);
+
+    let bd_snap = brain_dir.clone();
+    let ws_snap = workspace_root.clone();
+    let (pending, catalog) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut pool = INPROCESS_POOL
+            .lock()
+            .map_err(|_| anyhow!("hermitcrab pool lock poisoned"))?;
+        let eng = pool
+            .get_or_open(&bd_snap, &ws_snap)
+            .map_err(|e| anyhow!(e))?;
+        let pending = eng.list_teacher_questions(true).map_err(|e| anyhow!(e))?;
+        let catalog = eng.blueprint_catalog_lines(140);
+        Ok((pending, catalog))
+    })
+    .await??;
+
+    if pending.is_empty() {
+        return Ok(json!({ "ok": true, "processed": 0, "accepted": 0, "rejected": 0 }));
+    }
+
+    let endpoint = teacher_chat_endpoint(&route.url);
+    let client = teacher_http_client();
+    let mut processed = 0usize;
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut failed = 0usize;
+
+    for pq in pending.into_iter().take(max_items.max(1)) {
+        processed += 1;
+        let body = build_teacher_prompt_messages(&route.model, &pq, &catalog);
+        let mut req = client.post(&endpoint).json(&body);
+        if let Some(key) = route.api_key.as_deref()
+            && !key.is_empty()
+        {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(question_id = %pq.question_id, error = %err, "hermitcrab teacher JSON decode failed");
+                    failed += 1;
+                    continue;
+                }
+            },
+            Ok(r) => {
+                tracing::warn!(question_id = %pq.question_id, status = %r.status(), "hermitcrab teacher HTTP error");
+                failed += 1;
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(question_id = %pq.question_id, error = %err, "hermitcrab teacher request failed");
+                failed += 1;
+                continue;
+            }
+        };
+        let Some(content) = resp["choices"][0]["message"]["content"].as_str() else {
+            failed += 1;
+            continue;
+        };
+        let (target_ref, lesson) = match parse_teacher_lesson_response(&pq, content) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(question_id = %pq.question_id, error = %err, "hermitcrab teacher response parse failed");
+                failed += 1;
+                continue;
+            }
+        };
+
+        let bd_commit = brain_dir.clone();
+        let ws_commit = workspace_root.clone();
+        let qid = pq.question_id.clone();
+        let query = pq.query.clone();
+        let commit_res = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut pool = INPROCESS_POOL
+                .lock()
+                .map_err(|_| anyhow!("hermitcrab pool lock poisoned"))?;
+            let eng = pool
+                .get_or_open(&bd_commit, &ws_commit)
+                .map_err(|e| anyhow!(e))?;
+            let rep = eng
+                .verify_and_commit_teacher_lesson(&qid, lesson, &query, &target_ref, &[])
+                .map_err(|e| anyhow!(e))?;
+            Ok(rep.accepted)
+        })
+        .await?;
+
+        match commit_res {
+            Ok(true) => accepted += 1,
+            Ok(false) => rejected += 1,
+            Err(err) => {
+                tracing::warn!(question_id = %pq.question_id, error = %err, "hermitcrab teacher lesson commit failed");
+                failed += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "processed": processed,
+        "accepted": accepted,
+        "rejected": rejected,
+        "failed": failed
+    }))
+}
+
+fn dispatch_sync_action(
+    brain_dir: &Path,
+    workspace_root: &str,
+    method: &str,
+    args: &Value,
+    teacher_route: Option<&HermitCrabTeacherRoute>,
+) -> Result<(Value, bool)> {
+    let mut pool = INPROCESS_POOL
+        .lock()
+        .map_err(|_| anyhow!("hermitcrab pool lock poisoned"))?;
+    let eng = pool
+        .get_or_open(brain_dir, workspace_root)
+        .map_err(|e| anyhow!(e))?;
+
+    let mut trigger_teacher_drain = false;
+    let out = match method {
+        "recall" | "locate" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required field: query"))?;
+            let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(6) as usize;
+            let scope = args.get("scope").and_then(Value::as_str).map(str::to_string);
+            let source_kind = args
+                .get("source_kind")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let include_stale = args
+                .get("include_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let auto_refresh = args
+                .get("auto_refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if auto_refresh {
+                // O(1) watermark check (~0.1 ms when unchanged); keeps bottom-layer code symbol
+                // vectors & live line numbers + Blueprint CodeKG bindings always synchronized!
+                eng.sync_code_vectors(Path::new(workspace_root));
+            }
+            let resp = eng.recall(&RecallRequest {
+                query: query.to_string(),
+                scope,
+                source_kind,
+                include_stale,
+                top_k,
+            });
+            let mut queued_qid: Option<String> = None;
+            if teacher_route.is_some()
+                && !resp.confident
+                && let Ok(Some(qid)) = eng.queue_teacher_question_if_uncertain(&resp)
+            {
+                queued_qid = Some(qid);
+                trigger_teacher_drain = true;
+            }
+            let mut val = serde_json::to_value(resp)?;
+            if let Some(qid) = queued_qid
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert("teacher_question_queued".into(), Value::String(qid));
+            }
+            val
+        }
+        "ingest" => {
+            let input: MemoryRecordInput =
+                serde_json::from_value(args.clone()).context("invalid ingest arguments")?;
+            let rep = eng.ingest(input).map_err(|e| anyhow!(e))?;
+            serde_json::to_value(rep)?
+        }
+        "learn" => {
+            let topic = args
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let lesson = args
+                .get("lesson")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required field: lesson"))?
+                .to_owned();
+            let mut anchors = Vec::new();
+            if let Some(hf) = args
+                .get("hit_file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(hs) = args
+                    .get("hit_symbol")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    anchors.push(format!("{hf}#{hs}"));
+                } else {
+                    anchors.push(hf.to_owned());
+                }
+            }
+            let trajs: Vec<TrajectoryInput> = args
+                .get("trajectories")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let rep = eng
+                .ingest(MemoryRecordInput {
+                    record_id: String::new(),
+                    scope: args
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .unwrap_or("project")
+                        .into(),
+                    source_kind: "decision".into(),
+                    source_ref: format!("lesson:{topic}"),
+                    title: topic,
+                    content: lesson,
+                    anchors,
+                    tags: vec![],
+                    code_hash: None,
+                    timestamp_unix: None,
+                    trajectories: trajs,
+                })
+                .map_err(|e| anyhow!(e))?;
+            serde_json::to_value(rep)?
+        }
+        "feedback" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let lesson = args
+                .get("lesson")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let hit_file = args.get("hit_file").and_then(Value::as_str).unwrap_or("");
+            let hit_symbol = args.get("hit_symbol").and_then(Value::as_str).unwrap_or("");
+            let mut anchors = Vec::new();
+            if !hit_file.is_empty() {
+                if !hit_symbol.is_empty() {
+                    anchors.push(format!("{hit_file}#{hit_symbol}"));
+                } else {
+                    anchors.push(hit_file.to_owned());
+                }
+            }
+            let content = if lesson.is_empty() {
+                format!("{query} -> {}", anchors.join(", "))
+            } else {
+                format!("{query}\n{lesson}")
+            };
+            let rep = eng
+                .ingest(MemoryRecordInput {
+                    record_id: String::new(),
+                    scope: "project".into(),
+                    source_kind: "work_memory".into(),
+                    source_ref: anchors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "feedback".into()),
+                    title: query,
+                    content,
+                    anchors,
+                    tags: if hit_symbol.is_empty() {
+                        vec![]
+                    } else {
+                        vec![hit_symbol.to_owned()]
+                    },
+                    code_hash: None,
+                    timestamp_unix: None,
+                    trajectories: vec![],
+                })
+                .map_err(|e| anyhow!(e))?;
+            serde_json::to_value(rep)?
+        }
+        "check_conflict" => {
+            let input: MemoryRecordInput =
+                serde_json::from_value(args.clone()).context("invalid check_conflict arguments")?;
+            let conflicts = eng.check_conflict(&input);
+            json!({
+                "has_conflict": !conflicts.is_empty(),
+                "conflicts": conflicts
+            })
+        }
+        "invalidate" => {
+            let req: InvalidateRequest =
+                serde_json::from_value(args.clone()).context("invalid invalidate arguments")?;
+            let rep = eng.invalidate(&req).map_err(|e| anyhow!(e))?;
+            serde_json::to_value(rep)?
+        }
+        "sync_blueprint" | "train_from_blueprint" | "index" => {
+            let ws_path = Path::new(workspace_root);
+            let bp_override = args
+                .get("blueprint_dir")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            sync_workspace_sources(eng, ws_path, bp_override).map_err(|e| anyhow!(e))?
+        }
+        "status" => {
+            eng.sync_code_vectors(Path::new(workspace_root));
+            let st = eng.status();
+            let pending_questions = eng
+                .list_teacher_questions(true)
+                .map(|q| q.len())
+                .unwrap_or(0);
+            json!({
+                "ok": true,
+                "engine": "hermitcrab-rust-inprocess",
+                "status": st,
+                "teacher": {
+                    "enabled": teacher_route.is_some(),
+                    "mode": teacher_route.map(|r| r.mode.as_str()).unwrap_or("off"),
+                    "model": teacher_route.map(|r| r.model.as_str()).unwrap_or(""),
+                    "pending_questions": pending_questions
+                }
+            })
+        }
+        other => bail!("unsupported smart_search method `{other}`"),
     };
-
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: never flash a console window!
-
-    let mut child = cmd
-        .spawn()
-        .context("failed to spawn smart_search CLI fallback process")?;
-
-    let req_bytes = serde_json::to_vec(&json!({ "action": method, "args": payload }))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&req_bytes).await?;
-        stdin.shutdown().await?;
-    }
-
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .context("smart_search CLI fallback timed out")??;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        bail!("smart_search CLI fallback failed: {}", err.trim());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed: Value = serde_json::from_str(stdout.trim())
-        .with_context(|| format!("invalid JSON from smart_search CLI: {}", stdout.trim()))?;
-    Ok((parsed, transport_label))
+    Ok((out, trigger_teacher_drain))
 }
 
 async fn dispatch_to_engine(
@@ -687,24 +531,54 @@ async fn dispatch_to_engine(
     method: &str,
     payload: &Value,
 ) -> Result<(Value, &'static str)> {
-    // 1. Try external / user-configured HTTP daemon (fast 350 ms connect check)
-    let endpoint = cfg.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT);
-    if let Ok(res) = try_http_call(endpoint, method, payload, false).await {
-        return Ok((res, "http-fastpath"));
+    let brain_dir = resolve_brain_dir(cfg, workspace_root);
+    let ws_display = payload
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::tools::file_edit::display_path(workspace_root));
+    let teacher_route = crate::server::ai_proxy::current_hermitcrab_teacher_route();
+
+    if method == "process_teacher_queue" {
+        let Some(route) = teacher_route else {
+            return Ok((
+                json!({ "ok": true, "processed": 0, "skipped": "teacher_off" }),
+                "in-process",
+            ));
+        };
+        let max_items = payload
+            .get("max_items")
+            .and_then(Value::as_u64)
+            .unwrap_or(4) as usize;
+        let res = drain_teacher_queue_for_workspace(brain_dir, ws_display, route, max_items).await?;
+        return Ok((res, "in-process"));
     }
 
-    // 2. Try managed local daemon (bundled standalone binary or dev smart_search_engine_entry.py --serve)
-    if let Ok((managed_ep, transport)) = ensure_managed_daemon(cfg, workspace_root).await
-        && let Ok(res) = try_http_call(&managed_ep, method, payload, true).await
-    {
-        return Ok((res, transport));
+    let method_owned = method.to_owned();
+    let payload_owned = payload.clone();
+    let bd_run = brain_dir.clone();
+    let ws_run = ws_display.clone();
+    let route_run = teacher_route.clone();
+    let (res, trigger_drain) = tokio::task::spawn_blocking(move || {
+        dispatch_sync_action(&bd_run, &ws_run, &method_owned, &payload_owned, route_run.as_ref())
+    })
+    .await??;
+
+    if trigger_drain && let Some(route) = teacher_route {
+        tokio::spawn(async move {
+            let _ = drain_teacher_queue_for_workspace(brain_dir, ws_display, route, 4).await;
+        });
     }
 
-    // 3. Fallback to one-shot bundled CLI or dev Python CLI
-    run_cli_fallback(cfg, workspace_root, method, payload).await
+    Ok((res, "in-process"))
 }
 
-async fn execute(workspace: Arc<crate::tools::Workspace>, method: String, mut args: Value) -> Result<Value> {
+async fn execute(
+    workspace: Arc<crate::tools::Workspace>,
+    method: String,
+    mut args: Value,
+) -> Result<Value> {
     let root = normalize_workspace_root(&workspace, args["workspace_root"].as_str())?;
     let root_display = crate::tools::file_edit::display_path(&root);
     let cfg = load_config(&root);
@@ -713,10 +587,11 @@ async fn execute(workspace: Arc<crate::tools::Workspace>, method: String, mut ar
         .as_object_mut()
         .context("smart_search arguments must be a JSON object")?;
     obj.insert("workspace_root".to_owned(), Value::String(root_display));
-    if method == "locate" && !obj.contains_key("auto_refresh") {
-        obj.insert("auto_refresh".to_owned(), Value::Bool(true));
-    }
-    if let Some(hf) = obj.get("hit_file").and_then(Value::as_str).map(normalize_rel_posix) {
+    if let Some(hf) = obj
+        .get("hit_file")
+        .and_then(Value::as_str)
+        .map(normalize_rel_posix)
+    {
         obj.insert("hit_file".to_owned(), Value::String(hf));
     }
 
@@ -728,7 +603,7 @@ async fn execute(workspace: Arc<crate::tools::Workspace>, method: String, mut ar
 }
 
 /// Fire-and-forget background hook invoked when `.quickagent/blueprint/` is updated so
-/// newly archived blueprint classes/rules automatically reverse-train the 3x6 Smart Search brain.
+/// newly archived blueprint classes/rules automatically refresh the in-process HermitCrab brain.
 #[cfg(not(test))]
 pub(crate) fn spawn_background_blueprint_train(workspace_root: PathBuf) {
     tokio::spawn(async move {
@@ -742,11 +617,72 @@ pub(crate) fn spawn_background_blueprint_train(workspace_root: PathBuf) {
     });
 }
 
+/// Fire-and-forget background flywheel hook invoked when a high-value turn finishes archiving:
+/// ingests `(user_intent <-> assistant_summary + touched_blueprint + anchors)` into the workspace
+/// HermitCrab incremental SQLite store, and optionally refreshes Blueprint modules/relations.
+#[cfg(not(test))]
+pub(crate) fn spawn_background_turn_ingest(
+    workspace_root: PathBuf,
+    mut record_payload: Value,
+    also_sync_blueprint: bool,
+) {
+    tokio::spawn(async move {
+        let canon = workspace_root.canonicalize().unwrap_or(workspace_root);
+        let root = crate::tools::file_edit::strip_verbatim_prefix(&canon);
+        let cfg = load_config(&root);
+        let ws_display = crate::tools::file_edit::display_path(&root);
+        if let Some(obj) = record_payload.as_object_mut() {
+            obj.insert("workspace_root".to_owned(), Value::String(ws_display.clone()));
+        }
+        let _ = dispatch_to_engine(&cfg, &root, "ingest", &record_payload).await;
+        if also_sync_blueprint {
+            let sync_payload = json!({ "workspace_root": ws_display });
+            let _ = dispatch_to_engine(&cfg, &root, "sync_blueprint", &sync_payload).await;
+        }
+    });
+}
+
+/// Fire-and-forget background drift-invalidation hook invoked after `blueprint__prune_stale`
+/// drops dead entities/relations so HermitCrab immediately marks vanished facts stale.
+#[cfg(not(test))]
+pub(crate) fn spawn_background_invalidate(
+    workspace_root: PathBuf,
+    record_ids: Vec<String>,
+    anchor_paths: Vec<String>,
+) {
+    if record_ids.is_empty() && anchor_paths.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let canon = workspace_root.canonicalize().unwrap_or(workspace_root);
+        let root = crate::tools::file_edit::strip_verbatim_prefix(&canon);
+        let cfg = load_config(&root);
+        let ws_display = crate::tools::file_edit::display_path(&root);
+        for rec_id in record_ids {
+            let payload = json!({
+                "workspace_root": ws_display,
+                "record_id": rec_id,
+            });
+            let _ = dispatch_to_engine(&cfg, &root, "invalidate", &payload).await;
+        }
+        for anchor in anchor_paths {
+            let payload = json!({
+                "workspace_root": ws_display,
+                "anchor_path": anchor,
+            });
+            let _ = dispatch_to_engine(&cfg, &root, "invalidate", &payload).await;
+        }
+    });
+}
+
 pub fn package() -> Result<Package> {
     let definitions: Vec<Value> = serde_json::from_str(include_str!("tools.json"))?;
     let mut tools = BTreeMap::new();
     for definition in definitions {
-        let name = definition["name"].as_str().context("tool name missing")?.to_owned();
+        let name = definition["name"]
+            .as_str()
+            .context("tool name missing")?
+            .to_owned();
         let handler: ToolHandler = Arc::new(|workspace, name, args| {
             Box::pin(async move {
                 let method = name
@@ -756,7 +692,7 @@ pub fn package() -> Result<Package> {
                 execute(workspace, method, args).await
             })
         });
-        // ReadOnly permission: never modifies project source files (updates only local brain SQLite & 0.32KB npz).
+        // ReadOnly permission: never modifies project source files (updates only local brain SQLite).
         tools.insert(
             name,
             NativeTool {
@@ -772,7 +708,7 @@ pub fn package() -> Result<Package> {
         Arc::new(NativeContributions {
             tools,
             frontend_entries: vec![],
-            on_unmount: Some(Arc::new(shutdown_managed_daemon)),
+            on_unmount: Some(Arc::new(shutdown_inprocess_pool)),
         }),
     )
 }

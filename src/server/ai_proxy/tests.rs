@@ -1249,3 +1249,45 @@ use super::*;
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn hermitcrab_teacher_persists_keyless_local_route_and_respects_off_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut payload = json!({
+            "revision": disk_revision(&path).unwrap(),
+            "providers": [{
+                "id": "local-201",
+                "url": "http://10.10.10.201:12891/v1",
+                "api_type": "openai-completions",
+                "models": ["qwen4-35b-a3b"]
+            }],
+            "orchestrator_provider": "local-201",
+            "orchestrator_model": "qwen4-35b-a3b",
+            "hermitcrab_teacher": {
+                "provider": "local-201",
+                "model": "qwen4-35b-a3b"
+            },
+            "hermitcrab_teacher_mode": "ask_when_uncertain"
+        });
+        let (saved, _) = save_settings(&path, serde_json::from_value(payload.clone()).unwrap())
+            .unwrap()
+            .expect("save hermitcrab teacher settings");
+        assert_eq!(saved.hermitcrab_teacher.provider.as_deref(), Some("local-201"));
+        assert_eq!(saved.hermitcrab_teacher.model.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(saved.hermitcrab_teacher_mode, "ask_when_uncertain");
+
+        let route = super::config::resolve_hermitcrab_teacher_route(&saved)
+            .expect("keyless local 201 route should resolve");
+        assert_eq!(route.url, "http://10.10.10.201:12891/v1");
+        assert_eq!(route.model, "qwen4-35b-a3b");
+        assert_eq!(route.api_key, None);
+        assert_eq!(route.mode, "ask_when_uncertain");
+
+        payload["revision"] = json!(disk_revision(&path).unwrap());
+        payload["hermitcrab_teacher_mode"] = json!("off");
+        let (off_cfg, _) = save_settings(&path, serde_json::from_value(payload).unwrap())
+            .unwrap()
+            .expect("disable hermitcrab teacher");
+        assert_eq!(super::config::resolve_hermitcrab_teacher_route(&off_cfg), None);
+    }

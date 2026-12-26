@@ -12,6 +12,7 @@ members = [
     "crates/qa-3d-renderer",
     "crates/qa-agent-vm",
     "crates/qa-code-index",
+    "crates/qa-hermitcrab",
     "crates/qa-plugin-design",
     "crates/qa-plugin-medical",
     "crates/qa-plugin-nes",
@@ -37,8 +38,8 @@ vm-measurements = []
 # Internal office-system plugin. Customer and desktop builds must never enable it:
 # see docs/PLAN_DAILY_REPORT_PLUGIN.md.
 internal-daily-report = ["dep:aes", "dep:rand", "dep:rsa"]
-# Experimental 3x6 small-model smart search plugin (disabled by default while model is in training).
-experimental-smart-search = []
+# Experimental HermitCrab in-process pure-CPU geometric memory & self-asking retrieval engine.
+experimental-smart-search = ["dep:qa-hermitcrab"]
 
 [[bin]]
 name = "vm-measurements"
@@ -92,6 +93,7 @@ tempfile = "3"
 qa-3d-core = { path = "crates/qa-3d-core" }
 qa-agent-vm = { path = "crates/qa-agent-vm" }
 qa-code-index = { path = "crates/qa-code-index" }
+qa-hermitcrab = { path = "crates/qa-hermitcrab", optional = true }
 qa-plugin-medical = { path = "crates/qa-plugin-medical" }
 qa-plugin-nes = { path = "crates/qa-plugin-nes" }
 qa-plugin-ssh = { path = "crates/qa-plugin-ssh" }

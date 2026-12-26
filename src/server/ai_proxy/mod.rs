@@ -7,11 +7,12 @@ mod settings_api;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
-    AiProxyConfig, apply_agent_config, catalog_view, config_dir, config_path,
-    default_blueprint_archivist_mode, effective_blueprint_archivist_mode, import_dsh_config,
-    ModelReferenceUpdate, list_provider_pricing, load_config, plugin_catalog_view,
-    restricted_config, scoped_catalog_view, secret_files, update_provider_pricing,
-    web_search_credentials,
+    AiProxyConfig, HermitCrabTeacherRoute, apply_agent_config, catalog_view, config_dir,
+    config_path, current_hermitcrab_teacher_route, default_blueprint_archivist_mode,
+    default_hermitcrab_teacher_mode, effective_blueprint_archivist_mode,
+    effective_hermitcrab_teacher_mode, import_dsh_config, ModelReferenceUpdate,
+    list_provider_pricing, load_config, plugin_catalog_view, restricted_config,
+    scoped_catalog_view, secret_files, update_provider_pricing, web_search_credentials,
 };
 pub(super) use config::{agent_api, default_api_type};
 #[allow(unused_imports)]
@@ -261,6 +262,28 @@ impl AgentServices {
             .route(
                 "/agent/sessions",
                 post(crate::server::agent_service::create_draft_task),
+            )
+            .route(
+                "/agent/external/sessions",
+                post(crate::server::agent_service::create_external_session),
+            )
+            .route(
+                "/agent/external/sessions/{task_id}/contracts",
+                get(crate::server::agent_service::external_contracts),
+            )
+            .route(
+                "/agent/external/sessions/{task_id}/run_js",
+                post(crate::server::agent_service::external_run_js)
+                    .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/agent/external/sessions/{task_id}/finish_turn",
+                post(crate::server::agent_service::external_finish_turn)
+                    .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/agent/external/sessions/{task_id}/inbox",
+                get(crate::server::agent_service::external_poll_inbox),
             )
             .route(
                 "/agent/workspaces",

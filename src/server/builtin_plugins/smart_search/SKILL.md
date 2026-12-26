@@ -1,26 +1,30 @@
 ---
 name: smart-search
-description: Fast pure-CPU Chinese/English smart codebase search (`smart_search__locate`) with continual dynamic post-training (`smart_search__feedback` / `smart_search__learn`) that gets smarter as you fix bugs and add features.
+description: Pure-Rust in-process HermitCrab Code Vector Base & Blueprint CodeKG retrieval (`smart_search__recall`, `smart_search__locate`), incremental ingestion (`smart_search__ingest`), polarity conflict screening (`smart_search__check_conflict`), and full workspace sync (`smart_search__train_from_blueprint`).
 ---
 
-# 智能搜索·持续学习蓝图 (`smart_search`)
+# 寄居蟹向量底座 × 蓝图代码知识图谱检索 (`smart_search`)
 
-使用 `require("smart_search")` 或直接调用 `smart_search__*` 工具，利用本地纯 CPU `0.32 KB` `3×6` 代码定位注意力头与持续动态后训练闭环，实现**边干活、边进化**的智能搜索。
+使用 `require("smart_search")` 或直接调用 `smart_search__*` 工具，通过内置纯 Rust 寄居蟹引擎（零 Python、零外置进程、零端口，SQLite WAL 持久化 + 极性劈开 64D 向量几何 + 双向 CodeKG 绑定），打通**底层全仓源码向量库（精确起止行号）**与**顶层蓝图架构知识图谱（规则、决策、多跳关系链）**。
 
-## 核心工作流（干活即训练）
+## 架构层次
 
-1. **找功能 / 查 Bug 入口（先查蓝图，少盲搜）**：
-   - 收到任何中文或英文功能/Bug 定位任务时，先调用 `smart_search__locate({ query })`。
-   - 它会自动按 `mtime` 增量刷新改动过的文件（毫秒级），返回精确 `file:Lstart-Lend`、入口/核心符号、调用链，以及之前干活沉淀下来的 `learned_lesson` 实战经验。
-2. **定位确认 / 修完 Bug / 加完新功能后（闭环持续后训练！）**：
-   - 一旦确认真正命中的文件与符号（或刚修完一个 Bug、新增了一个功能），**顺手调用一次 `smart_search__feedback({ query, hit_file, hit_symbol, lesson })`**。
-   - 这会在 `~2 ms` 内完成三件事：
-     1. 对 `0.32 KB` `3×6` 定位头做 **EWC 在线微调**（零灾难性遗忘）；
-     2. 把业务术语/Bug 现象 → 目标文件/符号及经验教训持久化进 `code_learned_hints`；
-     3. 增量重切刚修改过的文件，让新代码下一轮立刻可查。
-3. **沉淀架构约定或避坑经验**：
-   - 调用 `smart_search__learn({ topic, lesson, hit_file, hit_symbol })`，自动经过 `0.65 KB` `3×6` 矛盾免疫安检（防止新旧约定打架），并关联到代码索引。
-4. **用 `.quickagent/blueprint/` 蓝图资料反训练大脑（核心闭环！）**：
-   - 调用 `smart_search__train_from_blueprint({})`（`require("smart_search").train_from_blueprint({})`），把工作区已验证的蓝图模块类、锚点文件、方法正则与中文规则直接提炼为对比训练对，对 `0.32 KB` `3×6` 定位头做 EWC 反训练并自动扩充项目专属动态中英词桥（同时每次 `blueprint` 写入模块时也会在后台自动触发）。
-5. **查看学习进度**：
-   - 调用 `smart_search__status({})` 查看累计 EWC 在线微调次数、动态中英词桥边数、已学实战提示与索引规模。
+- **底层（寄居蟹向量底座）**：自动增量同步 `codex_state.db` 中的全仓 4 语言代码符号（`rust_symbols` / `ts_symbols` / `python_symbols` / `go_symbols` + `symbol_business_contexts`）以及 SQLite 工作记忆与历史对话碎片，使用寄居蟹在线演化 64D 向量直接编码，保留精确 `file_path:start_line-end_line`。
+- **顶层（蓝图 CodeKG 图谱索引）**：将蓝图节点的 `anchors`（`path::Symbol` / `path`）双向绑定到底层代码符号向量：
+  - **自顶向下**：蓝图命中项自动实时注水 `resolved_anchors`（精确 `start_line..end_line` 与签名）。
+  - **自底向上**：直接命中的代码符号（`code_hits`）携带 `bound_blueprints` 向上关联所属蓝图模块与多跳依赖链；尚未入图的源码符号标记为 `blueprint_blind_spot: true` 并汇总到 `blueprint_blind_spots`。
+
+## 核心工作流
+
+1. **统一检索（优先于盲搜）**：
+   - 调用 `smart_search__recall({ query, scope?, source_kind?, top_k? })` 或 `smart_search__locate({ query, top_k? })`。
+   - 一次返回：`hits`（蓝图与记忆命中，附带实时行号 `resolved_anchors`）、`code_hits`（底层全仓代码符号向量命中，含精确 `start_line..end_line` 与 `bound_blueprints`）、`blueprint_blind_spots`（蓝图未覆盖的代码热点）、`opposite_polarity_hits`（严格隔离的反极性记录）、`multi_hop_chains`（多跳因果/依赖链）以及 `inferred_targets`。
+2. **变更前规则/决策冲突安检**：
+   - 调用 `smart_search__check_conflict({ title, content, anchors, trajectories })`，利用 64D 极性劈开几何检测与既有生效记忆的矛盾。
+3. **增量写入与过期失效**：
+   - 调用 `smart_search__ingest(...)` / `smart_search__learn(...)` / `smart_search__feedback(...)` 写入高价值决策、踩坑经验或检索确认；
+   - 旧规则被推翻或代码重构时，调用 `smart_search__invalidate({ record_id | source_ref | anchor_path, superseded_by })` 精准标旧。
+4. **全量/增量同步**：
+   - 调用 `smart_search__train_from_blueprint({})` 或 `smart_search__index({})` 同步蓝图模块与关系、SQLite 工作/架构/对话记忆以及全仓代码符号向量绑定（查询时也会自动做 0.1ms 水印检测按需刷新）。
+5. **查看状态**：
+   - 调用 `smart_search__status({})` 查看活跃记忆、词表、在线步数、`code_vectors`（总符号数/已绑定蓝图数/未入图数）与老师队列状态。

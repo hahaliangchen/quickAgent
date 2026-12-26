@@ -5,6 +5,10 @@
   "title": "智能搜索·持续学习蓝图",
   "skill": "SKILL.md",
   "tools": [
+    "smart_search__recall",
+    "smart_search__ingest",
+    "smart_search__check_conflict",
+    "smart_search__invalidate",
     "smart_search__locate",
     "smart_search__feedback",
     "smart_search__learn",

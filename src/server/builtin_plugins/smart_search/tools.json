@@ -1,7 +1,118 @@
 [
   {
+    "name": "smart_search__recall",
+    "description": "In-process Pure-Rust HermitCrab unified retrieval (0 LLM tokens, pure CPU): searches BOTH the bottom-layer HermitCrab Code Vector Base (100% workspace symbols with exact file:start-end line numbers, even for Blueprint blind spots) and the top-layer Blueprint CodeKG & SQLite memories (with live resolved_anchors line numbers, bottom-up bound_blueprints, blueprint_blind_spots, strict polarity separation, multi-hop causal chains, and q_target inference).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Natural-language Chinese/English/mixed query or symbol description."
+        },
+        "top_k": {
+          "type": "integer",
+          "description": "Maximum aligned memory hits to return (default 6)."
+        },
+        "scope": {
+          "type": "string",
+          "description": "Optional memory scope filter ('project' or 'personal')."
+        },
+        "source_kind": {
+          "type": "string",
+          "description": "Optional source kind filter ('turn_evidence', 'chat_memory', 'blueprint_node', 'blueprint_relation', 'work_memory', 'decision', 'incident')."
+        },
+        "include_stale": {
+          "type": "boolean",
+          "description": "Include invalidated/stale records (default false)."
+        },
+        "workspace_root": {
+          "type": "string",
+          "description": "Optional workspace root; defaults to the current workspace."
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "smart_search__ingest",
+    "description": "Incrementally ingest a structured memory record (turn evidence, blueprint node/relation, decision, or incident) into the workspace HermitCrab SQLite WAL store with exact 1x==10,000x deduplication, online 64D polarity-split geometry updates, and immediate conflict detection.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "record_id": { "type": "string" },
+        "scope": { "type": "string", "description": "'project' (default) or 'personal'." },
+        "source_kind": { "type": "string", "description": "'turn_evidence' | 'blueprint_node' | 'blueprint_relation' | 'work_memory' | 'decision' | 'incident'." },
+        "source_ref": { "type": "string", "description": "Provenance reference such as 'task_id#turn:3' or 'src/file.rs#symbol'." },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "anchors": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "code_hash": { "type": "string" },
+        "trajectories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "op_clause": { "type": "array", "items": { "type": "string" } },
+              "outcome": { "type": "string" }
+            },
+            "required": ["input", "op_clause", "outcome"]
+          }
+        },
+        "workspace_root": { "type": "string" }
+      },
+      "required": ["content"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "smart_search__check_conflict",
+    "description": "Check whether a proposed decision, rule, or code change contradicts existing active memories in the workspace using polarity-split 64D operator geometry before applying it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "source_ref": { "type": "string" },
+        "anchors": { "type": "array", "items": { "type": "string" } },
+        "trajectories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "input": { "type": "string" },
+              "op_clause": { "type": "array", "items": { "type": "string" } },
+              "outcome": { "type": "string" }
+            },
+            "required": ["input", "op_clause", "outcome"]
+          }
+        },
+        "workspace_root": { "type": "string" }
+      },
+      "required": ["content"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "smart_search__invalidate",
+    "description": "Mark outdated or superseded workspace memory records as stale by record_id, source_ref, or anchor_path without disturbing any other memories.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "record_id": { "type": "string" },
+        "source_ref": { "type": "string" },
+        "anchor_path": { "type": "string" },
+        "superseded_by": { "type": "string" },
+        "workspace_root": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "smart_search__locate",
-    "description": "Fast (~15-90 ms, pure CPU, 0 LLM tokens) Chinese/English feature-to-code smart search powered by a 0.32 KB 3x6 Code-Locator Attention Head with continual dynamic post-training memory. Automatically refreshes modified files via mtime and returns exact file:Lstart-Lend locations, entry points, call chains, and past learned bug/feature lessons.",
+    "description": "In-process pure-CPU Chinese/English feature-to-code smart locator powered by the HermitCrab Code Vector Base + Blueprint CodeKG bindings. Automatically checks codex_state.db watermark (~0.1 ms when unchanged) and returns exact file:Lstart-Lend symbol locations (`code_hits`), bound Blueprint nodes (`bound_blueprints`), Blueprint blind spots, and hydrated Blueprint/memory hits (`hits`).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -28,7 +139,7 @@
   },
   {
     "name": "smart_search__feedback",
-    "description": "Continual Dynamic Post-Training feedback loop: after locating/fixing a bug or adding a feature, confirm which file/symbol actually matched the query. Executes a ~2 ms pure-CPU EWC online weight update on code_locator_3x6.npz (zero catastrophic forgetting), persists the query->symbol lesson into SQLite, and incrementally re-indexes edited files.",
+    "description": "Continual online learning feedback: after locating/fixing a bug or adding a feature, confirm which file/symbol actually matched the query. Persists the query->symbol lesson into the in-process HermitCrab SQLite WAL store and updates live 64D semantic geometry so future recall/locate lifts the right code vector immediately.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -67,7 +178,7 @@
   },
   {
     "name": "smart_search__learn",
-    "description": "Record a durable engineering lesson, bug root-cause, or newly added feature note into the brain's continual post-training memory with active 0.65 KB 3x6 Contradiction Immune Screening, and refresh the workspace index.",
+    "description": "Record a durable engineering lesson, bug root-cause, or newly added feature note into the in-process HermitCrab continual memory engine with 64D polarity-split contradiction screening.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -98,7 +209,7 @@
   },
   {
     "name": "smart_search__train_from_blueprint",
-    "description": "Reverse-train the 0.32 KB 3x6 Code-Locator Attention Head, dynamic CN-EN project bridge, and learned hints directly from verified `.quickagent/blueprint/` modules and playbooks (pure CPU, ~200 ms, EWC zero-forgetting).",
+    "description": "Synchronize `.quickagent/blueprint/` modules/relations, SQLite work/architecture/chat memories, and the bottom-layer `code_index` symbol vector base with bidirectional Blueprint CodeKG <-> Code Vector bindings (in-process pure CPU).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -116,7 +227,7 @@
   },
   {
     "name": "smart_search__index",
-    "description": "Incrementally refresh the mtime-aware Rust/Python/TS/JS AST code blueprint index for the current workspace. Read-only on project source files.",
+    "description": "Synchronize the workspace's HermitCrab Code Vector Base (Rust/TS/Python/Go symbols with live line numbers from codex_state.db) and rebuild bidirectional Blueprint CodeKG bindings. Read-only on project source files.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -130,7 +241,7 @@
   },
   {
     "name": "smart_search__status",
-    "description": "Inspect indexed repositories, symbol/call-edge counts, EWC continual post-training update count, and recently learned bug/feature hints.",
+    "description": "Inspect in-process HermitCrab engine status: active/stale memory records, clauses, trajectories, open vocab size, online training steps, bottom-layer `code_vectors` stats (total symbols, Blueprint-bound vs unbound), and Teacher LLM queue status.",
     "inputSchema": {
       "type": "object",
       "properties": {
