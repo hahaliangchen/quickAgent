@@ -184,10 +184,10 @@ cargo run --manifest-path desktop-iced/Cargo.toml --bin quickagent-iced --releas
 ```bash
 npm --prefix frontend ci
 npm --prefix frontend run build
-cargo run --release
+cargo run --release --bin codex-workspace-mcp
 ```
 
-浏览器打开 **http://127.0.0.1:3001/agent**，在右上角设置页配置模型提供商与 API Key 即可开始使用。
+浏览器打开 **http://127.0.0.1:41201/agent**，在右上角设置页配置模型提供商与 API Key 即可开始使用。
 
 <details>
 <summary><strong>常用环境变量与测试命令</strong></summary>
@@ -195,15 +195,15 @@ cargo run --release
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WORKSPACE_ROOT` | 当前启动目录 | 默认任务工作区根目录 |
-| `AGENT_BIND` | `127.0.0.1:3001` | Web 工作台与 Agent HTTP/SSE 监听地址 |
-| `MCP_BIND` | `127.0.0.1:3000` | MCP 服务监听地址（路径 `/mcp`） |
+| `AGENT_BIND` | `127.0.0.1:41201` | Web 工作台与 Agent HTTP/SSE 监听地址 |
+| `MCP_BIND` | `127.0.0.1:41200` | MCP 服务监听地址（路径 `/mcp`） |
 | `GROW_CONFIG_DIR` | `~/.config/grow` | 本地模型路由、密钥与生成参数配置目录 |
 | `AGENT_WEB_DIR` | `frontend/dist` | 前端静态产物目录 |
 
 ```bash
 # 后端单测
 cargo check --bin codex-workspace-mcp --tests
-cargo test --bin codex-workspace-mcp -- --test-threads=2
+cargo test --lib -- --test-threads=2
 
 # 原生桌面端编译检查
 cargo check --manifest-path desktop-iced/Cargo.toml --tests

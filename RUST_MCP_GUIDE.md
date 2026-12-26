@@ -276,7 +276,7 @@ sequenceDiagram
 1. **本地调试启动**：
    在终端运行：
    ```bash
-   cargo run
+   cargo run --bin codex-workspace-mcp
    ```
    你所有的 `println!` 或调试 `log` 都会直接以漂亮的格式输出在控制台里，**完全不影响与 Agent 的 JSON-RPC 通信**！
 2. **在 Agent 客户端中配置**：
@@ -285,7 +285,7 @@ sequenceDiagram
    {
      "mcpServers": {
        "rust-semantic-mcp": {
-         "url": "http://127.0.0.1:3000/mcp"
+         "url": "http://127.0.0.1:41200/mcp"
       }
      }
    }

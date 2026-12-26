@@ -184,10 +184,10 @@ See [docs/desktop-packaging.md](docs/desktop-packaging.md) for full prerequisite
 ```bash
 npm --prefix frontend ci
 npm --prefix frontend run build
-cargo run --release
+cargo run --release --bin codex-workspace-mcp
 ```
 
-Open **http://127.0.0.1:3001/agent** and configure your model provider & API key in Settings.
+Open **http://127.0.0.1:41201/agent** and configure your model provider & API key in Settings.
 
 <details>
 <summary><strong>Environment Variables &amp; Test Commands</strong></summary>
@@ -195,15 +195,15 @@ Open **http://127.0.0.1:3001/agent** and configure your model provider & API key
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WORKSPACE_ROOT` | Current directory | Default task workspace root |
-| `AGENT_BIND` | `127.0.0.1:3001` | HTTP/SSE Agent & Web Workbench bind address |
-| `MCP_BIND` | `127.0.0.1:3000` | MCP server bind address (`/mcp`) |
+| `AGENT_BIND` | `127.0.0.1:41201` | HTTP/SSE Agent & Web Workbench bind address |
+| `MCP_BIND` | `127.0.0.1:41200` | MCP server bind address (`/mcp`) |
 | `GROW_CONFIG_DIR` | `~/.config/grow` | Local model routing, credentials, and parameter config |
 | `AGENT_WEB_DIR` | `frontend/dist` | Static web frontend bundle directory |
 
 ```bash
 # Core backend tests
 cargo check --bin codex-workspace-mcp --tests
-cargo test --bin codex-workspace-mcp -- --test-threads=2
+cargo test --lib -- --test-threads=2
 
 # Native iced desktop check & headless UI verification
 cargo check --manifest-path desktop-iced/Cargo.toml --tests

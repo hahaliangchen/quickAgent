@@ -32,7 +32,7 @@ npm run build
 
 The build writes `dist/`, which Rust serves at `/agent` and `/agent/settings`.
 Both routes require the build; there is no embedded classic-page fallback. For frontend work,
-`npm run dev` serves `/agent/` with task API requests proxied to port 3001.
+`npm run dev` serves `/agent/` with task API requests proxied to `http://127.0.0.1:41201` by default. Set `AGENT_BACKEND` to override the proxy target.
 
 ## Scope
 

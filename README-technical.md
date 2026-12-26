@@ -134,18 +134,18 @@ cd frontend
 npm install
 npm run build
 cd ..
-cargo run
+cargo run --bin codex-workspace-mcp
 ```
 
-打开 `http://127.0.0.1:3001/agent`，在 `/agent/settings` 配置提供商、密钥与主 Agent 模型。设置页和任务页都来自 `frontend/dist`；缺少构建产物时返回 503 并提示构建。旧的 `/agent/classic` 页面、内嵌网页运行时及 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/models` 兼容入口已删除。
+打开 `http://127.0.0.1:41201/agent`，在 `/agent/settings` 配置提供商、密钥与主 Agent 模型。设置页和任务页都来自 `frontend/dist`；缺少构建产物时返回 503 并提示构建。旧的 `/agent/classic` 页面、内嵌网页运行时及 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/models` 兼容入口已删除。
 
-前端开发运行 `npm run dev`，页面位于 `http://127.0.0.1:5173/agent/`，默认代理到 `127.0.0.1:3001`；可用 `AGENT_BACKEND` 调整代理目标。
+在仓库根目录运行 `npm --prefix frontend run dev`，页面位于 `http://127.0.0.1:5173/agent/`，默认代理到 `127.0.0.1:41201`；可用 `AGENT_BACKEND` 调整代理目标。
 
 环境变量：
 
 - `WORKSPACE_ROOT`：任务工作区，默认启动目录。
-- `AGENT_BIND`：任务服务地址，默认 `127.0.0.1:3001`。
-- `MCP_BIND`：MCP 地址，默认 `127.0.0.1:3000`，入口为 `/mcp`。
+- `AGENT_BIND`：任务服务地址，默认 `127.0.0.1:41201`。
+- `MCP_BIND`：MCP 地址，默认 `127.0.0.1:41200`，入口为 `/mcp`。
 - `AGENT_WEB_DIR`：前端构建产物目录，默认 `frontend/dist`。
 - `GROW_CONFIG_DIR`：配置目录，默认 `~/.config/grow`（遵循 `XDG_CONFIG_HOME`，Windows 为 `%APPDATA%\grow`）。
 - `AGENT_BROWSER_PATH`：可选的 Chrome、Edge 或 Chromium 可执行文件路径。
