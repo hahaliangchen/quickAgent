@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="frontend/src/assets/windmill-mark.svg" alt="QuickAgent Logo" width="56" height="56">
+  <img src="desktop-iced/assets/icons/icon.png" alt="QuickAgent Logo" width="72" height="72">
 </p>
 
 <h1 align="center">QuickAgent</h1>
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="README.zh-CN.md"><strong>简体中文</strong></a> ·
-  <a href="https://github.com/hahaliangchen/quickAgent/releases">下载安装包</a> ·
+  <a href="https://github.com/quickagent-lab/quickagent/releases">下载安装包</a> ·
   <a href="docs/architecture-v2.md">架构设计文档 v2</a> ·
   <a href="docs/desktop-packaging.md">桌面端打包说明</a>
 </p>
@@ -153,7 +153,7 @@ QuickAgent 开箱即支持云端 API 与本地私有化模型，并在 **「设�
 
 ### 方式一：直接下载预编译安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/hahaliangchen/quickAgent/releases) 下载对应平台安装包：Windows（`.exe` / `.zip`）、macOS（`.dmg`）、Linux（`.deb` / `.tar.gz`）。
+前往 [GitHub Releases](https://github.com/quickagent-lab/quickagent/releases) 下载对应平台安装包：Windows（`.exe` / `.zip`）、macOS（`.dmg`）、Linux（`.deb` / `.tar.gz`）。
 
 ### 方式二：从源码运行纯 Rust 原生桌面端（`desktop-iced`）
 

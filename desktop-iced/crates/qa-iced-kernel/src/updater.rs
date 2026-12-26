@@ -1,7 +1,7 @@
 //! Cross-platform self-updater for QuickAgent (`desktop-iced`).
 //!
 //! Supports two update feeds out of the box:
-//! 1. **GitHub Releases API** (default: `hahaliangchen/quickAgent`)
+//! 1. **GitHub Releases API** (default: `quickagent-lab/quickagent`)
 //! 2. **Custom / Intranet JSON Manifest** (`latest.json`)
 //!
 //! Security & reliability guarantees:
@@ -29,11 +29,11 @@ use crate::storage_root::desktop_data_dir;
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default GitHub repository for official releases.
-pub const DEFAULT_GITHUB_REPO: &str = "hahaliangchen/quickAgent";
+pub const DEFAULT_GITHUB_REPO: &str = "quickagent-lab/quickagent";
 
 /// Default GitHub Releases API endpoint.
 pub const DEFAULT_GITHUB_RELEASE_API: &str =
-    "https://api.github.com/repos/hahaliangchen/quickAgent/releases/latest";
+    "https://api.github.com/repos/quickagent-lab/quickagent/releases/latest";
 
 const HTTP_USER_AGENT: &str = concat!("QuickAgent-Updater/", env!("CARGO_PKG_VERSION"));
 
@@ -176,7 +176,7 @@ pub fn current_platform_key() -> &'static str {
 
 /// Normalize a user-supplied update source into a concrete HTTP(S) JSON endpoint.
 /// Accepts:
-/// - blank -> default GitHub Releases API (`hahaliangchen/quickAgent`)
+/// - blank -> default GitHub Releases API (`quickagent-lab/quickagent`)
 /// - `owner/repo` -> GitHub Releases API for that repo
 /// - `https://github.com/owner/repo` -> GitHub Releases API for that repo
 /// - any `http(s)://...` URL (e.g. intranet `http://192.168.1.10/quickagent/latest.json`)
@@ -1412,12 +1412,12 @@ mod tests {
             DEFAULT_GITHUB_RELEASE_API
         );
         assert_eq!(
-            normalize_update_source("hahaliangchen/quickAgent").unwrap(),
-            "https://api.github.com/repos/hahaliangchen/quickAgent/releases/latest"
+            normalize_update_source("quickagent-lab/quickagent").unwrap(),
+            "https://api.github.com/repos/quickagent-lab/quickagent/releases/latest"
         );
         assert_eq!(
-            normalize_update_source("https://github.com/hahaliangchen/quickAgent/releases").unwrap(),
-            "https://api.github.com/repos/hahaliangchen/quickAgent/releases/latest"
+            normalize_update_source("https://github.com/quickagent-lab/quickagent/releases").unwrap(),
+            "https://api.github.com/repos/quickagent-lab/quickagent/releases/latest"
         );
         assert_eq!(
             normalize_update_source("http://192.168.1.50:8080/quickagent/latest.json").unwrap(),
@@ -1432,23 +1432,23 @@ mod tests {
         let body = json!({
             "tag_name": "v0.2.2",
             "body": "- 新增固定官方厂商卡片\n- 支持自动更新",
-            "html_url": "https://github.com/hahaliangchen/quickAgent/releases/tag/v0.2.2",
+            "html_url": "https://github.com/quickagent-lab/quickagent/releases/tag/v0.2.2",
             "published_at": "2026-12-22T01:00:00Z",
             "assets": [
                 {
                     "name": "QuickAgent-0.2.2-Linux-x86_64-portable.tar.gz",
-                    "browser_download_url": "https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.2/QuickAgent-0.2.2-Linux-x86_64-portable.tar.gz",
+                    "browser_download_url": "https://github.com/quickagent-lab/quickagent/releases/download/v0.2.2/QuickAgent-0.2.2-Linux-x86_64-portable.tar.gz",
                     "size": 123456,
                     "digest": format!("sha256:{hash}")
                 },
                 {
                     "name": "QuickAgent-0.2.2-Windows-x64-portable.zip",
-                    "browser_download_url": "https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.2/QuickAgent-0.2.2-Windows-x64-portable.zip",
+                    "browser_download_url": "https://github.com/quickagent-lab/quickagent/releases/download/v0.2.2/QuickAgent-0.2.2-Windows-x64-portable.zip",
                     "size": 234567
                 },
                 {
                     "name": "QuickAgent-0.2.2-macOS-arm64.dmg",
-                    "browser_download_url": "https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.2/QuickAgent-0.2.2-macOS-arm64.dmg",
+                    "browser_download_url": "https://github.com/quickagent-lab/quickagent/releases/download/v0.2.2/QuickAgent-0.2.2-macOS-arm64.dmg",
                     "size": 345678
                 }
             ]

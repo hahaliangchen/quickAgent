@@ -1,7 +1,7 @@
 # QuickAgent 版权声明与商业双协议说明（Dual License）
 
 **Copyright (c) 2026 hahaliangchen. All rights reserved.**  
-**原始开源仓库**：https://github.com/hahaliangchen/quickAgent
+**原始开源仓库**：https://github.com/quickagent-lab/quickagent
 
 QuickAgent 采用 **「AGPL-3.0 开源协议 + 商业授权」双协议模式（Dual License）**，个人学习与合规开源社区可免费使用，企业闭源改造与私有化部署须取得版权人书面商业授权。
 
@@ -39,4 +39,4 @@ QuickAgent 采用 **「AGPL-3.0 开源协议 + 商业授权」双协议模式（
 QuickAgent is copyright © 2026 **hahaliangchen** and is dual-licensed under:
 
 1. **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Any modified version distributed or made available over a network (including internal enterprise deployments) must disclose its complete corresponding source code under AGPL-3.0 and preserve all copyright notices.
-2. **Commercial License** — required for proprietary/closed-source use, rebranding/OEM, or internal enterprise deployment without AGPL-3.0 source-disclosure obligations. Please contact **hahaliangchen** via https://github.com/hahaliangchen/quickAgent to obtain a written commercial license.
+2. **Commercial License** — required for proprietary/closed-source use, rebranding/OEM, or internal enterprise deployment without AGPL-3.0 source-disclosure obligations. Please contact **hahaliangchen** via https://github.com/quickagent-lab/quickagent to obtain a written commercial license.

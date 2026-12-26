@@ -4,7 +4,7 @@ version = "0.2.5"
 edition = "2024"
 authors = ["hahaliangchen"]
 license = "AGPL-3.0-only"
-repository = "https://github.com/hahaliangchen/quickAgent"
+repository = "https://github.com/quickagent-lab/quickagent"
 [workspace]
 members = [
     "quickagent-bridge",

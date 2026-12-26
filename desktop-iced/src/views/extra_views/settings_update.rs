@@ -437,7 +437,7 @@ pub(super) fn view_update_section(app: &AppRuntime, p: Palette) -> Element<'_, M
     let mut source_row = row![
         container(
             text_input(
-                "留空默认 GitHub（hahaliangchen/quickAgent），或填内网 latest.json URL",
+                "留空默认 GitHub（quickagent-lab/quickagent），或填内网 latest.json URL",
                 &upd.source_url,
             )
             .on_input(Message::SettingsUpdateSourceChanged)

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="frontend/src/assets/windmill-mark.svg" alt="QuickAgent Logo" width="56" height="56">
+  <img src="desktop-iced/assets/icons/icon.png" alt="QuickAgent Logo" width="72" height="72">
 </p>
 
 <h1 align="center">QuickAgent</h1>
@@ -16,7 +16,7 @@
 <p align="center">
   <a href="README.md"><strong>English</strong></a> ·
   <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="https://github.com/hahaliangchen/quickAgent/releases">Releases</a> ·
+  <a href="https://github.com/quickagent-lab/quickagent/releases">Releases</a> ·
   <a href="docs/architecture-v2.md">Architecture v2</a> ·
   <a href="docs/desktop-packaging.md">Desktop Packaging</a>
 </p>
@@ -153,7 +153,7 @@ QuickAgent works out of the box with both cloud APIs and self-hosted local infer
 
 ### Option 1: Prebuilt Desktop Releases (Recommended)
 
-Download prebuilt installers for **Windows (`.exe` / `.zip`)**, **macOS (`.dmg`)**, or **Linux (`.deb` / `.tar.gz`)** from [GitHub Releases](https://github.com/hahaliangchen/quickAgent/releases).
+Download prebuilt installers for **Windows (`.exe` / `.zip`)**, **macOS (`.dmg`)**, or **Linux (`.deb` / `.tar.gz`)** from [GitHub Releases](https://github.com/quickagent-lab/quickagent/releases).
 
 ### Option 2: Run Native Rust Desktop from Source (`desktop-iced`)
 

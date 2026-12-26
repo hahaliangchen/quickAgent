@@ -44,7 +44,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-DEFAULT_REPO = "hahaliangchen/quickAgent"
+DEFAULT_REPO = "quickagent-lab/quickagent"
 USER_AGENT = "QuickAgent-Local-Release-Publisher/1.0"
 
 

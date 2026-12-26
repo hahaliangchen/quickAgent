@@ -5,7 +5,7 @@ Usage:
     python3 scripts/generate-release-manifest.py \\
         --version 0.2.2 \\
         --dir dist \\
-        --base-url https://github.com/hahaliangchen/quickAgent/releases/download/v0.2.2 \\
+        --base-url https://github.com/quickagent-lab/quickagent/releases/download/v0.2.2 \\
         --notes "- 新功能 1\\n- 修复 2"
 """
 
@@ -117,7 +117,7 @@ def main() -> int:
         "published_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "notes": notes,
         "release_url": args.release_url
-        or f"https://github.com/hahaliangchen/quickAgent/releases/tag/v{version}",
+        or f"https://github.com/quickagent-lab/quickagent/releases/tag/v{version}",
         "platforms": {k: v[1] for k, v in sorted(chosen.items())},
     }
     manifest_path = out_dir / "latest.json"
