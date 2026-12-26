@@ -30,10 +30,13 @@
   <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0%20%7C%20Commercial-dc2626">
 </p>
 
+<h3 align="center">🎬 60-Second Launch Trailer — Think. Code. Model. Paint. Play</h3>
+
+https://github.com/user-attachments/assets/84df99ef-478b-4878-b971-283a52ba0b6a
+
 <p align="center">
   <img src="docs/assets/showcase/hero-overview.png" alt="QuickAgent Native Rust Desktop Overview — Dual-Brain Observer, Task Plan & Atomic Diffs" width="100%">
 </p>
-<!-- Optional: wrap the hero image above with a GitHub CDN 60s demo video URL when ready -->
 
 ---
 

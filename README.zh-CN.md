@@ -30,10 +30,13 @@
   <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0%20%7C%20Commercial-dc2626">
 </p>
 
+<h3 align="center">🎬 60 秒官方演示片 — 思考 · 编程 · 3D 建模 · 绘画 · 复古街机（100% Rust）</h3>
+
+https://github.com/user-attachments/assets/84df99ef-478b-4878-b971-283a52ba0b6a
+
 <p align="center">
   <img src="docs/assets/showcase/hero-overview.png" alt="QuickAgent 纯 Rust 原生桌面工作台 — 双脑观察者、任务计划与原子级 Diff" width="100%">
 </p>
-<!-- 后续可将上方首屏截图包裹 60 秒演示 MP4 的 GitHub CDN 链接 -->
 
 ---
 
