@@ -5,5 +5,5 @@
   "title": "建模工厂",
   "enabled_by_default": true,
   "skill": "SKILL.md",
-  "tools": ["studio3d__get_scene", "studio3d__edit", "studio3d__capture_viewport", "studio3d__render_offline", "studio3d__render_sequence", "studio3d__simulate_physics", "studio3d__asset_library", "studio3d__measure", "studio3d__diagnose", "studio3d__save_project", "studio3d__open_project", "studio3d__import_asset", "studio3d__set_environment", "studio3d__set_texture_map", "studio3d__export_uv_template"]
+  "tools": ["studio3d__get_scene", "studio3d__edit", "studio3d__capture_viewport", "studio3d__render_offline", "studio3d__render_sequence", "studio3d__simulate_physics", "studio3d__asset_library", "studio3d__measure", "studio3d__diagnose", "studio3d__lint_scene", "studio3d__save_project", "studio3d__open_project", "studio3d__import_asset", "studio3d__set_environment", "studio3d__set_texture_map", "studio3d__export_uv_template"]
 }

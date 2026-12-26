@@ -1,7 +1,7 @@
 //! Offline path-tracing job (WGPU compute GPU/iGPU with CPU fallback), isolated from preview & undo history.
-use crate::state::Studio3DState;
+use crate::state::{Studio3DExportInput, Studio3DState};
 use anyhow::{Result, ensure};
-use qa_3d_core::{ExportBackground, PathTraceOptions, Scene3D};
+use qa_3d_core::{ExportBackground, PathTraceOptions};
 use qa_3d_renderer::render_scene_pathtraced_gpu_or_cpu;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ struct Options {
 }
 
 pub(super) struct OfflineJob {
-    scene: Scene3D,
+    export_input: Studio3DExportInput,
     revision: u64,
     aspect: f32,
     options: Options,
@@ -40,9 +40,9 @@ impl OfflineJob {
             "scene changed; read studio3d.get_scene again"
         );
         ensure!(!st.dragging(), "finish the current drag before offline rendering");
-        let scene = st.render_scene();
+        let export_input = st.export_render_input();
         Ok(Self {
-            scene,
+            export_input,
             revision: st.edit_revision,
             aspect: st.viewport_aspect,
             options,
@@ -73,7 +73,7 @@ impl OfflineJob {
         let denoise = self.options.denoise.unwrap_or(true);
         let background = self.options.background.unwrap_or(ExportBackground::Sky);
 
-        let evaluated = self.scene.export_geometry()?;
+        let evaluated = self.export_input.evaluate()?;
         let opts = PathTraceOptions {
             width: w,
             height: h,
@@ -112,8 +112,8 @@ impl OfflineJob {
             "seed": output.seed,
             "denoised": output.denoised,
             "background": background,
-            "exposure_ev": self.scene.exposure_ev,
-            "tone_mapping": self.scene.tone_mapping,
+            "exposure_ev": evaluated.exposure_ev,
+            "tone_mapping": evaluated.tone_mapping,
             "triangles": output.triangles,
             "rays_traced": output.rays_traced,
             "exr_path": exr_saved,

@@ -24,7 +24,7 @@ pub enum Relation {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct WorldTri {
+pub(crate) struct WorldTri {
     pub v: [Vec3; 3],
     pub aabb: Aabb3,
     pub centroid: Vec3,
@@ -70,7 +70,7 @@ impl BvhNode {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TriBvh {
+pub(crate) struct TriBvh {
     pub tris: Vec<WorldTri>,
     nodes: Vec<BvhNode>,
 }
@@ -224,7 +224,7 @@ fn build_node(tris: &mut [WorldTri], start: usize, len: usize, nodes: &mut Vec<B
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SurfaceQuery {
+pub(crate) struct SurfaceQuery {
     pub distance: f32,
     pub intersecting: bool,
     pub relation: Relation,
@@ -260,7 +260,7 @@ impl Ord for PairEntry {
     }
 }
 
-pub(super) fn query_pair_surface(
+pub(crate) fn query_pair_surface(
     bvh_a: &TriBvh,
     bvh_b: &TriBvh,
     aabb_overlap: bool,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use iced::Task;
 use qa_3d_core::{
     AssetLibrary, Axis, Edit, GeometryGraph, GeometryNode, GeometryNodeKind, MaterialGraph,
-    MaterialNode, MaterialNodeKind, Modifier, ParametricPrimitive, paint_texture_stroke_on_node,
+    MaterialNode, MaterialNodeKind, Modifier, ParametricPrimitive, paint_texture_stroke_with_island,
 };
 use serde_json::json;
 
@@ -71,8 +71,12 @@ impl QuickAgentApp {
         desktop_data_dir().join("studio3d-assets")
     }
 
-    pub(super) fn refresh_asset_browser_task(&self) -> Task<Message> {
+    pub(super) fn refresh_asset_browser_task(&mut self) -> Task<Message> {
         let dir = self.studio3d_asset_library_dir();
+        let expected_dir = dir.clone();
+        self.state.studio3d.asset_browser_request =
+            self.state.studio3d.asset_browser_request.wrapping_add(1);
+        let request = self.state.studio3d.asset_browser_request;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -93,7 +97,13 @@ impl QuickAgentApp {
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| format!("{e:#}")))
             },
-            |res| Message::Studio3D(Studio3DMessage::AssetBrowserLoaded(res)),
+            move |result| {
+                Message::Studio3D(Studio3DMessage::AssetBrowserLoaded {
+                    request,
+                    expected_dir,
+                    result,
+                })
+            },
         )
     }
 
@@ -109,28 +119,30 @@ impl QuickAgentApp {
             } => {
                 let st = &mut self.state.studio3d;
                 let eval_scene = st.viewport_scene();
-                if let Some((hit_id, uv)) = eval_scene.pick_surface_uv(norm_x, norm_y, aspect) {
+                if let Some((hit_id, uv, island_id)) =
+                    eval_scene.pick_surface_uv_island(norm_x, norm_y, aspect)
+                {
                     // Start the single-undo stroke transaction on the FIRST actual mesh hit,
                     // even when the user pressed on empty background and dragged onto the mesh.
                     if !st.painting_stroke {
                         st.push_undo();
                         st.painting_stroke = true;
                     }
-                    let from_uv = if !begin_stroke {
+                    let from_hit = if !begin_stroke {
                         st.last_paint_hit
-                            .filter(|(prev_id, _)| *prev_id == hit_id)
-                            .map(|(_, prev_uv)| prev_uv)
+                            .filter(|(prev_id, _, _)| *prev_id == hit_id)
+                            .map(|(_, prev_uv, prev_island)| (prev_uv, prev_island))
                     } else {
                         None
                     };
                     let color = st.paint_color;
                     let radius = st.paint_radius;
                     let strength = st.paint_strength;
-                    if let Err(err) = paint_texture_stroke_on_node(
+                    if let Err(err) = paint_texture_stroke_with_island(
                         &mut st.scene,
                         hit_id,
-                        from_uv,
-                        uv,
+                        from_hit,
+                        (uv, island_id),
                         radius,
                         color,
                         strength,
@@ -138,12 +150,12 @@ impl QuickAgentApp {
                     ) {
                         st.error = Some(format!("表面绘制失败：{err:#}"));
                     } else {
-                        st.last_paint_hit = Some((hit_id, uv));
+                        st.last_paint_hit = Some((hit_id, uv, island_id));
                         st.scene.select_one(Some(hit_id));
                         st.edit_revision += 1;
                         st.error = None;
                         st.notice = Some(format!(
-                            "3D 表面绘制 · UV ({:.2}, {:.2})",
+                            "3D 表面绘制 · UV ({:.2}, {:.2}) · 岛 #{island_id}",
                             uv[0], uv[1]
                         ));
                     }
@@ -174,7 +186,10 @@ impl QuickAgentApp {
 
             // ── P1-2: Interactive Animation Timeline ─────────────────────────
             Studio3DMessage::ToggleTimelinePlay => {
-                self.state.studio3d.timeline_playing = !self.state.studio3d.timeline_playing;
+                let st = &mut self.state.studio3d;
+                st.timeline_playing = !st.timeline_playing;
+                st.playback_frame_f = st.scene.timeline.current_frame as f32;
+                st.playback_last_tick = None;
                 Some(Task::none())
             }
             Studio3DMessage::TimelineTick => {
@@ -190,13 +205,62 @@ impl QuickAgentApp {
                 } else {
                     st.timeline_playing = false;
                 }
+                let cur = tl.current_frame;
+                let fps = tl.fps;
+                st.playback_frame_f = cur as f32;
+                if st.physics_preview.as_ref().is_some_and(|p| p.frame != cur) {
+                    st.physics_preview = Some(qa_3d_core::simulate_rigid_bodies(&st.scene, cur, fps));
+                }
                 self.refresh_studio3d_offscreen_if_needed();
+                Some(Task::none())
+            }
+            Studio3DMessage::TimelineFrame(now) => {
+                let st = &mut self.state.studio3d;
+                if !st.timeline_playing {
+                    st.playback_last_tick = None;
+                    return Some(Task::none());
+                }
+                let dt = st
+                    .playback_last_tick
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.1))
+                    .unwrap_or(0.0);
+                st.playback_last_tick = Some(now);
+                let tl = &mut st.scene.timeline;
+                let start = tl.frame_start as f32;
+                let end = tl.frame_end as f32;
+                let fps_u32 = tl.fps.clamp(1, 120);
+                let fps = fps_u32 as f32;
+                if st.playback_frame_f < start || st.playback_frame_f > end {
+                    st.playback_frame_f = tl.current_frame.clamp(tl.frame_start, tl.frame_end) as f32;
+                }
+                let next_f = st.playback_frame_f + dt * fps;
+                if next_f <= end {
+                    st.playback_frame_f = next_f;
+                } else if st.timeline_loop {
+                    let span = (end - start).max(1.0);
+                    st.playback_frame_f = start + (next_f - start).rem_euclid(span);
+                } else {
+                    st.playback_frame_f = end;
+                    st.timeline_playing = false;
+                    st.playback_last_tick = None;
+                }
+                let cur = (st.playback_frame_f.floor() as u32).clamp(tl.frame_start, tl.frame_end);
+                tl.current_frame = cur;
+                if st.physics_preview.as_ref().is_some_and(|p| p.frame != cur) {
+                    st.physics_preview = Some(qa_3d_core::simulate_rigid_bodies(&st.scene, cur, fps_u32));
+                }
                 Some(Task::none())
             }
             Studio3DMessage::ScrubFrame(frame) => {
                 let st = &mut self.state.studio3d;
                 let clamped = frame.clamp(st.scene.timeline.frame_start, st.scene.timeline.frame_end);
                 st.scene.timeline.current_frame = clamped;
+                st.playback_frame_f = clamped as f32;
+                st.playback_last_tick = None;
+                if st.physics_preview.as_ref().is_some_and(|p| p.frame != clamped) {
+                    let fps = st.scene.timeline.fps;
+                    st.physics_preview = Some(qa_3d_core::simulate_rigid_bodies(&st.scene, clamped, fps));
+                }
                 self.refresh_studio3d_offscreen_if_needed();
                 Some(Task::none())
             }
@@ -204,39 +268,120 @@ impl QuickAgentApp {
                 self.state.studio3d.timeline_interp = interp;
                 Some(Task::none())
             }
+            Studio3DMessage::SetTimelineActiveTrack(track) => {
+                if matches!(track.as_str(), "node" | "camera" | "lighting") {
+                    self.state.studio3d.timeline_active_track = track;
+                }
+                Some(Task::none())
+            }
+            Studio3DMessage::InsertKeyframeAtCurrent(target) => {
+                let st = &mut self.state.studio3d;
+                let cur = st.scene.timeline.current_frame;
+                let interp = st.timeline_interp;
+                // Record the currently evaluated viewport pose (timeline + physics + active drag preview),
+                // never snapping back to stale rest transforms.
+                let evaluated = st.viewport_scene();
+                let cmd = match target.as_str() {
+                    "node" => {
+                        let Some(id) = st.scene.selected_id else {
+                            st.error = Some("插入物体关键帧前请先选中物体".into());
+                            return Some(Task::none());
+                        };
+                        let transform = evaluated
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .map(|n| n.transform);
+                        Edit::SetKeyframe {
+                            frame: cur,
+                            interpolation: Some(interp),
+                            target: "node".into(),
+                            transform,
+                            camera: None,
+                            lighting: None,
+                        }
+                    }
+                    "camera" => Edit::SetKeyframe {
+                        frame: cur,
+                        interpolation: Some(interp),
+                        target: "camera".into(),
+                        transform: None,
+                        camera: Some(qa_3d_core::CameraKeyframe::from_camera(&evaluated.camera)),
+                        lighting: None,
+                    },
+                    "lighting" => Edit::SetKeyframe {
+                        frame: cur,
+                        interpolation: Some(interp),
+                        target: "lighting".into(),
+                        transform: None,
+                        camera: None,
+                        lighting: Some(qa_3d_core::LightingKeyframe::from_scene(&evaluated)),
+                    },
+                    other => {
+                        st.error = Some(format!("不支持的关键帧轨道：{other}"));
+                        return Some(Task::none());
+                    }
+                };
+                st.timeline_active_track = target.clone();
+                if let Err(err) = st.edit(&[cmd]) {
+                    st.error = Some(format!("{err:#}"));
+                } else {
+                    let label = match target.as_str() {
+                        "camera" => "相机",
+                        "lighting" => "灯光",
+                        _ => "物体",
+                    };
+                    st.notice = Some(format!("已在第 {cur} 帧记录{label}当前姿态关键帧"));
+                    st.error = None;
+                }
+                self.refresh_studio3d_offscreen_if_needed();
+                Some(Task::none())
+            }
             Studio3DMessage::DeleteKeyframeAtCurrent(target) => {
-                let cur = self.state.studio3d.scene.timeline.current_frame;
-                let mut cmds = Vec::new();
-                if target == "all" || target == "node" {
-                    if let Some(id) = self.state.studio3d.scene.selected_id {
-                        cmds.push(Edit::RemoveKeyframe {
+                let st = &mut self.state.studio3d;
+                let cur = st.scene.timeline.current_frame;
+                let resolved_target = if matches!(target.as_str(), "node" | "camera" | "lighting") {
+                    target
+                } else {
+                    st.timeline_active_track.clone()
+                };
+                let cmd = match resolved_target.as_str() {
+                    "node" => {
+                        let Some(id) = st.scene.selected_id else {
+                            st.error = Some("删除物体关键帧前请先选中物体".into());
+                            return Some(Task::none());
+                        };
+                        Edit::RemoveKeyframe {
                             frame: cur,
                             target: "node".into(),
                             node_id: Some(id),
-                        });
+                        }
                     }
-                }
-                if target == "all" || target == "camera" {
-                    cmds.push(Edit::RemoveKeyframe {
+                    "camera" => Edit::RemoveKeyframe {
                         frame: cur,
                         target: "camera".into(),
                         node_id: None,
-                    });
-                }
-                if target == "all" || target == "lighting" {
-                    cmds.push(Edit::RemoveKeyframe {
+                    },
+                    "lighting" => Edit::RemoveKeyframe {
                         frame: cur,
                         target: "lighting".into(),
                         node_id: None,
-                    });
-                }
-                if !cmds.is_empty() {
-                    if let Err(err) = self.state.studio3d.edit(&cmds) {
-                        self.state.studio3d.error = Some(format!("{err:#}"));
-                    } else {
-                        self.state.studio3d.notice = Some(format!("已删除第 {cur} 帧关键帧"));
-                        self.state.studio3d.error = None;
+                    },
+                    other => {
+                        st.error = Some(format!("不支持的关键帧轨道：{other}"));
+                        return Some(Task::none());
                     }
+                };
+                if let Err(err) = st.edit(&[cmd]) {
+                    st.error = Some(format!("{err:#}"));
+                } else {
+                    let label = match resolved_target.as_str() {
+                        "camera" => "相机",
+                        "lighting" => "灯光",
+                        _ => "物体",
+                    };
+                    st.notice = Some(format!("已删除第 {cur} 帧{label}关键帧"));
+                    st.error = None;
                 }
                 self.refresh_studio3d_offscreen_if_needed();
                 Some(Task::none())
@@ -247,6 +392,9 @@ impl QuickAgentApp {
                 to_frame,
             } => {
                 let st = &mut self.state.studio3d;
+                if matches!(target.as_str(), "node" | "camera" | "lighting") {
+                    st.timeline_active_track = target.clone();
+                }
                 let selected_id = st.scene.selected_id;
                 let mut draft = st.scene.clone();
                 match draft.timeline.move_keyframe(&target, selected_id, from_frame, to_frame) {
@@ -258,7 +406,9 @@ impl QuickAgentApp {
                         st.notice = Some(format!("已将关键帧从第 {from_frame} 帧移至第 {to_frame} 帧"));
                         st.error = None;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        st.notice = Some(format!("第 {from_frame} 帧无可移动的关键帧"));
+                    }
                     Err(err) => {
                         st.error = Some(format!("移动关键帧失败：{err:#}"));
                     }
@@ -276,8 +426,17 @@ impl QuickAgentApp {
                 Some(Task::none())
             }
             Studio3DMessage::RefreshAssetBrowser => Some(self.refresh_asset_browser_task()),
-            Studio3DMessage::AssetBrowserLoaded(res) => {
-                match res {
+            Studio3DMessage::AssetBrowserLoaded {
+                request,
+                expected_dir,
+                result,
+            } => {
+                if request != self.state.studio3d.asset_browser_request
+                    || expected_dir != self.studio3d_asset_library_dir()
+                {
+                    return Some(Task::none());
+                }
+                match result {
                     Ok((entries, diag, thumbs)) => {
                         self.state.studio3d.asset_entries = entries;
                         self.state.studio3d.asset_diagnostics = Some(diag);
@@ -1311,5 +1470,105 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_timeline_insert_evaluated_scoped_delete_and_conflict_guard() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let a_id = app.state.studio3d.scene.nodes[0].id;
+        let b_id = app.state.studio3d.scene.add_primitive(qa_3d_core::PrimitiveKind::Sphere);
+        app.state.studio3d.scene.select_one(Some(a_id));
+
+        let a_start = app.state.studio3d.scene.nodes[0].transform;
+        let mut a_end = a_start;
+        a_end.position[0] += 8.0;
+        app.state.studio3d.scene.timeline
+            .set_node_keyframe(a_id, 1, a_start, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+        app.state.studio3d.scene.timeline
+            .set_node_keyframe(a_id, 21, a_end, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+        let b_pose = app.state.studio3d.scene.nodes[1].transform;
+        app.state.studio3d.scene.timeline
+            .set_node_keyframe(b_id, 1, b_pose, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+
+        let mut cam1 = qa_3d_core::CameraKeyframe::from_camera(&app.state.studio3d.scene.camera);
+        let mut cam2 = cam1;
+        cam1.yaw_deg = 10.0;
+        cam2.yaw_deg = 90.0;
+        app.state.studio3d.scene.timeline
+            .set_camera_keyframe(1, cam1, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+        app.state.studio3d.scene.timeline
+            .set_camera_keyframe(21, cam2, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+
+        let mut lk1 = qa_3d_core::LightingKeyframe::from_scene(&app.state.studio3d.scene);
+        let mut lk2 = lk1;
+        lk1.sun_intensity = 1.0;
+        lk2.sun_intensity = 5.0;
+        app.state.studio3d.scene.timeline
+            .set_lighting_keyframe(1, lk1, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+        app.state.studio3d.scene.timeline
+            .set_lighting_keyframe(21, lk2, qa_3d_core::Interpolation::Linear)
+            .unwrap();
+
+        // Scrub to midpoint frame 11 and insert keyframes via desktop buttons -> must capture evaluated pose
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ScrubFrame(11)));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("node".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("camera".into())));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("lighting".into())));
+
+        let kf_a = app.state.studio3d.scene.timeline.node_tracks[&a_id]
+            .iter()
+            .find(|k| k.frame == 11)
+            .unwrap();
+        assert!((kf_a.value.position[0] - (a_start.position[0] + 4.0)).abs() < 1e-3);
+        let kf_cam = app.state.studio3d.scene.timeline.camera_track
+            .iter()
+            .find(|k| k.frame == 11)
+            .unwrap();
+        assert!((kf_cam.value.yaw_deg - 50.0).abs() < 1e-3);
+        let kf_lk = app.state.studio3d.scene.timeline.lighting_track
+            .iter()
+            .find(|k| k.frame == 11)
+            .unwrap();
+        assert!((kf_lk.value.sun_intensity - 3.0).abs() < 1e-3);
+
+        // Conflict guard on MoveKeyframe (11 -> 21 already occupied on A)
+        let _ = app.update(Message::Studio3D(Studio3DMessage::MoveKeyframe {
+            target: "node".into(),
+            from_frame: 11,
+            to_frame: 21,
+        }));
+        assert!(app.state.studio3d.error.as_deref().unwrap_or("").contains("已阻止覆盖"));
+        assert_eq!(app.state.studio3d.scene.timeline.node_tracks[&a_id].len(), 3);
+
+        // Moving frame 11 while B is selected (B has no key at 11) must refuse and never move A
+        app.state.studio3d.scene.select_one(Some(b_id));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::MoveKeyframe {
+            target: "node".into(),
+            from_frame: 11,
+            to_frame: 15,
+        }));
+        assert!(app.state.studio3d.error.as_deref().unwrap_or("").contains("已阻止"));
+        assert!(app.state.studio3d.scene.timeline.node_tracks[&a_id].iter().any(|k| k.frame == 11));
+
+        // Scoped delete: deleting "node" at frame 11 leaves camera & lighting intact; second delete errors without undo
+        app.state.studio3d.scene.select_one(Some(a_id));
+        let _ = app.update(Message::Studio3D(Studio3DMessage::DeleteKeyframeAtCurrent("node".into())));
+        assert!(app.state.studio3d.error.is_none());
+        assert!(!app.state.studio3d.scene.timeline.node_tracks[&a_id].iter().any(|k| k.frame == 11));
+        assert!(app.state.studio3d.scene.timeline.camera_track.iter().any(|k| k.frame == 11));
+        assert!(app.state.studio3d.scene.timeline.lighting_track.iter().any(|k| k.frame == 11));
+
+        let undo_before = app.state.studio3d.undo_stack.len();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::DeleteKeyframeAtCurrent("node".into())));
+        assert!(app.state.studio3d.error.is_some(), "deleting absent keyframe must report error");
+        assert_eq!(app.state.studio3d.undo_stack.len(), undo_before, "failed delete must not push undo");
     }
 }

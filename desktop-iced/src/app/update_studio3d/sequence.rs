@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use image::{ImageEncoder, RgbaImage};
-use qa_3d_core::{ExportBackground, Scene3D, simulate_rigid_bodies};
+use qa_3d_core::{ExportBackground, Scene3D, simulate_rigid_bodies, simulate_rigid_bodies_frames};
 use qa_3d_renderer::{ExportRenderOptions, Offscreen3DRenderer};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -102,6 +102,7 @@ struct SequenceOptions {
     background: Option<ExportBackground>,
     include_physics: Option<bool>,
     output_dir: Option<String>,
+    overwrite: Option<bool>,
     track_node_ids: Option<Vec<u64>>,
 }
 
@@ -156,8 +157,18 @@ impl SequenceJob {
         ensure!((1..=16).contains(&samples), "序列输出采样需在 1..=16 之间");
         let background = self.options.background.unwrap_or(ExportBackground::Sky);
         let include_physics = self.options.include_physics.unwrap_or(false);
+        let overwrite = self.options.overwrite.unwrap_or(false);
         let out_dir = self.options.output_dir.as_deref().map(PathBuf::from);
         if let Some(dir) = &out_dir {
+            if !overwrite {
+                for &frame in &frames {
+                    let fp = dir.join(format!("frame_{frame:04}.png"));
+                    ensure!(
+                        !fp.exists(),
+                        "序列输出目录已存在 frame_{frame:04}.png；覆盖需要传 overwrite: true"
+                    );
+                }
+            }
             std::fs::create_dir_all(dir)?;
         }
 
@@ -166,7 +177,17 @@ impl SequenceJob {
             .track_node_ids
             .unwrap_or_else(|| self.rest_scene.timeline.node_tracks.keys().copied().collect());
 
-        let base_exported = self.rest_scene.export_geometry()?;
+        // Pre-simulate physics once from frame 1 on `self.rest_scene` (rest scene + timeline)
+        // so every frame is O(N) and matches desktop/AI single-frame `simulate_rigid_bodies` bit-for-bit.
+        let physics_frames = if include_physics {
+            Some(simulate_rigid_bodies_frames(
+                &self.rest_scene,
+                &frames,
+                self.rest_scene.timeline.fps,
+            ))
+        } else {
+            None
+        };
         let mut renderer = Offscreen3DRenderer::new()?;
         let mut first_img: Option<RgbaImage> = None;
         let mut mid_img: Option<RgbaImage> = None;
@@ -186,11 +207,10 @@ impl SequenceJob {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 anyhow::bail!("序列渲染已取消（已完成 {i}/{} 帧）", frames.len());
             }
-            let mut eval_scene = base_exported.timeline.evaluate_scene(&base_exported, frame);
-            if include_physics {
-                let snap = simulate_rigid_bodies(&eval_scene, frame, eval_scene.timeline.fps);
-                eval_scene = eval_scene.with_physics_snapshot(&snap);
-            }
+            let phys_snap = physics_frames.as_ref().and_then(|m| m.get(&frame));
+            // Uses the exact same canonical evaluation order as single-frame export:
+            // pose + physics -> modifiers (render_levels) -> fallible LBS skinning -> booleans.
+            let eval_scene = self.rest_scene.evaluate_frame_for_export(frame, phys_snap)?;
 
             // Motion continuity metrics
             if let Some(pd) = prev_cam_dist {
@@ -351,5 +371,25 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let err = job.render_with_cancel(Some(&cancel)).unwrap_err();
         assert!(err.to_string().contains("取消"));
+
+        // P0-12: Existing frame_NNNN.png in output_dir must be protected unless overwrite: true
+        let tmp = tempfile::tempdir().unwrap();
+        let sentinel = tmp.path().join("frame_0001.png");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        let blocked = SequenceJob::new(
+            &st,
+            json!({
+                "start_frame": 1,
+                "end_frame": 2,
+                "width": 64,
+                "height": 64,
+                "samples": 1,
+                "output_dir": tmp.path().to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let overwrite_err = blocked.render_with_cancel(None).unwrap_err();
+        assert!(overwrite_err.to_string().contains("overwrite: true"));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel");
     }
 }

@@ -1,6 +1,6 @@
 //! World-space measurement, exact surface clearance/penetration, and precision snapping
 //! shared by the inspector and the agent.
-mod surface;
+pub(crate) mod surface;
 pub use surface::Relation;
 
 use crate::{Aabb3, Axis, Scene3D, Transform3D};

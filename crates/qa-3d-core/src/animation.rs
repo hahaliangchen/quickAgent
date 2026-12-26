@@ -155,6 +155,33 @@ pub struct Keyframe<T> {
     pub interpolation: Interpolation,
 }
 
+/// Lightweight evaluated frame overrides for zero-copy 60 FPS interactive playback.
+/// Stores only animated node transforms + optional camera/lighting overrides without cloning
+/// any mesh geometry, textures, or keyframe tables.
+#[derive(Debug, Clone, Default)]
+pub struct FrameEval {
+    pub frame: f32,
+    pub node_transforms: HashMap<u64, Transform3D>,
+    pub camera: Option<CameraKeyframe>,
+    pub lighting: Option<LightingKeyframe>,
+}
+
+impl FrameEval {
+    pub fn apply_camera(&self, base: &Camera3D) -> Camera3D {
+        let mut cam = *base;
+        if let Some(ck) = &self.camera {
+            cam.target = ck.target;
+            cam.yaw_deg = ck.yaw_deg;
+            cam.pitch_deg = ck.pitch_deg;
+            cam.distance = ck.distance;
+            cam.set_focal_length_mm(ck.focal_length_mm);
+            cam.focus_distance = ck.focus_distance;
+            cam.f_stop = ck.f_stop;
+        }
+        cam
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timeline {
@@ -327,6 +354,10 @@ impl Timeline {
         match target {
             "camera" => {
                 if let Some(idx) = self.camera_track.iter().position(|k| k.frame == from_frame) {
+                    ensure!(
+                        !self.camera_track.iter().any(|k| k.frame == to_frame),
+                        "相机轨道第 {to_frame} 帧已存在关键帧，已阻止覆盖（请先删除目标帧或移至空帧）"
+                    );
                     let mut kf = self.camera_track.remove(idx);
                     kf.frame = to_frame;
                     upsert_keyframe(&mut self.camera_track, kf);
@@ -336,6 +367,10 @@ impl Timeline {
             }
             "lighting" => {
                 if let Some(idx) = self.lighting_track.iter().position(|k| k.frame == from_frame) {
+                    ensure!(
+                        !self.lighting_track.iter().any(|k| k.frame == to_frame),
+                        "灯光轨道第 {to_frame} 帧已存在关键帧，已阻止覆盖（请先删除目标帧或移至空帧）"
+                    );
                     let mut kf = self.lighting_track.remove(idx);
                     kf.frame = to_frame;
                     upsert_keyframe(&mut self.lighting_track, kf);
@@ -344,87 +379,122 @@ impl Timeline {
                 Ok(false)
             }
             "node" => {
-                // Prefer moving the selected node's keyframe if it exists at `from_frame`;
-                // otherwise move all node tracks that share a keyframe at `from_frame`.
-                if let Some(nid) = node_id
-                    && let Some(track) = self.node_tracks.get_mut(&nid)
-                    && let Some(idx) = track.iter().position(|k| k.frame == from_frame)
-                {
-                    let mut kf = track.remove(idx);
-                    kf.frame = to_frame;
-                    upsert_keyframe(track, kf);
-                    return Ok(true);
+                // Only ever move the explicitly selected node's own track; never fall back to
+                // mutating unrelated objects on the summary track, and never silently overwrite
+                // an existing keyframe at `to_frame`.
+                let Some(nid) = node_id else {
+                    anyhow::bail!("拖动对象关键帧前请先选中目标物体（汇总轨道为只读，不支持连带拖动）");
+                };
+                let has_on_selected = self
+                    .node_tracks
+                    .get(&nid)
+                    .is_some_and(|t| t.iter().any(|k| k.frame == from_frame));
+                if !has_on_selected {
+                    let any_other = self
+                        .node_tracks
+                        .iter()
+                        .any(|(&id, t)| id != nid && t.iter().any(|k| k.frame == from_frame));
+                    ensure!(
+                        !any_other,
+                        "当前选中物体在第 {from_frame} 帧没有关键帧，已阻止连带拖动其他物体"
+                    );
+                    return Ok(false);
                 }
-                let mut moved = false;
-                for track in self.node_tracks.values_mut() {
-                    if let Some(idx) = track.iter().position(|k| k.frame == from_frame) {
-                        let mut kf = track.remove(idx);
-                        kf.frame = to_frame;
-                        upsert_keyframe(track, kf);
-                        moved = true;
-                    }
-                }
-                Ok(moved)
+                let track = self.node_tracks.get_mut(&nid).expect("selected node track exists");
+                ensure!(
+                    !track.iter().any(|k| k.frame == to_frame),
+                    "当前选中物体在第 {to_frame} 帧已存在关键帧，已阻止覆盖（请先删除目标帧或移至空帧）"
+                );
+                let idx = track
+                    .iter()
+                    .position(|k| k.frame == from_frame)
+                    .expect("source keyframe exists");
+                let mut kf = track.remove(idx);
+                kf.frame = to_frame;
+                upsert_keyframe(track, kf);
+                Ok(true)
             }
             _ => anyhow::bail!("不支持的关键帧轨道：{target}"),
         }
     }
 
-    /// Evaluate the scene at `frame` non-destructively (never mutates `rest_scene`),
-    /// applying transform tracks (with full parent->child subtree propagation),
-    /// camera tracks, lighting tracks, and any bound skeletons.
-    pub fn evaluate_scene(&self, rest_scene: &Scene3D, frame: u32) -> Scene3D {
-        let mut out = rest_scene.clone();
-        out.timeline.current_frame = frame;
+    /// Evaluate only animated transforms, camera, and lighting at continuous frame `frame`
+    /// without cloning `rest_scene`, meshes, or textures (for silky 60 FPS playback).
+    pub fn evaluate_pose_at(&self, rest_scene: &Scene3D, frame: f32) -> FrameEval {
+        let mut eval = FrameEval {
+            frame,
+            node_transforms: HashMap::new(),
+            camera: sample_track_f32(&self.camera_track, frame, CameraKeyframe::lerp),
+            lighting: sample_track_f32(&self.lighting_track, frame, LightingKeyframe::lerp),
+        };
 
-        // 1. Node transform tracks (in tree order so parent animations propagate to descendants)
         if !self.node_tracks.is_empty() {
-            let parent_map: HashMap<u64, Option<u64>> =
-                out.nodes.iter().map(|n| (n.id, n.parent_id)).collect();
-            let rest_map: HashMap<u64, Transform3D> =
-                rest_scene.nodes.iter().map(|n| (n.id, n.transform)).collect();
-
-            // Compute animated transforms for keyed nodes
-            let mut keyed_delta: HashMap<u64, (Transform3D, Transform3D)> = HashMap::new();
-            for (&nid, track) in &self.node_tracks {
-                if let (Some(&rest_t), Some(anim_t)) = (
-                    rest_map.get(&nid),
-                    sample_track(track, frame, lerp_transform),
-                ) {
-                    keyed_delta.insert(nid, (rest_t, anim_t));
+            let mut keyed_delta: HashMap<u64, (Transform3D, Transform3D)> =
+                HashMap::with_capacity(self.node_tracks.len());
+            for node in &rest_scene.nodes {
+                if let Some(track) = self.node_tracks.get(&node.id)
+                    && let Some(anim_t) = sample_track_f32(track, frame, lerp_transform)
+                {
+                    keyed_delta.insert(node.id, (node.transform, anim_t));
+                    eval.node_transforms.insert(node.id, anim_t);
                 }
             }
-
-            for node in &mut out.nodes {
-                if let Some(&(_from, to)) = keyed_delta.get(&node.id) {
-                    node.transform = to;
-                } else {
-                    // Check nearest animated ancestor and inherit its delta from rest pose
+            if !keyed_delta.is_empty() {
+                let mut parent_map: Option<HashMap<u64, Option<u64>>> = None;
+                for node in &rest_scene.nodes {
+                    if keyed_delta.contains_key(&node.id) || node.parent_id.is_none() {
+                        continue;
+                    }
+                    let pm = parent_map.get_or_insert_with(|| {
+                        rest_scene
+                            .nodes
+                            .iter()
+                            .map(|n| (n.id, n.parent_id))
+                            .collect()
+                    });
                     let mut cur = node.parent_id;
                     while let Some(pid) = cur {
                         if let Some(&(from, to)) = keyed_delta.get(&pid) {
-                            node.transform = inherit_transform(node.transform, from, to);
+                            eval.node_transforms
+                                .insert(node.id, inherit_transform(node.transform, from, to));
                             break;
                         }
-                        cur = parent_map.get(&pid).copied().flatten();
+                        cur = pm.get(&pid).copied().flatten();
                     }
                 }
             }
         }
 
+        eval
+    }
+
+    /// Evaluate the scene at integer `frame` non-destructively (never mutates `rest_scene`),
+    /// applying transform tracks (with full parent->child subtree propagation),
+    /// camera tracks, lighting tracks, and any bound skeletons.
+    pub fn evaluate_scene(&self, rest_scene: &Scene3D, frame: u32) -> Scene3D {
+        self.evaluate_scene_at(rest_scene, frame as f32)
+    }
+
+    /// Evaluate the scene at continuous floating-point `frame` (supports 60 FPS sub-frame interpolation).
+    pub fn evaluate_scene_at(&self, rest_scene: &Scene3D, frame: f32) -> Scene3D {
+        let mut out = rest_scene.clone();
+        out.timeline.current_frame = frame.round().clamp(1.0, 10_000.0) as u32;
+        let pose = self.evaluate_pose_at(rest_scene, frame);
+
+        // 1. Node transform tracks
+        for node in &mut out.nodes {
+            if let Some(&t) = pose.node_transforms.get(&node.id) {
+                node.transform = t;
+            }
+        }
+
         // 2. Camera track
-        if let Some(ck) = sample_track(&self.camera_track, frame, CameraKeyframe::lerp) {
-            out.camera.target = ck.target;
-            out.camera.yaw_deg = ck.yaw_deg;
-            out.camera.pitch_deg = ck.pitch_deg;
-            out.camera.distance = ck.distance;
-            out.camera.set_focal_length_mm(ck.focal_length_mm);
-            out.camera.focus_distance = ck.focus_distance;
-            out.camera.f_stop = ck.f_stop;
+        if pose.camera.is_some() {
+            out.camera = pose.apply_camera(&out.camera);
         }
 
         // 3. Lighting track
-        if let Some(lk) = sample_track(&self.lighting_track, frame, LightingKeyframe::lerp) {
+        if let Some(lk) = pose.lighting {
             if let Some(sun) = out.lights.first_mut() {
                 sun.intensity = lk.sun_intensity;
                 sun.position_or_dir = lk.sun_dir;
@@ -469,31 +539,32 @@ fn upsert_keyframe<T>(track: &mut Vec<Keyframe<T>>, kf: Keyframe<T>) {
     }
 }
 
-fn sample_track<T: Clone>(
+fn sample_track_f32<T: Clone>(
     track: &[Keyframe<T>],
-    frame: u32,
+    frame: f32,
     lerp: impl Fn(&T, &T, f32) -> T,
 ) -> Option<T> {
     if track.is_empty() {
         return None;
     }
-    if frame <= track[0].frame {
+    if frame <= track[0].frame as f32 {
         return Some(track[0].value.clone());
     }
     let last = track.last().unwrap();
-    if frame >= last.frame {
+    if frame >= last.frame as f32 {
         return Some(last.value.clone());
     }
-    for win in track.windows(2) {
-        let (a, b) = (&win[0], &win[1]);
-        if frame >= a.frame && frame <= b.frame {
-            let span = (b.frame - a.frame).max(1) as f32;
-            let raw_t = (frame - a.frame) as f32 / span;
-            let t = a.interpolation.eval(raw_t);
-            return Some(lerp(&a.value, &b.value, t));
-        }
+    // O(log N) binary search for the first keyframe strictly after `frame`
+    let idx = track.partition_point(|k| (k.frame as f32) <= frame);
+    if idx == 0 {
+        return Some(track[0].value.clone());
     }
-    Some(last.value.clone())
+    let a = &track[idx - 1];
+    let b = &track[idx];
+    let span = ((b.frame - a.frame) as f32).max(1e-6);
+    let raw_t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+    let t = a.interpolation.eval(raw_t);
+    Some(lerp(&a.value, &b.value, t))
 }
 
 #[inline]
@@ -510,10 +581,40 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+fn interpolate_rotation(a: &Transform3D, b: &Transform3D, t: f32) -> [f32; 3] {
+    if t == 0.0 {
+        return a.rotation_deg;
+    }
+    if t == 1.0 {
+        return b.rotation_deg;
+    }
+
+    // Preserve single-axis motion and explicit long turns. The GLB importer
+    // already unwraps each channel to within a half-turn of the previous key.
+    let delta = Vec3::from_array(b.rotation_deg) - Vec3::from_array(a.rotation_deg);
+    if delta.abs().max_element() > 180.0
+        || delta.to_array().iter().filter(|&&d| d != 0.0).count() < 2
+    {
+        return lerp3(a.rotation_deg, b.rotation_deg, t);
+    }
+
+    // Yaw and roll can both jump by 180° when pitch crosses ±90° even
+    // though the actual orientation barely changes. Follow the short arc.
+    let q = quat_of(*a).slerp(quat_of(*b), t);
+    // Recover YXZ via half-angle sums rather than snapping roll to zero
+    // near the poles. At a pole only one of yaw ± roll matters.
+    let sum = (q.y + q.z).atan2(q.w - q.x);
+    let diff = (q.y - q.z).atan2(q.w + q.x);
+    let plus = (q.w + q.x).hypot(q.y - q.z);
+    let minus = (q.w - q.x).hypot(q.y + q.z);
+    let pitch = 2.0 * (plus - minus).atan2(plus + minus);
+    [pitch, sum + diff, sum - diff].map(f32::to_degrees)
+}
+
 fn lerp_transform(a: &Transform3D, b: &Transform3D, t: f32) -> Transform3D {
     Transform3D {
         position: lerp3(a.position, b.position, t),
-        rotation_deg: lerp3(a.rotation_deg, b.rotation_deg, t),
+        rotation_deg: interpolate_rotation(a, b, t),
         scale: lerp3(a.scale, b.scale, t),
     }
 }
@@ -607,5 +708,133 @@ mod tests {
         assert_eq!(s.nodes[0].transform.position, rest_drawer_pos);
         assert_eq!(s.nodes[1].transform.position, rest_handle_pos);
         let _ = handle;
+    }
+
+    #[test]
+    fn subframes_follow_the_vehicle_across_yxz_branch_changes() {
+        // Imported body and wheel keys at both pitch poles. Compare orientations,
+        // not the Euler numbers: the same pose has multiple YXZ representations.
+        let cases = [
+            (
+                [-89.80416, -1531.0974, 1440.0],
+                [-89.693535, -1351.1687, 1619.9996],
+            ),
+            (
+                [-89.805176, 178.6861, 0.0],
+                [-89.693535, -1.186737, -179.99997],
+            ),
+            (
+                [81.7416, -1169.057, -90.20138],
+                [87.29173, -989.09766, -270.00012],
+            ),
+            ([-79.99, -82.785, -87.394], [-88.98, -233.652, 66.764]),
+        ];
+        for (start, end) in cases {
+            let a = Transform3D {
+                rotation_deg: start,
+                ..Default::default()
+            };
+            let b = Transform3D {
+                rotation_deg: end,
+                ..Default::default()
+            };
+            let qa = quat_of(a);
+            let qb = quat_of(b);
+            for i in 1..10 {
+                let t = i as f32 / 10.0;
+                let actual = quat_of(lerp_transform(&a, &b, t));
+                let expected = qa.slerp(qb, t);
+                assert!(
+                    actual.dot(expected).abs() > 0.99999,
+                    "{start:?} -> {end:?} at {t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_interpolation_keeps_key_values_and_authored_turns() {
+        let a = Transform3D::default().with_rot_deg(-89.0, 10.0, 0.0);
+        let b = Transform3D::default().with_rot_deg(-89.0, 190.0, 180.0);
+        assert_eq!(lerp_transform(&a, &b, 0.0), a);
+        assert_eq!(lerp_transform(&a, &b, 1.0), b);
+        let spin = Transform3D::default().with_rot_deg(-89.0, 730.0, 180.0);
+        assert_eq!(
+            lerp_transform(&a, &spin, 0.25).rotation_deg,
+            [-89.0, 190.0, 45.0]
+        );
+    }
+
+    #[test]
+    fn fractional_frame_pose_eval_interpolates_smoothly_for_60fps() {
+        let mut s = Scene3D::new("subframe_test");
+        let id = s.add_primitive(PrimitiveKind::Cube);
+        let t0 = s.nodes[0].transform;
+        let mut t1 = t0;
+        t1.position[0] = 10.0;
+        s.timeline
+            .set_node_keyframe(id, 1, t0, Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_node_keyframe(id, 2, t1, Interpolation::Linear)
+            .unwrap();
+        let mid = s.timeline.evaluate_pose_at(&s, 1.5);
+        let pos = mid.node_transforms.get(&id).expect("evaluated transform");
+        assert!((pos.position[0] - 5.0).abs() < 1e-4, "expected x=5.0 at frame 1.5, got {}", pos.position[0]);
+    }
+
+    #[test]
+    fn move_keyframe_only_moves_selected_node_and_blocks_target_frame_conflicts() {
+        let mut s = Scene3D::new("move_kf_guard");
+        let a = s.add_primitive(PrimitiveKind::Cube);
+        let b = s.add_primitive(PrimitiveKind::Sphere);
+
+        let mut ta10 = s.nodes[0].transform;
+        ta10.position[0] = 1.0;
+        let mut ta30 = s.nodes[0].transform;
+        ta30.position[0] = 3.0;
+        let mut tb10 = s.nodes[1].transform;
+        tb10.position[1] = 2.0;
+
+        s.timeline.set_node_keyframe(a, 10, ta10, Interpolation::Linear).unwrap();
+        s.timeline.set_node_keyframe(a, 30, ta30, Interpolation::Step).unwrap();
+        s.timeline.set_node_keyframe(b, 10, tb10, Interpolation::EaseInOut).unwrap();
+
+        // 1. No selected node: must refuse instead of moving all objects on summary track
+        assert!(s.timeline.move_keyframe("node", None, 10, 20).is_err());
+        assert_eq!(s.timeline.node_tracks[&a][0].frame, 10);
+        assert_eq!(s.timeline.node_tracks[&b][0].frame, 10);
+
+        // 2. Selected node B does NOT have a keyframe at frame 30 (only A does): must refuse & leave A untouched
+        assert!(s.timeline.move_keyframe("node", Some(b), 30, 40).is_err());
+        assert_eq!(s.timeline.node_tracks[&a][1].frame, 30);
+
+        // 3. Target frame conflict on A (10 -> 30): must refuse and preserve both keys intact
+        assert!(s.timeline.move_keyframe("node", Some(a), 10, 30).is_err());
+        assert_eq!(s.timeline.node_tracks[&a].len(), 2);
+        assert_eq!(s.timeline.node_tracks[&a][0].frame, 10);
+        assert_eq!(s.timeline.node_tracks[&a][1].frame, 30);
+
+        // 4. Valid move on A (10 -> 20): moves ONLY A, leaving B untouched at 10
+        assert!(s.timeline.move_keyframe("node", Some(a), 10, 20).unwrap());
+        assert_eq!(s.timeline.node_tracks[&a][0].frame, 20);
+        assert_eq!(s.timeline.node_tracks[&b][0].frame, 10);
+
+        // 5. Camera & lighting target frame conflicts are also blocked
+        let cam1 = CameraKeyframe::from_camera(&s.camera);
+        let mut cam2 = cam1;
+        cam2.yaw_deg += 30.0;
+        s.timeline.set_camera_keyframe(5, cam1, Interpolation::Linear).unwrap();
+        s.timeline.set_camera_keyframe(15, cam2, Interpolation::Linear).unwrap();
+        assert!(s.timeline.move_keyframe("camera", None, 5, 15).is_err());
+        assert_eq!(s.timeline.camera_track.len(), 2);
+
+        let lk1 = LightingKeyframe::from_scene(&s);
+        let mut lk2 = lk1;
+        lk2.sun_intensity = 4.0;
+        s.timeline.set_lighting_keyframe(5, lk1, Interpolation::Linear).unwrap();
+        s.timeline.set_lighting_keyframe(15, lk2, Interpolation::Linear).unwrap();
+        assert!(s.timeline.move_keyframe("lighting", None, 5, 15).is_err());
+        assert_eq!(s.timeline.lighting_track.len(), 2);
     }
 }

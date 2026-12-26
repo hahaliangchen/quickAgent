@@ -934,4 +934,95 @@ mod tests {
         let bright = rgba.chunks_exact(4).filter(|p| p[0] > 235 && p[1] > 200).count();
         assert!(bright > 20, "emissive orb + point lights should produce bright lit pixels");
     }
+
+    #[test]
+    fn single_sided_backface_culling_and_uv1_ao_render_correctly() {
+        use qa_3d_core::{PbrMaterial, Scene3D, Transform3D, mesh::box_mesh, scene::TextureImage};
+        let mut s = Scene3D::new("cull_uv1");
+        s.show_grid = false;
+        s.show_gizmo = false;
+        s.camera.target = [0.0, 0.0, 0.0];
+        s.camera.yaw_deg = 0.0;
+        s.camera.pitch_deg = 0.0;
+        s.camera.distance = 2.6;
+
+        // 2×1 AO texture: left half (u<0.5) black (0), right half (u>0.5) white (255).
+        s.textures.push(TextureImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+        });
+
+        // Bright red inner box whose uv0 sits in the BLACK half (0.2), while uv1 sits in the WHITE half (0.8).
+        let mut inner = box_mesh(0.9, 0.9, 0.9);
+        for v in &mut inner.vertices {
+            v.uv = [0.2, 0.5];
+        }
+        inner.uv1 = vec![[0.8, 0.5]; inner.vertices.len()];
+        let mut inner_mat = PbrMaterial::solid(0.95, 0.15, 0.15, 0.0, 0.6);
+        inner_mat.occlusion_tex = Some(0);
+        inner_mat.occlusion_strength = 1.0;
+        inner_mat.occlusion_uv_set = 1;
+        s.add_node("InnerRed", "", Transform3D::default(), inner_mat, inner);
+
+        // Inverted-hull black outline box surrounding InnerRed with double_sided = false.
+        // Its front-facing faces have flipped winding (CW) so Back-face culling hides them
+        // and lets the bright red inner box show cleanly through!
+        let mut hull = box_mesh(1.06, 1.06, 1.06);
+        for tri in hull.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        let mut hull_mat = PbrMaterial::solid(0.01, 0.01, 0.01, 0.0, 1.0);
+        hull_mat.double_sided = false;
+        s.add_node("OutlineHull", "", Transform3D::default(), hull_mat, hull);
+
+        let rgba = render_scene_offscreen_rgba(&s, 128, 128).unwrap();
+        let c = (64 * 128 + 64) * 4;
+        assert!(
+            rgba[c] > 140 && rgba[c] > rgba[c + 1].saturating_add(60),
+            "center pixel should be bright red through culled inverted hull, got {:?}",
+            &rgba[c..c + 4]
+        );
+    }
+
+    #[test]
+    fn low_alpha_blend_emissive_preserves_luminous_glow() {
+        use qa_3d_core::{PbrMaterial, Scene3D, Transform3D, mesh::box_mesh};
+        let mut s = Scene3D::new("blend_glow");
+        s.show_grid = false;
+        s.show_gizmo = false;
+        s.ambient_intensity = 0.05;
+        s.lights.clear();
+        s.sky_top = [0.02, 0.02, 0.03];
+        s.sky_horizon = [0.02, 0.02, 0.03];
+        s.camera.target = [0.0, 0.0, 0.0];
+        s.camera.yaw_deg = 0.0;
+        s.camera.pitch_deg = 0.0;
+        s.camera.distance = 2.6;
+
+        // Dark opaque backdrop
+        let back_mat = PbrMaterial::solid(0.05, 0.05, 0.06, 0.0, 0.9);
+        s.add_node(
+            "Backdrop",
+            "",
+            Transform3D { position: [0.0, 0.0, -0.4], ..Default::default() },
+            back_mat,
+            box_mesh(1.8, 1.8, 0.1),
+        );
+
+        // Low-alpha BLEND emissive glow panel (like LittlestTokyo mat[14] Material_5518)
+        let mut glow_mat = PbrMaterial::solid(1.0, 1.0, 1.0, 0.0, 1.0);
+        glow_mat.base_color = [1.0, 1.0, 1.0, 0.046];
+        glow_mat.alpha_blend = true;
+        glow_mat.emissive = [0.65, 0.42, 0.28];
+        s.add_node("WarmGlow", "", Transform3D::default(), glow_mat, box_mesh(0.9, 0.9, 0.1));
+
+        let rgba = render_scene_offscreen_rgba(&s, 128, 128).unwrap();
+        let c = (64 * 128 + 64) * 4;
+        assert!(
+            rgba[c] > 80 && rgba[c] > rgba[c + 2].saturating_add(15) && rgba[c] < 252,
+            "low-alpha BLEND emissive glow should produce warm non-overflowing glow, got {:?}",
+            &rgba[c..c + 4]
+        );
+    }
 }

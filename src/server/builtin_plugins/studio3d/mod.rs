@@ -49,6 +49,11 @@ pub const IMPORT_ASSET: &str = "studio3d__import_asset";
 pub const SET_ENVIRONMENT: &str = "studio3d__set_environment";
 pub const SET_TEXTURE_MAP: &str = "studio3d__set_texture_map";
 pub const EXPORT_UV_TEMPLATE: &str = "studio3d__export_uv_template";
+
+/// Tools that save visual artifacts and require the `VISUAL` task-local context.
+pub(crate) fn needs_visual_context(name: &str) -> bool {
+    matches!(name, CAPTURE | RENDER_OFFLINE | RENDER_SEQUENCE)
+}
 use crate::media::visual_artifacts::{self, VisualContext};
 
 tokio::task_local! {
@@ -384,6 +389,10 @@ fn asset_library_args(root: &std::path::Path, mut args: Value) -> Result<Value> 
             ".obj"
         };
         let full = validate_workspace_filename(root, &ep, ext, overwrite, false)?;
+        if ext == ".obj" {
+            let mtl_ep = format!("{}.mtl", &ep[..ep.len() - 4]);
+            validate_workspace_filename(root, &mtl_ep, ".mtl", overwrite, false)?;
+        }
         let full_str = full
             .to_str()
             .context("workspace path is not Unicode")?
@@ -478,7 +487,7 @@ pub(super) fn package() -> Result<Option<Package>> {
             } else {
                 args
             };
-            if name == CAPTURE || name == RENDER_OFFLINE || name == RENDER_SEQUENCE {
+            if needs_visual_context(name.as_str()) {
                 let (root, visual) = VISUAL
                     .try_with(Clone::clone)
                     .context("missing visual context")?;
@@ -541,6 +550,7 @@ pub(super) fn package() -> Result<Option<Package>> {
             | CAPTURE
             | "studio3d__measure"
             | "studio3d__diagnose"
+            | "studio3d__lint_scene"
             | SIMULATE_PHYSICS => ToolPermission::ReadOnly,
             "studio3d__edit"
             | SAVE_PROJECT
@@ -791,5 +801,59 @@ mod tests {
             assert!(resolved.ends_with("poster.png"), "{resolved}");
             assert!(!resolved.starts_with(r"\\?\"), "must strip Windows verbatim prefix: {resolved}");
         }
+    }
+
+    #[test]
+    fn studio3d_visual_context_covers_capture_offline_and_sequence() {
+        assert!(needs_visual_context(CAPTURE));
+        assert!(needs_visual_context(RENDER_OFFLINE));
+        assert!(needs_visual_context(RENDER_SEQUENCE));
+        assert!(!needs_visual_context("studio3d__edit"));
+        assert!(!needs_visual_context("studio3d__get_scene"));
+        assert!(!needs_visual_context(ASSET_LIBRARY));
+    }
+
+    #[test]
+    fn p0_12_asset_library_obj_export_protects_existing_sibling_mtl() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("desk.mtl"), "existing mtl").unwrap();
+        let blocked = asset_library_args(
+            dir.path(),
+            json!({"action": "check_export", "export_path": "desk.obj", "overwrite": false}),
+        );
+        assert!(blocked.is_err(), "existing sibling desk.mtl must block overwrite=false");
+
+        let allowed = asset_library_args(
+            dir.path(),
+            json!({"action": "check_export", "export_path": "desk.obj", "overwrite": true}),
+        );
+        assert!(allowed.is_ok(), "overwrite=true should permit replacing desk.obj & desk.mtl");
+    }
+
+    #[test]
+    fn studio3d_tools_schema_exposes_select_semantic_and_lint_scene() {
+        let defs: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
+        let edit_def = defs
+            .iter()
+            .find(|d| d["name"] == "studio3d__edit")
+            .expect("studio3d__edit definition");
+        let ops = edit_def["inputSchema"]["properties"]["commands"]["items"]["properties"]["op"]
+            ["enum"]
+            .as_array()
+            .unwrap();
+        assert!(ops.iter().any(|v| v == "select_semantic"));
+        let selectors = edit_def["inputSchema"]["properties"]["commands"]["items"]["properties"]
+            ["selector"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(selectors.len(), 13);
+        let lint_def = defs
+            .iter()
+            .find(|d| d["name"] == "studio3d__lint_scene")
+            .expect("studio3d__lint_scene definition");
+        assert!(lint_def["inputSchema"]["properties"]["contact_tolerance"].is_object());
+        let manifest: Value = serde_json::from_str(include_str!("plugin.json")).unwrap();
+        let tools = manifest["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|v| v == "studio3d__lint_scene"));
     }
 }

@@ -92,8 +92,15 @@ pub fn unwrap_mesh(mesh: &mut MeshData, mode: UvProjection, scale: f32) -> Resul
     ensure!(!mesh.vertices.is_empty() && !mesh.indices.is_empty(), "网格为空，无法展开 UV");
     let center = mesh.aabb.center();
     // Split per-triangle vertices so UV seams (e.g. box faces or cylinder seam) never smear across edges.
+    let keep_uv1 = mesh.uv1.len() == mesh.vertices.len();
+    let had_tangents = !mesh.tangents.is_empty();
     let mut next_verts = Vec::with_capacity(mesh.indices.len());
     let mut next_idx = Vec::with_capacity(mesh.indices.len());
+    let mut next_uv1 = if keep_uv1 {
+        Vec::with_capacity(mesh.indices.len())
+    } else {
+        Vec::new()
+    };
     for tri in mesh.indices.chunks_exact(3) {
         let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         let p0 = Vec3::from_array(mesh.vertices[i0].pos);
@@ -121,10 +128,20 @@ pub fn unwrap_mesh(mesh: &mut MeshData, mode: UvProjection, scale: f32) -> Resul
             let mut v = mesh.vertices[vi];
             v.uv = uvs[k].to_array();
             next_verts.push(v);
+            if keep_uv1 {
+                next_uv1.push(mesh.uv1[vi]);
+            }
             next_idx.push(base + k as u32);
         }
     }
-    *mesh = MeshData::from_parts(next_verts, next_idx);
+    let mut rebuilt = MeshData::from_parts(next_verts, next_idx);
+    if keep_uv1 {
+        rebuilt.uv1 = next_uv1;
+    }
+    if had_tangents {
+        rebuilt.ensure_tangents();
+    }
+    *mesh = rebuilt;
     Ok(())
 }
 
@@ -254,5 +271,15 @@ mod tests {
         .unwrap();
         assert!(s.rect_light.is_some());
         assert_eq!(s.tone_mapping, ToneMapping::Agx);
+    }
+
+    #[test]
+    fn unwrap_mesh_preserves_uv1_and_rebuilds_tangents() {
+        let mut mesh = crate::mesh::box_mesh(1.0, 1.0, 1.0);
+        mesh.ensure_tangents();
+        mesh.uv1 = mesh.vertices.iter().map(|v| [v.uv[0] * 0.5, v.uv[1] * 0.5]).collect();
+        unwrap_mesh(&mut mesh, UvProjection::Box, 1.0).unwrap();
+        assert_eq!(mesh.uv1.len(), mesh.vertices.len());
+        assert_eq!(mesh.tangents.len(), mesh.vertices.len());
     }
 }

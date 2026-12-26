@@ -14,6 +14,36 @@ struct EditRequest {
     commands: Vec<Edit>,
 }
 
+/// Immutable snapshot of un-skinned rest state + active frame/physics/drag overrides
+/// used by single-frame exports (`RenderOffline`, `ExportPng`, `OfflineJob`, GLB/OBJ)
+/// so off-thread evaluation runs the exact same single-pass `evaluate_frame_for_export`
+/// pipeline as sequence rendering without double skinning.
+pub struct Studio3DExportInput {
+    rest_scene: qa_3d_core::Scene3D,
+    frame: u32,
+    physics_preview: Option<qa_3d_core::PhysicsSnapshot>,
+    preview: std::collections::BTreeMap<u64, qa_3d_core::Transform3D>,
+}
+
+impl Studio3DExportInput {
+    pub fn evaluate(self) -> Result<qa_3d_core::Scene3D> {
+        let mut scene = self
+            .rest_scene
+            .evaluate_frame_for_export(self.frame, self.physics_preview.as_ref())?;
+        scene.show_gizmo = false;
+        scene.show_grid = false;
+        scene.select_one(None);
+        if !self.preview.is_empty() {
+            for node in &mut scene.nodes {
+                if let Some(t) = self.preview.get(&node.id) {
+                    node.transform = *t;
+                }
+            }
+        }
+        Ok(scene)
+    }
+}
+
 impl Studio3DState {
     /// Preview is separate from the committed scene used by API reads, history and export.
     pub fn preview_transform(&mut self, revision: u64, command: Edit) -> Result<()> {
@@ -28,6 +58,94 @@ impl Studio3DState {
         }
         self.preview = self.scene.transform_selection(&command)?;
         Ok(())
+    }
+
+    /// Zero-clone evaluated camera & node transform overrides at the live playback frame
+    /// (timeline keyframes + active rigid-body physics preview), for 60 FPS Gizmo/Cage/Cube overlays.
+    pub fn evaluated_interactive_pose(
+        &self,
+    ) -> (
+        qa_3d_core::Camera3D,
+        std::collections::HashMap<u64, qa_3d_core::Transform3D>,
+    ) {
+        let mut camera = self.scene.camera;
+        let mut transforms = if self.scene.timeline.has_keyframes() {
+            let eval = self
+                .scene
+                .timeline
+                .evaluate_pose_at(&self.scene, self.playback_frame());
+            if eval.camera.is_some() {
+                camera = eval.apply_camera(&camera);
+            }
+            eval.node_transforms
+        } else {
+            std::collections::HashMap::new()
+        };
+        if let Some(snap) = &self.physics_preview {
+            for (&id, &pose) in &snap.poses {
+                transforms.insert(id, pose);
+            }
+        }
+        (camera, transforms)
+    }
+
+    /// Zero-clone common center across multi-selected roots using evaluated interactive poses.
+    pub fn evaluated_common_center(
+        &self,
+        pose_map: &std::collections::HashMap<u64, qa_3d_core::Transform3D>,
+    ) -> Option<[f32; 3]> {
+        if self.scene.pivot != qa_3d_core::Pivot::Common || self.scene.secondary_ids.is_empty() {
+            return None;
+        }
+        let mut roots = std::collections::HashSet::new();
+        let mut bounds = qa_3d_core::Aabb3::empty();
+        let mut origins = qa_3d_core::Aabb3::empty();
+        for row in self.scene.tree_rows() {
+            let Some(root) = row.selected_root else {
+                continue;
+            };
+            roots.insert(root);
+            let n = row.node;
+            let t = pose_map.get(&n.id).copied().unwrap_or(n.transform);
+            origins.include(qa_3d_core::Vec3::from(t.position));
+            if !n.is_group {
+                bounds.merge(&n.mesh.aabb.transformed(t.matrix()));
+            }
+        }
+        if roots.len() < 2 {
+            return None;
+        }
+        if !bounds.is_valid() {
+            bounds = origins;
+        }
+        bounds.is_valid().then(|| bounds.center().to_array())
+    }
+
+    /// Unified WYSIWYG interactive scene evaluated at the live playback frame (`playback_frame()`),
+    /// including keyframes, skeletal skinning, active rigid-body preview, and live drag `preview`.
+    /// Shared by viewport picking, box-select, FocusSelected, `studio3d__measure`, and `studio3d__get_scene`.
+    pub fn evaluated_interactive_scene(&self) -> qa_3d_core::Scene3D {
+        let needs_eval = self.scene.timeline.has_keyframes()
+            || self.scene.nodes.iter().any(|n| n.skeleton.is_some());
+        let mut scene = if needs_eval {
+            self.scene
+                .timeline
+                .evaluate_scene_at(&self.scene, self.playback_frame())
+        } else {
+            self.scene.clone()
+        };
+        if let Some(snap) = &self.physics_preview {
+            scene = scene.with_physics_snapshot(snap);
+        }
+        scene.show_gizmo = false;
+        if !self.preview.is_empty() {
+            for node in &mut scene.nodes {
+                if let Some(t) = self.preview.get(&node.id) {
+                    node.transform = *t;
+                }
+            }
+        }
+        scene
     }
 
     pub fn viewport_scene(&self) -> qa_3d_core::Scene3D {
@@ -66,9 +184,45 @@ impl Studio3DState {
         scene
     }
 
+    /// Capture an immutable rest-scene export input for off-thread rendering (`RenderOffline`,
+    /// `ExportPng`, AI `OfflineJob`) and synchronous mesh exports (`export_scene_checked`).
+    /// Never pre-skins via `viewport_scene()`, guaranteeing identical single-pass evaluation order
+    /// with `sequence.rs` (`evaluate_frame_for_export`) and preventing double skinning.
+    pub fn export_render_input(&self) -> Studio3DExportInput {
+        Studio3DExportInput {
+            rest_scene: self.scene.clone(),
+            frame: self.scene.timeline.current_frame,
+            physics_preview: self.physics_preview.clone(),
+            preview: self.preview.clone(),
+        }
+    }
+
+    /// Unified WYSIWYG export evaluation (shared by desktop GLB/OBJ export and AI `check_export`).
+    /// Runs timeline pose + physics snapshot -> modifiers (`render_levels`) -> fallible LBS skinning
+    /// (preserving `tangents`/`uv1` and reporting vertex mismatch) -> booleans, matching sequence export.
+    pub fn export_scene_checked(
+        &self,
+        confirm_bake: bool,
+    ) -> anyhow::Result<(qa_3d_core::Scene3D, Vec<String>)> {
+        let warnings = self.scene.export_node_warnings();
+        if !warnings.is_empty() && !confirm_bake {
+            anyhow::bail!(
+                "场景包含 {} 项外部格式不支持的程序化节点/共享实例，请确认烘焙后导出（confirm_bake=true）：{}",
+                warnings.len(),
+                warnings.join("；")
+            );
+        }
+        let scene = self.export_render_input().evaluate()?;
+        Ok((scene, warnings))
+    }
+
     fn selection_changed(&mut self, object_changed: bool) {
         let old = self.clean_stamp();
+        // Selection-only changes do not mutate scene geometry; keep active physics preview intact
+        // so picking, focusing, Gizmo alignment, and AI measurements stay synchronized with it.
+        let physics_preview = self.physics_preview.clone();
         self.clear_transients();
+        self.physics_preview = physics_preview;
         self.edit_revision += 1;
         // The element selection is session-only. Protect it from stale requests,
         // but don't prompt to save an otherwise unchanged Q3D document.
@@ -194,7 +348,14 @@ impl Studio3DState {
                 let old: Vec<_> = self.scene.selected_ids().collect();
                 let old_cam = self.scene.camera;
                 let editing = self.scene.mesh_edit.is_some();
-                cmd.clone().apply_to_draft(&mut self.scene, false)?;
+                if matches!(cmd, Edit::SelectBox { .. }) && self.scene.mesh_edit.is_none() {
+                    let mut eval = self.evaluated_interactive_scene();
+                    cmd.clone().apply_to_draft(&mut eval, false)?;
+                    self.scene.selected_id = eval.selected_id;
+                    self.scene.secondary_ids = eval.secondary_ids;
+                } else {
+                    cmd.clone().apply_to_draft(&mut self.scene, false)?;
+                }
                 let objects = !old.into_iter().eq(self.scene.selected_ids());
                 let camera_changed = self.scene.camera != old_cam;
                 if objects || camera_changed || editing || self.scene.mesh_edit.is_some() {
@@ -309,11 +470,36 @@ impl Studio3DState {
                     ids: Option<Vec<u64>>,
                 }
                 let query: Query = serde_json::from_value(args)?;
-                let measurement = self.scene.measure(query.ids.as_deref())?;
+                let eval_scene = self.evaluated_interactive_scene();
+                let measurement = eval_scene.measure(query.ids.as_deref())?;
                 let mut result = serde_json::to_value(measurement)?;
                 result["revision"] = json!(self.edit_revision);
                 result["unit"] = json!("m");
                 result["space"] = json!("world");
+                result["evaluated_frame"] = json!(self.playback_frame());
+                result["physics_preview_active"] = json!(self.physics_preview.is_some());
+                Ok(result)
+            }
+            "studio3d__lint_scene" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Query {
+                    contact_tolerance: Option<f32>,
+                    #[serde(default)]
+                    include_hidden: bool,
+                }
+                let query: Query = serde_json::from_value(args)?;
+                let tol = query.contact_tolerance.unwrap_or(0.002);
+                ensure!(
+                    tol.is_finite() && (1e-5..=0.5).contains(&tol),
+                    "contact_tolerance 需在 0.00001..=0.5 米之间"
+                );
+                let eval_scene = self.evaluated_interactive_scene();
+                let report = qa_3d_core::lint_scene(&eval_scene, tol, query.include_hidden);
+                let mut result = serde_json::to_value(report)?;
+                result["revision"] = json!(self.edit_revision);
+                result["evaluated_frame"] = json!(self.playback_frame());
+                result["physics_preview_active"] = json!(self.physics_preview.is_some());
                 Ok(result)
             }
             "studio3d__get_scene" => {
@@ -361,9 +547,11 @@ impl Studio3DState {
                     result["mesh_edit"]["next_offset"] = json!((end < count).then_some(end));
                 }
                 let s = &self.scene;
+                let eval_scene = self.evaluated_interactive_scene();
                 let (visible, vertices, triangles) = s.total_stats();
                 result["title"] = json!(s.title);
-                result["camera"] = json!(s.camera);
+                result["camera"] = json!(eval_scene.camera);
+                result["evaluated_frame"] = json!(self.playback_frame());
                 result["shading"] = json!(s.shading);
                 result["lights"] = json!(s.lights);
                 result["rect_light"] = json!(s.rect_light);
@@ -384,9 +572,11 @@ impl Studio3DState {
                 result["physics_preview"] = json!(self.physics_preview);
                 result["stats"] =
                     json!({"visible":visible,"vertices":vertices,"triangles":triangles});
-                let rows = s.tree_rows();
+                let eval_rows = eval_scene.tree_rows();
+                let eval_by_id: std::collections::HashMap<u64, &qa_3d_core::SceneNode> =
+                    eval_scene.nodes.iter().map(|n| (n.id, n)).collect();
                 let mut bounds = std::collections::HashMap::new();
-                for row in rows.iter().rev() {
+                for row in eval_rows.iter().rev() {
                     let n = row.node;
                     let b = bounds.entry(n.id).or_insert_with(qa_3d_core::Aabb3::empty);
                     if !n.is_group {
@@ -400,14 +590,19 @@ impl Studio3DState {
                             .merge(&subtree);
                     }
                 }
+                let rows = s.tree_rows();
                 result["nodes"] = Value::Array(rows.iter().map(|row| {
                     let n = row.node;
+                    let eval_transform = eval_by_id
+                        .get(&n.id)
+                        .map(|en| en.transform)
+                        .unwrap_or(n.transform);
                     let b = bounds[&n.id];
                     json!({
                         "id":n.id, "name":n.name, "group":n.group, "parent_id":n.parent_id,
                         "is_group":n.is_group, "depth":row.depth, "visible":n.visible,
                         "effective_visible":row.visible, "selectable":n.selectable,
-                        "transform":n.transform, "material":n.material, "material_slot":n.material_slot,
+                        "transform":n.transform, "evaluated_transform":eval_transform, "material":n.material, "material_slot":n.material_slot,
                         "material_graph":n.material_graph, "geometry_graph":n.geometry_graph, "asset_source":n.asset_source,
                         "skeleton":n.skeleton.as_ref().map(|sk| json!({"bones": sk.bones, "rest_pose": sk.is_rest_pose()})),
                         "rigid_body":n.rigid_body,
@@ -446,39 +641,40 @@ impl Studio3DState {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let (items, textures) = if ext == "glb" {
-                    qa_3d_core::import_glb_scene_assets(p)?
+                let mut draft = self.scene.clone();
+                let (ids, tex_count, anim_kfs, bounds) = if ext == "glb" {
+                    let fps = draft.timeline.fps as f32;
+                    let report = qa_3d_core::import_glb_into_scene(p, &mut draft, fps)?;
+                    (
+                        report.imported_ids,
+                        report.textures_loaded,
+                        report.animation_keyframes,
+                        report.bounds,
+                    )
                 } else if ext == "obj" {
-                    (qa_3d_core::import_obj_meshes(p)?, Vec::new())
+                    let items = qa_3d_core::import_obj_meshes(p)?;
+                    let mut ids = Vec::with_capacity(items.len());
+                    let mut bounds = qa_3d_core::Aabb3::empty();
+                    for (label, mesh, mat) in items {
+                        bounds.merge(&mesh.aabb);
+                        let id = draft.add_node(
+                            label,
+                            "导入资产",
+                            qa_3d_core::Transform3D::default(),
+                            mat,
+                            mesh,
+                        );
+                        ids.push(id);
+                    }
+                    (ids, 0, 0, bounds)
                 } else {
                     anyhow::bail!("unsupported 3D asset extension .{ext} (expected .glb or .obj)");
                 };
                 self.push_undo();
-                let tex_base = self.scene.textures.len();
-                let tex_count = textures.len();
-                self.scene.textures.extend(textures);
-                let mut ids = Vec::with_capacity(items.len());
-                let mut name_map = std::collections::HashMap::new();
-                let mut bounds = qa_3d_core::Aabb3::empty();
-                for (label, mesh, mut mat) in items {
-                    mat.relocate_textures(tex_base, tex_count);
-                    bounds.merge(&mesh.aabb);
-                    let id = self.scene.add_node(
-                        label.clone(),
-                        "导入资产",
-                        qa_3d_core::Transform3D::default(),
-                        mat,
-                        mesh,
-                    );
-                    name_map.entry(label).or_insert(id);
-                    ids.push(id);
+                self.scene = draft;
+                if anim_kfs > 0 {
+                    self.timeline_expanded = true;
                 }
-                let anim_kfs = if ext == "glb" {
-                    qa_3d_core::io_glb::import_glb_animations(p, &mut self.scene, &name_map, 30.0)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
                 if let Some(&last) = ids.last() {
                     self.scene.select_one(Some(last));
                 }
@@ -1379,5 +1575,160 @@ mod tests {
         assert!(st.undo());
         let undone = st.agent_tool("studio3d__diagnose", json!({"id": id})).unwrap();
         assert!(undone["diagnostics"]["non_planar_faces"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn p0_03_evaluated_pose_unifies_picking_gizmo_measure_and_get_scene() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::Scene3D::new("anim_pose_test");
+        let id = st.scene.add_primitive(qa_3d_core::PrimitiveKind::Cube);
+        // Rest pose at origin, animated at frame 10 to X = +3.0
+        st.scene.nodes[0].transform = qa_3d_core::Transform3D::from_pos(0.0, 0.0, 0.0);
+        st.scene
+            .timeline
+            .set_node_keyframe(
+                id,
+                1,
+                qa_3d_core::Transform3D::from_pos(0.0, 0.0, 0.0),
+                qa_3d_core::Interpolation::Linear,
+            )
+            .unwrap();
+        st.scene
+            .timeline
+            .set_node_keyframe(
+                id,
+                10,
+                qa_3d_core::Transform3D::from_pos(3.0, 0.0, 0.0),
+                qa_3d_core::Interpolation::Linear,
+            )
+            .unwrap();
+        st.scene.timeline.current_frame = 10;
+        st.scene.camera.target = [3.0, 0.0, 0.0];
+        st.scene.camera.yaw_deg = 0.0;
+        st.scene.camera.pitch_deg = 0.0;
+        st.scene.camera.distance = 4.0;
+
+        // 1. Evaluated pose & interactive scene reflect frame 10 (X = +3.0), while rest remains 0.0
+        let (_cam, poses) = st.evaluated_interactive_pose();
+        assert!((poses[&id].position[0] - 3.0).abs() < 1e-4);
+        assert_eq!(st.scene.nodes[0].transform.position[0], 0.0);
+        assert_eq!(
+            st.evaluated_interactive_scene().pick_node(0.5, 0.5, 16.0 / 9.0),
+            Some(id),
+            "viewport ray pick must hit the animated pose at X=+3.0"
+        );
+        assert_eq!(
+            st.scene.pick_node(0.5, 0.5, 16.0 / 9.0),
+            None,
+            "rest pose at X=0.0 is off-center from camera target X=+3.0"
+        );
+
+        // 2. BoxSelect hits animated pose
+        st.scene.select_one(None);
+        st.edit(&[Edit::SelectBox {
+            from: [0.35, 0.35],
+            to: [0.65, 0.65],
+            aspect: 16.0 / 9.0,
+            extend: false,
+        }])
+        .unwrap();
+        assert_eq!(st.scene.selected_id, Some(id));
+
+        // 3. AI studio3d__measure & studio3d__get_scene report evaluated bounds/transform
+        let measured = st.agent_tool("studio3d__measure", json!({"ids": [id]})).unwrap();
+        let center_x = measured["center"][0].as_f64().unwrap();
+        assert!((center_x - 3.0).abs() < 1e-3, "measure center_x={center_x}");
+        let scene_json = st.agent_tool("studio3d__get_scene", json!({})).unwrap();
+        let node_json = &scene_json["nodes"][0];
+        assert!((node_json["evaluated_transform"]["position"][0].as_f64().unwrap() - 3.0).abs() < 1e-3);
+        assert!((node_json["transform"]["position"][0].as_f64().unwrap() - 0.0).abs() < 1e-3);
+        let bmin_x = node_json["bounds"]["min"][0].as_f64().unwrap();
+        assert!(bmin_x > 2.0, "get_scene bounds must match evaluated pose, got min_x={bmin_x}");
+
+        // 4. Physics preview survives selection-only edits and feeds measure/picking
+        let mut phys_poses = std::collections::BTreeMap::new();
+        phys_poses.insert(id, qa_3d_core::Transform3D::from_pos(3.0, -2.0, 0.0));
+        st.physics_preview = Some(qa_3d_core::PhysicsSnapshot {
+            frame: 20,
+            seed: 42,
+            poses: phys_poses,
+            velocities: std::collections::BTreeMap::new(),
+        });
+        st.edit(&[Edit::Select { id }]).unwrap();
+        assert!(st.physics_preview.is_some(), "selecting must preserve physics_preview");
+        let phys_measured = st.agent_tool("studio3d__measure", json!({"ids": [id]})).unwrap();
+        let center_y = phys_measured["center"][1].as_f64().unwrap();
+        assert!((center_y - (-2.0)).abs() < 1e-3, "physics measure center_y={center_y}");
+    }
+
+    #[test]
+    fn batch2_select_semantic_and_lint_scene_end_to_end_via_agent_tools() {
+        let mut st = Studio3DState::default();
+        st.scene = qa_3d_core::Scene3D::new("sculta_e2e");
+        // 1. Add cube, polygonize, select top face semantically -> extrude -> select outer_rim -> bevel_edges
+        let r_sel = run(
+            &mut st,
+            json!([
+                {"op": "add", "kind": "cube", "position": [0.0, 0.3, 0.0]},
+                {"op": "polygonize"},
+                {"op": "select_semantic", "selector": "top"},
+                {"op": "extrude_faces", "distance": 0.2},
+                {"op": "select_semantic", "selector": "outer_rim"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(r_sel["mesh_edit"]["mode"], "edge");
+        assert_eq!(r_sel["mesh_edit"]["selected_count"], 4);
+        let _ = run(
+            &mut st,
+            json!([
+                {"op": "bevel_edges", "width": 0.02, "segments": 2, "profile": 0.5, "clamp": true}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(st.scene.nodes[0].model.bevel_edges.len(), 4);
+
+        // 2. Place a second cube touching on top, and a third floating cube -> lint_scene catches floater
+        let body_id = st.scene.nodes[0].id;
+        let _ = run(
+            &mut st,
+            json!([
+                {"op": "add", "kind": "cube", "position": [0.0, 1.1, 0.0]},
+                {"op": "add", "kind": "cube", "position": [2.0, 1.5, 0.0]}
+            ]),
+        )
+        .unwrap();
+        let cap_id = st.scene.nodes[1].id;
+        let float_id = st.scene.nodes[2].id;
+        let report = st
+            .agent_tool("studio3d__lint_scene", json!({"contact_tolerance": 0.005}))
+            .unwrap();
+        assert_eq!(report["checked_nodes"], 3);
+        assert_eq!(report["overall_healthy"], false);
+        assert_eq!(report["floating_nodes"], json!([float_id]));
+        assert_eq!(report["intersecting_pairs"], 0);
+        let contacts = report["contacts"].as_array().unwrap();
+        assert!(
+            contacts.iter().any(|c| {
+                (c["node_a"] == body_id && c["node_b"] == cap_id)
+                    || (c["node_a"] == cap_id && c["node_b"] == body_id)
+            }),
+            "body and cap must share a touching contact edge: {contacts:?}"
+        );
+
+        // Ground the floating cube -> scene becomes healthy!
+        let _ = run(
+            &mut st,
+            json!([
+                {"op": "select", "id": float_id},
+                {"op": "ground"}
+            ]),
+        )
+        .unwrap();
+        let clean = st
+            .agent_tool("studio3d__lint_scene", json!({"contact_tolerance": 0.005}))
+            .unwrap();
+        assert_eq!(clean["overall_healthy"], true, "expected healthy after grounding: {clean}");
+        assert!(clean["floating_nodes"].as_array().unwrap().is_empty());
     }
 }

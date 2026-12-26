@@ -219,6 +219,7 @@ struct MainVertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 struct MainOut {
@@ -228,6 +229,7 @@ struct MainOut {
     @location(2) @interpolate(perspective, centroid) uv: vec2<f32>,
     @location(3) @interpolate(flat) obj_idx: u32,
     @location(4) @interpolate(perspective, centroid) world_tangent: vec4<f32>,
+    @location(5) @interpolate(perspective, centroid) uv1: vec2<f32>,
 };
 
 @vertex
@@ -244,6 +246,7 @@ fn vs_main(in: MainVertexIn, @builtin(instance_index) inst: u32) -> MainOut {
     out.uv = in.uv;
     out.obj_idx = inst;
     out.world_tangent = vec4<f32>(wt, in.tangent.w);
+    out.uv1 = in.uv1;
     return out;
 }
 
@@ -790,6 +793,8 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     let uv = xform_uv(in.uv, obj.pbr_params.w, obj.uv_xform);
     let ux = dpdx(uv);
     let uy = dpdy(uv);
+    let uv1_dx = dpdx(in.uv1);
+    let uv1_dy = dpdy(in.uv1);
     let maps = u32(obj.map_params.z);
     var tex_sample = vec4<f32>(1.0);
     var mr = vec4<f32>(1.0);
@@ -807,7 +812,11 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         mr = textureSampleGrad(metallic_roughness_tex, albedo_sampler, uv, ux, uy);
     }
     if (maps & 8u) != 0u && mode != 1u {
-        let ao_sample = textureSampleGrad(occlusion_tex, albedo_sampler, uv, ux, uy).r;
+        let use_uv1 = obj.coat_params.z > 0.5;
+        let ao_uv = select(uv, in.uv1, use_uv1);
+        let ao_ux = select(ux, uv1_dx, use_uv1);
+        let ao_uy = select(uy, uv1_dy, use_uv1);
+        let ao_sample = textureSampleGrad(occlusion_tex, albedo_sampler, ao_uv, ao_ux, ao_uy).r;
         material_ao = 1.0 + obj.map_params.y * (ao_sample - 1.0);
     }
     if (maps & 16u) != 0u {
@@ -862,7 +871,8 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     let ay = select(max(rough_a / aniso_aspect, 0.004), max(rough_a * aniso_aspect, 0.004), aniso >= 0.0);
 
     let light_count = min(u32(frame.sky_horizon.w + 0.5), 8u);
-    var lo = vec3<f32>(0.0);
+    var lo_diff = vec3<f32>(0.0);
+    var lo_spec = vec3<f32>(0.0);
 
     let panel_count = select(0u, 1u, frame.panel_center.w > 0.0);
     for (var i = 0u; i < light_count + panel_count; i++) {
@@ -898,7 +908,7 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         // Translucent botanical Subsurface Scattering (SSS) when sunlight backlights leaves
         if surf.sss > 0.01 && mode != 1u && i == 0u {
             let back_light = pow(clamp(dot(v, -l_dir + n * 0.35), 0.0, 1.0), 2.5) * 0.55 + max(dot(-n, l_dir), 0.0) * 0.35;
-            lo += albedo * vec3<f32>(1.15, 1.30, 0.55) * radiance * back_light * surf.sss * 0.45;
+            lo_diff += albedo * vec3<f32>(1.15, 1.30, 0.55) * radiance * back_light * surf.sss * 0.45;
         }
 
         if ndotl <= 0.0 {
@@ -936,8 +946,11 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
             cc_spec = cc_k * (cc_ndf * cc_g * cc_f) / max(4.0 * ndotv * ndotl, 0.001);
             base_atten = 1.0 - cc_k * cc_f;
         }
-        lo += ((kd * albedo / 3.14159265 + spec + direct_sheen) * base_atten + vec3<f32>(cc_spec)) * radiance * ndotl * micro_shadow;
+        let direct_weight = radiance * ndotl * micro_shadow;
+        lo_diff += (kd * albedo / 3.14159265 + direct_sheen) * base_atten * direct_weight;
+        lo_spec += (spec * base_atten + vec3<f32>(cc_spec)) * direct_weight;
     }
+    let lo = lo_diff + lo_spec;
 
     // Physical Split-Sum IBL (Diffuse Irradiance + Energy-Conserving GGX Specular)
     let refl_dir = reflect(-v, n);
@@ -994,18 +1007,38 @@ fn fs_main(in: MainOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         cc_ibl = cc_brdf * cc_env * cc_ibl_k * spec_ao;
         ibl_atten = 1.0 - cc_ibl_k * (0.04 + 0.96 * pow(1.0 - ndotv, 5.0));
     }
-    let indirect = ((ibl_diffuse + ibl_spec + sheen_col + glass_refr) * ibl_atten + cc_ibl) * max(frame.sky_top.w, 0.0);
+    let ambient_scale = max(frame.sky_top.w, 0.0);
+    let indirect = ((ibl_diffuse + ibl_spec + sheen_col + glass_refr) * ibl_atten + cc_ibl) * ambient_scale;
     var color = indirect + lo + emissive;
+
+    let base_alpha = obj.base_color.w * select(tex_sample.a, 1.0, mode == 1u);
+    let rim_fresnel = f0_dielectric + (1.0 - f0_dielectric) * pow(1.0 - ndotv, 4.0);
+    let glass_alpha = clamp(max(1.0 - transmission, rim_fresnel * 0.82 + 0.05), 0.05, 0.92);
+    var out_alpha = select(base_alpha, base_alpha * glass_alpha, transmission > 0.01);
+
+    // Transparent BLEND surfaces preserve emissive halos (e.g. lamp/window glow with low alpha)
+    // and glossy glass reflections without overflowing packed HDR radiance.
+    if obj.coat_params.w > 0.5 {
+        let diffuse_part = lo_diff + (ibl_diffuse + sheen_col) * ibl_atten * ambient_scale;
+        let spec_part = lo_spec + (ibl_spec * ibl_atten + cc_ibl) * ambient_scale;
+        let glass_part = glass_refr * ibl_atten * ambient_scale;
+        let glass_presence = smoothstep(0.0, 0.04, base_alpha);
+        let em_luma = max(max(emissive.r, emissive.g), emissive.b);
+        let spec_luma = max(max(spec_part.r, spec_part.g), spec_part.b) * glass_presence;
+        let em_alpha = (em_luma / (1.0 + em_luma)) * 0.88;
+        let spec_alpha = (spec_luma / (1.0 + spec_luma)) * 0.72;
+        let eff_alpha = clamp(max(out_alpha, max(em_alpha, spec_alpha)), out_alpha, 0.98);
+        if eff_alpha > 0.001 {
+            color = (diffuse_part * out_alpha + spec_part * glass_presence + glass_part + emissive) / eff_alpha;
+        }
+        out_alpha = eff_alpha;
+    }
 
     if obj.emissive_sel.w > 0.5 {
         let rim = pow(1.0 - geom_ndotv, 2.5);
         color = mix(color, vec3<f32>(1.0, 0.48, 0.06) * 1.30, rim * 0.72);
     }
 
-    let base_alpha = obj.base_color.w * select(tex_sample.a, 1.0, mode == 1u);
-    let rim_fresnel = f0_dielectric + (1.0 - f0_dielectric) * pow(1.0 - ndotv, 4.0);
-    let glass_alpha = clamp(max(1.0 - transmission, rim_fresnel * 0.82 + 0.05), 0.05, 0.92);
-    let out_alpha = select(base_alpha, base_alpha * glass_alpha, transmission > 0.01);
     return vec4<f32>(pack_radiance(color), out_alpha);
 }
 

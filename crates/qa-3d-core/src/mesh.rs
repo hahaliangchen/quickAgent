@@ -158,6 +158,12 @@ impl MeshData {
 
     /// Exact Möller–Trumbore ray-mesh hit returning `(t_world, interpolated_uv)` for 3D surface painting.
     pub fn intersect_ray_world_uv(&self, ray: &Ray3, model: Mat4) -> Option<(f32, [f32; 2])> {
+        self.intersect_ray_world_hit(ray, model)
+            .map(|(t, uv, _)| (t, uv))
+    }
+
+    /// Exact Möller–Trumbore ray-mesh hit returning `(t_world, interpolated_uv, triangle_index)`.
+    pub fn intersect_ray_world_hit(&self, ray: &Ray3, model: Mat4) -> Option<(f32, [f32; 2], usize)> {
         let world_aabb = self.aabb.transformed(model);
         world_aabb.intersect_ray(ray)?;
         let inv = model.inverse();
@@ -168,8 +174,8 @@ impl MeshData {
             return None;
         }
         let local_ray = Ray3::new(local_origin, local_dir / dir_len);
-        let mut best: Option<(f32, [f32; 2])> = None;
-        for tri in self.indices.chunks_exact(3) {
+        let mut best: Option<(f32, [f32; 2], usize)> = None;
+        for (tri_idx, tri) in self.indices.chunks_exact(3).enumerate() {
             let a = &self.vertices[tri[0] as usize];
             let b = &self.vertices[tri[1] as usize];
             let c = &self.vertices[tri[2] as usize];
@@ -200,16 +206,73 @@ impl MeshData {
             }
             let hit_world = model.transform_point3(local_ray.origin + local_ray.dir * t_local);
             let t_world = (hit_world - ray.origin).dot(ray.dir);
-            if t_world > 0.0 && best.is_none_or(|(bt, _)| t_world < bt) {
+            if t_world > 0.0 && best.is_none_or(|(bt, _, _)| t_world < bt) {
                 let w = 1.0 - u - v;
                 let uv = [
                     w * a.uv[0] + u * b.uv[0] + v * c.uv[0],
                     w * a.uv[1] + u * b.uv[1] + v * c.uv[1],
                 ];
-                best = Some((t_world, uv));
+                best = Some((t_world, uv, tri_idx));
             }
         }
         best
+    }
+
+    /// Compute connected UV island ID per triangle via union-find over shared `(pos, uv)` edges.
+    /// Two triangles belong to the same island iff they are topologically connected through edges
+    /// whose endpoints match in both 3D position and UV coordinate (zero distance-threshold hacks).
+    pub fn compute_uv_islands(&self) -> Vec<u32> {
+        let tri_count = self.indices.len() / 3;
+        if tri_count == 0 {
+            return Vec::new();
+        }
+        let mut parent: Vec<usize> = (0..tri_count).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let quant = |v: f32| -> i64 { (v * 10_000.0).round() as i64 };
+        let vkey = |idx: u32| -> [i64; 5] {
+            let vert = &self.vertices[idx as usize];
+            [
+                quant(vert.pos[0]),
+                quant(vert.pos[1]),
+                quant(vert.pos[2]),
+                quant(vert.uv[0]),
+                quant(vert.uv[1]),
+            ]
+        };
+        let mut edge_owner: std::collections::HashMap<([i64; 5], [i64; 5]), usize> =
+            std::collections::HashMap::with_capacity(tri_count * 2);
+        for (ti, tri) in self.indices.chunks_exact(3).enumerate() {
+            let ks = [vkey(tri[0]), vkey(tri[1]), vkey(tri[2])];
+            for &(a, b) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+                let ka = ks[a];
+                let kb = ks[b];
+                let edge = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                if let Some(&other_ti) = edge_owner.get(&edge) {
+                    let ra = find(&mut parent, ti);
+                    let rb = find(&mut parent, other_ti);
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                } else {
+                    edge_owner.insert(edge, ti);
+                }
+            }
+        }
+        let mut root_to_id: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        let mut islands = Vec::with_capacity(tri_count);
+        for ti in 0..tri_count {
+            let r = find(&mut parent, ti);
+            let next_id = root_to_id.len() as u32;
+            let id = *root_to_id.entry(r).or_insert(next_id);
+            islands.push(id);
+        }
+        islands
     }
 }
 

@@ -423,107 +423,216 @@ impl canvas::Program<Message> for NodeGraphCanvas {
     }
 }
 
-fn layout_default(idx: usize, is_output: bool, has_inputs: bool) -> Point {
-    let col = if is_output {
-        2
-    } else if has_inputs {
-        1
-    } else {
-        0
-    };
-    let row = idx % 3;
-    let x = match col {
-        0 => 20.0,
-        1 => 188.0,
-        _ => 360.0,
-    };
-    let y = if is_output {
-        66.0
-    } else {
-        16.0 + row as f32 * 64.0
-    };
-    Point::new(x, y)
+const NODE_COL_GAP: f32 = 186.0;
+const NODE_ROW_GAP: f32 = 86.0;
+const NODE_MARGIN_X: f32 = 24.0;
+const NODE_MARGIN_Y: f32 = 20.0;
+
+#[derive(Clone)]
+struct LayoutSpec {
+    id: u32,
+    inputs: Vec<u32>,
+    is_output: bool,
+}
+
+/// Deterministic, cycle-safe topological layered auto-layout for node graphs:
+/// - Longest-path depth assigns each node's X column (`src.x < dst.x` on all DAG edges)
+/// - Output nodes sit cleanly in the rightmost column
+/// - Barycenter ordering minimizes wire crossings inside each layer
+/// - Zero overlapping cards even for large multi-layer graphs
+fn compute_topological_layout(specs: &[LayoutSpec]) -> BTreeMap<u32, [f32; 2]> {
+    let mut positions = BTreeMap::new();
+    if specs.is_empty() {
+        return positions;
+    }
+    let ids: std::collections::HashSet<u32> = specs.iter().map(|s| s.id).collect();
+    let incoming: BTreeMap<u32, Vec<u32>> = specs
+        .iter()
+        .map(|s| {
+            let valid: Vec<u32> = s
+                .inputs
+                .iter()
+                .copied()
+                .filter(|&u| u != s.id && ids.contains(&u))
+                .collect();
+            (s.id, valid)
+        })
+        .collect();
+    let is_out: BTreeMap<u32, bool> = specs.iter().map(|s| (s.id, s.is_output)).collect();
+
+    // Memoized longest-path depth with cycle guard.
+    fn depth_of(
+        id: u32,
+        incoming: &BTreeMap<u32, Vec<u32>>,
+        memo: &mut BTreeMap<u32, usize>,
+        visiting: &mut std::collections::HashSet<u32>,
+    ) -> usize {
+        if let Some(&d) = memo.get(&id) {
+            return d;
+        }
+        if !visiting.insert(id) {
+            return 0; // break cycle safely
+        }
+        let mut d = 0usize;
+        if let Some(ins) = incoming.get(&id) {
+            for &src in ins {
+                d = d.max(depth_of(src, incoming, memo, visiting) + 1);
+            }
+        }
+        visiting.remove(&id);
+        memo.insert(id, d);
+        d
+    }
+
+    let mut memo = BTreeMap::new();
+    let mut visiting = std::collections::HashSet::new();
+    let mut sorted_ids: Vec<u32> = specs.iter().map(|s| s.id).collect();
+    sorted_ids.sort_unstable();
+    let mut max_non_out = 0usize;
+    for &id in &sorted_ids {
+        let d = depth_of(id, &incoming, &mut memo, &mut visiting);
+        if !is_out.get(&id).copied().unwrap_or(false) {
+            max_non_out = max_non_out.max(d);
+        }
+    }
+    let has_non_out = sorted_ids.iter().any(|id| !is_out.get(id).copied().unwrap_or(false));
+    let out_col = if has_non_out { max_non_out + 1 } else { 0 };
+    let mut layers: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for &id in &sorted_ids {
+        let col = if is_out.get(&id).copied().unwrap_or(false) {
+            out_col.max(*memo.get(&id).unwrap_or(&0))
+        } else {
+            *memo.get(&id).unwrap_or(&0)
+        };
+        layers.entry(col).or_default().push(id);
+    }
+
+    // Order each layer by upstream barycenter to reduce wire crossings.
+    let mut row_index: BTreeMap<u32, f32> = BTreeMap::new();
+    let max_rows = layers.values().map(|v| v.len()).max().unwrap_or(1);
+    let total_h = (max_rows as f32 - 1.0) * NODE_ROW_GAP;
+    let mut col_keys: Vec<usize> = layers.keys().copied().collect();
+    col_keys.sort_unstable();
+    for (visual_col, col_k) in col_keys.into_iter().enumerate() {
+        let list = layers.get_mut(&col_k).unwrap();
+        if visual_col > 0 {
+            list.sort_by(|a, b| {
+                let bary = |nid: u32| -> f32 {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    if let Some(ins) = incoming.get(&nid) {
+                        for &u in ins {
+                            if let Some(&r) = row_index.get(&u) {
+                                sum += r;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    if cnt > 0 { sum / cnt as f32 } else { nid as f32 }
+                };
+                bary(*a)
+                    .partial_cmp(&bary(*b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(b))
+            });
+        }
+        let col_h = (list.len() as f32 - 1.0) * NODE_ROW_GAP;
+        let y0 = NODE_MARGIN_Y + (total_h - col_h) * 0.5;
+        let x = NODE_MARGIN_X + visual_col as f32 * NODE_COL_GAP;
+        for (ri, &id) in list.iter().enumerate() {
+            row_index.insert(id, ri as f32);
+            positions.insert(id, [x, y0 + ri as f32 * NODE_ROW_GAP]);
+        }
+    }
+    positions
 }
 
 fn material_visuals(
     graph: &MaterialGraph,
     saved_pos: &BTreeMap<u32, [f32; 2]>,
 ) -> Vec<VisualNode> {
-    let mut col_rows = [0usize; 3];
-    graph
-        .nodes
-        .iter()
-        .map(|n| {
-            let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
-                MaterialNodeKind::ColorConstant { color } => (
-                    "纯色",
-                    format!("RGB {:.2},{:.2},{:.2}", color[0], color[1], color[2]),
-                    Color::from_rgb8(180, 83, 9),
-                    vec![],
-                    false,
-                ),
-                MaterialNodeKind::ScalarConstant { value } => (
-                    "标量",
-                    format!("值 {:.2}", value),
-                    Color::from_rgb8(100, 116, 139),
-                    vec![],
-                    false,
-                ),
-                MaterialNodeKind::Checker { scale, .. } => (
-                    "棋盘格",
-                    format!("缩放 {:.1}", scale),
-                    Color::from_rgb8(37, 99, 235),
-                    vec![],
-                    false,
-                ),
-                MaterialNodeKind::Noise { scale, detail, .. } => (
-                    "噪声纹理",
-                    format!("缩放 {:.1} · {}层", scale, detail),
-                    Color::from_rgb8(124, 58, 237),
-                    vec![],
-                    false,
-                ),
-                MaterialNodeKind::ColorRamp { input, stops } => (
-                    "色带映射",
-                    format!("{} 色标", stops.len()),
-                    Color::from_rgb8(219, 39, 119),
-                    vec![("input", Some(*input))],
-                    false,
-                ),
-                MaterialNodeKind::MixColor { factor, a, b, .. } => (
-                    "颜色混合",
-                    format!("系数 {:.2} ({a}+{b})", factor),
-                    Color::from_rgb8(14, 116, 144),
-                    vec![("a", Some(*a)), ("b", Some(*b))],
-                    false,
-                ),
-                MaterialNodeKind::BsdfOutput {
-                    base_color_node,
-                    metallic,
-                    roughness,
-                    ..
-                } => (
-                    "BSDF 输出",
-                    format!("金属 {:.2} · 粗糙 {:.2}", metallic, roughness),
-                    Color::from_rgb8(5, 150, 105),
-                    vec![("base_color", *base_color_node)],
-                    true,
-                ),
-            };
-            let has_inputs = !input_slots.is_empty();
-            let col = if is_output { 2 } else if has_inputs { 1 } else { 0 };
-            let r = col_rows[col];
-            col_rows[col] += 1;
-            let pos = saved_pos
-                .get(&n.id)
-                .map(|p| Point::new(p[0], p[1]))
-                .unwrap_or_else(|| layout_default(r, is_output, has_inputs));
+    let mut raw: Vec<(u32, String, String, Color, Vec<(&'static str, Option<u32>)>, bool)> =
+        Vec::with_capacity(graph.nodes.len());
+    let mut specs = Vec::with_capacity(graph.nodes.len());
+    for n in &graph.nodes {
+        let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
+            MaterialNodeKind::ColorConstant { color } => (
+                "纯色",
+                format!("RGB {:.2},{:.2},{:.2}", color[0], color[1], color[2]),
+                Color::from_rgb8(180, 83, 9),
+                vec![],
+                false,
+            ),
+            MaterialNodeKind::ScalarConstant { value } => (
+                "标量",
+                format!("值 {:.2}", value),
+                Color::from_rgb8(100, 116, 139),
+                vec![],
+                false,
+            ),
+            MaterialNodeKind::Checker { scale, .. } => (
+                "棋盘格",
+                format!("缩放 {:.1}", scale),
+                Color::from_rgb8(37, 99, 235),
+                vec![],
+                false,
+            ),
+            MaterialNodeKind::Noise { scale, detail, .. } => (
+                "噪声纹理",
+                format!("缩放 {:.1} · {}层", scale, detail),
+                Color::from_rgb8(124, 58, 237),
+                vec![],
+                false,
+            ),
+            MaterialNodeKind::ColorRamp { input, stops } => (
+                "色带映射",
+                format!("{} 色标", stops.len()),
+                Color::from_rgb8(219, 39, 119),
+                vec![("input", Some(*input))],
+                false,
+            ),
+            MaterialNodeKind::MixColor { factor, a, b, .. } => (
+                "颜色混合",
+                format!("系数 {:.2} ({a}+{b})", factor),
+                Color::from_rgb8(14, 116, 144),
+                vec![("a", Some(*a)), ("b", Some(*b))],
+                false,
+            ),
+            MaterialNodeKind::BsdfOutput {
+                base_color_node,
+                metallic,
+                roughness,
+                ..
+            } => (
+                "BSDF 输出",
+                format!("金属 {:.2} · 粗糙 {:.2}", metallic, roughness),
+                Color::from_rgb8(5, 150, 105),
+                vec![("base_color", *base_color_node)],
+                true,
+            ),
+        };
+        let inputs = input_slots.iter().filter_map(|(_, s)| *s).collect();
+        specs.push(LayoutSpec {
+            id: n.id,
+            inputs,
+            is_output,
+        });
+        raw.push((n.id, title.into(), subtitle, accent, input_slots, is_output));
+    }
+    let auto_pos = compute_topological_layout(&specs);
+    raw.into_iter()
+        .map(|(id, title, subtitle, accent, input_slots, is_output)| {
+            let p = saved_pos
+                .get(&id)
+                .or_else(|| auto_pos.get(&id))
+                .copied()
+                .unwrap_or([NODE_MARGIN_X, NODE_MARGIN_Y]);
             VisualNode {
-                id: n.id,
-                title: title.into(),
+                id,
+                title,
                 subtitle,
                 accent,
-                pos,
+                pos: Point::new(p[0], p[1]),
                 input_slots,
                 is_output,
             }
@@ -535,76 +644,83 @@ fn geometry_visuals(
     graph: &GeometryGraph,
     saved_pos: &BTreeMap<u32, [f32; 2]>,
 ) -> Vec<VisualNode> {
-    let mut col_rows = [0usize; 3];
-    graph
-        .nodes
-        .iter()
-        .map(|n| {
-            let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
-                GeometryNodeKind::Primitive { .. } => (
-                    "基元几何",
-                    "参数化源网格".into(),
-                    Color::from_rgb8(37, 99, 235),
-                    vec![],
-                    false,
-                ),
-                GeometryNodeKind::Transform { input, position, .. } => (
-                    "几何变换",
-                    format!("移 {:.2},{:.2},{:.2}", position[0], position[1], position[2]),
-                    Color::from_rgb8(14, 116, 144),
-                    vec![("input", Some(*input))],
-                    false,
-                ),
-                GeometryNodeKind::Array { input, count, offset, .. } => (
-                    "线性阵列",
-                    format!("×{count} · 距 {offset:.2}m"),
-                    Color::from_rgb8(124, 58, 237),
-                    vec![("input", Some(*input))],
-                    false,
-                ),
-                GeometryNodeKind::RadialArray { input, count, radius, .. } => (
-                    "圆周阵列",
-                    format!("×{count} · 半径 {radius:.2}m"),
-                    Color::from_rgb8(217, 119, 6),
-                    vec![("input", Some(*input))],
-                    false,
-                ),
-                GeometryNodeKind::Subdivide { input, levels } => (
-                    "曲面细分",
-                    format!("级别 {levels}"),
-                    Color::from_rgb8(219, 39, 119),
-                    vec![("input", Some(*input))],
-                    false,
-                ),
-                GeometryNodeKind::Merge { inputs } => (
-                    "合并几何",
-                    format!("{} 路合并", inputs.len()),
-                    Color::from_rgb8(79, 70, 229),
-                    inputs.iter().map(|&id| ("input", Some(id))).collect(),
-                    false,
-                ),
-                GeometryNodeKind::GroupOutput { input } => (
-                    "几何输出",
-                    format!("来自 #{input}"),
-                    Color::from_rgb8(5, 150, 105),
-                    vec![("input", Some(*input))],
-                    true,
-                ),
-            };
-            let has_inputs = !input_slots.is_empty();
-            let col = if is_output { 2 } else if has_inputs { 1 } else { 0 };
-            let r = col_rows[col];
-            col_rows[col] += 1;
-            let pos = saved_pos
-                .get(&n.id)
-                .map(|p| Point::new(p[0], p[1]))
-                .unwrap_or_else(|| layout_default(r, is_output, has_inputs));
+    let mut raw: Vec<(u32, String, String, Color, Vec<(&'static str, Option<u32>)>, bool)> =
+        Vec::with_capacity(graph.nodes.len());
+    let mut specs = Vec::with_capacity(graph.nodes.len());
+    for n in &graph.nodes {
+        let (title, subtitle, accent, input_slots, is_output) = match &n.kind {
+            GeometryNodeKind::Primitive { .. } => (
+                "基元几何",
+                "参数化源网格".into(),
+                Color::from_rgb8(37, 99, 235),
+                vec![],
+                false,
+            ),
+            GeometryNodeKind::Transform { input, position, .. } => (
+                "几何变换",
+                format!("移 {:.2},{:.2},{:.2}", position[0], position[1], position[2]),
+                Color::from_rgb8(14, 116, 144),
+                vec![("input", Some(*input))],
+                false,
+            ),
+            GeometryNodeKind::Array { input, count, offset, .. } => (
+                "线性阵列",
+                format!("×{count} · 距 {offset:.2}m"),
+                Color::from_rgb8(124, 58, 237),
+                vec![("input", Some(*input))],
+                false,
+            ),
+            GeometryNodeKind::RadialArray { input, count, radius, .. } => (
+                "圆周阵列",
+                format!("×{count} · 半径 {radius:.2}m"),
+                Color::from_rgb8(217, 119, 6),
+                vec![("input", Some(*input))],
+                false,
+            ),
+            GeometryNodeKind::Subdivide { input, levels } => (
+                "曲面细分",
+                format!("级别 {levels}"),
+                Color::from_rgb8(219, 39, 119),
+                vec![("input", Some(*input))],
+                false,
+            ),
+            GeometryNodeKind::Merge { inputs } => (
+                "合并几何",
+                format!("{} 路合并", inputs.len()),
+                Color::from_rgb8(79, 70, 229),
+                inputs.iter().map(|&id| ("input", Some(id))).collect(),
+                false,
+            ),
+            GeometryNodeKind::GroupOutput { input } => (
+                "几何输出",
+                format!("来自 #{input}"),
+                Color::from_rgb8(5, 150, 105),
+                vec![("input", Some(*input))],
+                true,
+            ),
+        };
+        let inputs = input_slots.iter().filter_map(|(_, s)| *s).collect();
+        specs.push(LayoutSpec {
+            id: n.id,
+            inputs,
+            is_output,
+        });
+        raw.push((n.id, title.into(), subtitle, accent, input_slots, is_output));
+    }
+    let auto_pos = compute_topological_layout(&specs);
+    raw.into_iter()
+        .map(|(id, title, subtitle, accent, input_slots, is_output)| {
+            let p = saved_pos
+                .get(&id)
+                .or_else(|| auto_pos.get(&id))
+                .copied()
+                .unwrap_or([NODE_MARGIN_X, NODE_MARGIN_Y]);
             VisualNode {
-                id: n.id,
-                title: title.into(),
+                id,
+                title,
                 subtitle,
                 accent,
-                pos,
+                pos: Point::new(p[0], p[1]),
                 input_slots,
                 is_output,
             }
@@ -667,7 +783,7 @@ pub(super) fn view_node_editor<'a>(app: &'a AppRuntime, p: Palette) -> Element<'
             .font(ui_font())
             .shaping(text::Shaping::Advanced)
             .color(ink3),
-        toolbar_pill("重置视图", false, p, act(Studio3DMessage::ResetNodeEditorView)),
+        toolbar_pill("自动布局", false, p, act(Studio3DMessage::ResetNodeEditorView)),
         toolbar_pill("关闭", false, p, act(Studio3DMessage::ToggleNodeEditor)),
     ]
     .spacing(6)
@@ -1001,5 +1117,68 @@ mod tests {
                 source_id: Some(2),
             })) if slot == "base_color"
         ));
+    }
+
+    #[test]
+    fn topological_layout_separates_multi_layer_dag_without_overlap() {
+        // 8-node DAG across 4 layers with 4 sources in layer 0 (old `idx % 3` would overlap!).
+        let specs = vec![
+            LayoutSpec { id: 1, inputs: vec![], is_output: false },
+            LayoutSpec { id: 2, inputs: vec![], is_output: false },
+            LayoutSpec { id: 3, inputs: vec![], is_output: false },
+            LayoutSpec { id: 4, inputs: vec![], is_output: false },
+            LayoutSpec { id: 5, inputs: vec![1, 2], is_output: false },
+            LayoutSpec { id: 6, inputs: vec![3, 4], is_output: false },
+            LayoutSpec { id: 7, inputs: vec![5, 6], is_output: false },
+            LayoutSpec { id: 8, inputs: vec![7], is_output: true },
+        ];
+        let pos = compute_topological_layout(&specs);
+        assert_eq!(pos.len(), 8);
+        // Every directed edge flows strictly left-to-right.
+        for s in &specs {
+            let dp = pos[&s.id];
+            for &src in &s.inputs {
+                let sp = pos[&src];
+                assert!(
+                    sp[0] < dp[0],
+                    "edge {src} -> {} must flow left-to-right ({} < {})",
+                    s.id, sp[0], dp[0]
+                );
+            }
+        }
+        // Output node sits strictly rightmost.
+        let out_x = pos[&8][0];
+        for id in 1..=7 {
+            assert!(pos[&id][0] < out_x, "output node #8 must be rightmost");
+        }
+        // Zero card overlap (card footprint 140×54 inside 186×86 grid spacing).
+        let ids: Vec<u32> = specs.iter().map(|s| s.id).collect();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = pos[&ids[i]];
+                let b = pos[&ids[j]];
+                let sep_x = (a[0] - b[0]).abs() >= NodeGraphCanvas::NODE_W;
+                let sep_y = (a[1] - b[1]).abs() >= NodeGraphCanvas::NODE_H;
+                assert!(
+                    sep_x || sep_y,
+                    "nodes #{} and #{} overlap: {:?} vs {:?}",
+                    ids[i], ids[j], a, b
+                );
+            }
+        }
+        // Determinism check.
+        assert_eq!(pos, compute_topological_layout(&specs));
+    }
+
+    #[test]
+    fn topological_layout_handles_cycles_safely() {
+        let specs = vec![
+            LayoutSpec { id: 1, inputs: vec![2], is_output: false },
+            LayoutSpec { id: 2, inputs: vec![1], is_output: false },
+            LayoutSpec { id: 3, inputs: vec![2], is_output: true },
+        ];
+        let pos = compute_topological_layout(&specs);
+        assert_eq!(pos.len(), 3);
+        assert!(pos[&3][0] >= pos[&1][0] && pos[&3][0] >= pos[&2][0]);
     }
 }

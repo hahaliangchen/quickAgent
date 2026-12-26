@@ -407,6 +407,12 @@ impl Scene3D {
         }
         Ok(())
     }
+    /// Canonical geometry evaluation pipeline shared by single-frame export, offline rendering,
+    /// and sequence rendering:
+    /// 1) restore uncut inputs & upgrade modifier `render_levels`,
+    /// 2) run fallible skeletal skinning (`try_evaluate_mesh`, preserving `tangents`/`uv1` and
+    ///    explicitly failing on vertex-count mismatch, then clearing baked `skeleton`),
+    /// 3) resolve booleans on final posed/skinned geometry.
     pub fn export_geometry(&self) -> Result<Self> {
         let mut result = self.clone();
         result.restore_inputs();
@@ -428,9 +434,66 @@ impl Scene3D {
             if changed {
                 n.set_modifiers(stack)?;
             }
+            if let Some(skel) = n.skeleton.take() {
+                n.mesh = skel
+                    .try_evaluate_mesh(&n.mesh)
+                    .with_context(|| format!("节点「{}」导出蒙皮失败", n.name))?;
+            }
         }
         result.resolve_booleans()?;
         Ok(result)
+    }
+
+    /// Unified single-frame and sequence export evaluation at `frame`:
+    /// applies timeline pose (node transforms, camera, lighting) + optional `physics` snapshot
+    /// BEFORE running [`Self::export_geometry`] (modifiers -> fallible skinning -> booleans),
+    /// ensuring single-frame export and sequence export produce identical geometry & error behavior.
+    pub fn evaluate_frame_for_export(
+        &self,
+        frame: u32,
+        physics: Option<&crate::PhysicsSnapshot>,
+    ) -> Result<Self> {
+        let mut posed = self.clone();
+        posed.timeline.current_frame = frame.clamp(1, 10_000);
+        if self.timeline.has_keyframes() {
+            let pose = self.timeline.evaluate_pose_at(self, frame as f32);
+            for node in &mut posed.nodes {
+                if let Some(&t) = pose.node_transforms.get(&node.id) {
+                    node.transform = t;
+                }
+            }
+            if pose.camera.is_some() {
+                posed.camera = pose.apply_camera(&posed.camera);
+            }
+            if let Some(lk) = pose.lighting {
+                if let Some(sun) = posed.lights.first_mut() {
+                    sun.intensity = lk.sun_intensity;
+                    sun.position_or_dir = lk.sun_dir;
+                }
+                posed.ambient_intensity = lk.ambient_intensity;
+                posed.exposure_ev = lk.exposure_ev;
+                posed.sky_top = lk.sky_top;
+                posed.sky_horizon = lk.sky_horizon;
+                if lk.rect_light_radiance > 0.05 {
+                    let mut rect = posed.rect_light.unwrap_or_else(|| crate::RectLight {
+                        position: [-1.15, 2.05, 1.35],
+                        target: [0.0, 0.72, 0.0],
+                        size: [1.35, 0.95],
+                        color: [1.0, 0.98, 0.95],
+                        radiance: lk.rect_light_radiance,
+                        shadows: true,
+                    });
+                    rect.radiance = lk.rect_light_radiance;
+                    posed.rect_light = Some(rect);
+                } else {
+                    posed.rect_light = None;
+                }
+            }
+        }
+        if let Some(snap) = physics {
+            posed = posed.with_physics_snapshot(snap);
+        }
+        posed.export_geometry()
     }
     fn active_mesh(&mut self) -> Result<&mut SceneNode> {
         self.selected_node_mut()

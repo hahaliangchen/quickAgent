@@ -5,10 +5,10 @@
 use iced::widget::canvas::{self, Action, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{canvas as canvas_widget, column, container, row, space, text};
 use iced::{Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
-use qa_3d_core::{Edit, Interpolation};
+use qa_3d_core::Interpolation;
 
 use super::icons::{CORAL_ACCENT, ToolIcon, ceramic_icon_btn, paper_card, subtle_pill};
-use super::{edit, toolbar_pill};
+use super::toolbar_pill;
 use crate::state::{AppRuntime, Message, Studio3DMessage};
 use crate::theme::{Palette, rgba};
 use crate::views::mono_font;
@@ -17,9 +17,13 @@ struct TimelineScrubber {
     frame_start: u32,
     frame_end: u32,
     current_frame: u32,
-    node_frames: Vec<u32>,
+    /// Keyframes belonging strictly to the currently selected object (editable / draggable).
+    selected_node_frames: Vec<u32>,
+    /// Deduplicated summary keyframes across all objects (read-only overview; NEVER draggable).
+    summary_node_frames: Vec<u32>,
     camera_frames: Vec<u32>,
     lighting_frames: Vec<u32>,
+    active_track: String,
     bg: Color,
     ink2: Color,
     accent: Color,
@@ -29,6 +33,7 @@ impl TimelineScrubber {
     const LABEL_W: f32 = 44.0;
     const PAD_R: f32 = 12.0;
     const RULER_H: f32 = 16.0;
+    const ROW_COUNT: f32 = 4.0;
 
     fn frame_to_x(&self, frame: u32, width: f32) -> f32 {
         let track_w = (width - Self::LABEL_W - Self::PAD_R).max(1.0);
@@ -44,18 +49,41 @@ impl TimelineScrubber {
         (self.frame_start + (t * span).round() as u32).clamp(self.frame_start, self.frame_end)
     }
 
+    fn row_at(&self, pos: Point, bounds: Rectangle) -> Option<usize> {
+        if bounds.height <= 34.0 || pos.y < Self::RULER_H {
+            return None;
+        }
+        let row_h = ((bounds.height - Self::RULER_H) / Self::ROW_COUNT).max(12.0);
+        let row = ((pos.y - Self::RULER_H) / row_h).floor() as usize;
+        (row < 4).then_some(row)
+    }
+
+    fn editable_track_for_row(row: usize) -> Option<&'static str> {
+        match row {
+            0 => Some("node"),
+            // Row 1 is the read-only all-objects summary track; never editable/draggable.
+            2 => Some("camera"),
+            3 => Some("lighting"),
+            _ => None,
+        }
+    }
+
+    fn track_keys(&self, track: &str) -> &[u32] {
+        match track {
+            "node" => &self.selected_node_frames,
+            "camera" => &self.camera_frames,
+            "lighting" => &self.lighting_frames,
+            _ => &[],
+        }
+    }
+
     fn hit_keyframe(&self, pos: Point, bounds: Rectangle) -> Option<(&'static str, u32)> {
         if bounds.height <= 34.0 || pos.y < Self::RULER_H || pos.x < Self::LABEL_W - 6.0 {
             return None;
         }
-        let row_h = ((bounds.height - Self::RULER_H) / 3.0).max(12.0);
-        let row = ((pos.y - Self::RULER_H) / row_h).floor() as usize;
-        let (track, keys): (&'static str, &[u32]) = match row {
-            0 => ("node", &self.node_frames),
-            1 => ("camera", &self.camera_frames),
-            2 => ("lighting", &self.lighting_frames),
-            _ => return None,
-        };
+        let row = self.row_at(pos, bounds)?;
+        let track = Self::editable_track_for_row(row)?;
+        let keys = self.track_keys(track);
         let mut best: Option<(f32, u32)> = None;
         for &kf in keys {
             let kx = self.frame_to_x(kf, bounds.width);
@@ -104,6 +132,20 @@ impl canvas::Program<Message> for TimelineScrubber {
                     return Some(
                         Action::publish(Message::Studio3D(Studio3DMessage::ScrubFrame(origin_frame)))
                             .and_capture(),
+                    );
+                }
+                // Clicking an editable track label switches active target track for scoped keyframe deletion.
+                if pos.x < Self::LABEL_W
+                    && let Some(row) = self.row_at(pos, bounds)
+                    && let Some(track) = Self::editable_track_for_row(row)
+                {
+                    state.dragging_playhead = false;
+                    state.dragging_key = None;
+                    return Some(
+                        Action::publish(Message::Studio3D(Studio3DMessage::SetTimelineActiveTrack(
+                            track.into(),
+                        )))
+                        .and_capture(),
                     );
                 }
                 state.dragging_playhead = true;
@@ -184,7 +226,7 @@ impl canvas::Program<Message> for TimelineScrubber {
                 self.ink2.scale_alpha(0.32),
             );
             let tracks: [(&[u32], Color); 3] = [
-                (&self.node_frames, CORAL_ACCENT),
+                (&self.summary_node_frames, CORAL_ACCENT),
                 (&self.camera_frames, Color::from_rgb8(58, 143, 166)),
                 (&self.lighting_frames, Color::from_rgb8(18, 151, 111)),
             ];
@@ -253,17 +295,25 @@ impl canvas::Program<Message> for TimelineScrubber {
             }
         }
 
-        // 3 Track rows: Object (amber), Camera (blue), Lighting (emerald)
-        let tracks: [(&str, &[u32], Color); 3] = [
-            ("物体", &self.node_frames, Color::from_rgb8(217, 119, 6)),
-            ("相机", &self.camera_frames, Color::from_rgb8(37, 99, 235)),
-            ("灯光", &self.lighting_frames, Color::from_rgb8(16, 155, 98)),
+        // 4 Track rows: Selected Object (amber), All-Objects Summary (read-only muted), Camera (blue), Lighting (emerald)
+        let tracks: [(&str, Option<&str>, &[u32], Color, bool); 4] = [
+            ("选中", Some("node"), &self.selected_node_frames, Color::from_rgb8(217, 119, 6), false),
+            ("汇总", None, &self.summary_node_frames, Color::from_rgb8(148, 128, 108), true),
+            ("相机", Some("camera"), &self.camera_frames, Color::from_rgb8(37, 99, 235), false),
+            ("灯光", Some("lighting"), &self.lighting_frames, Color::from_rgb8(16, 155, 98), false),
         ];
-        let row_h = ((h - ruler_h) / 3.0).max(12.0);
-        for (idx, (label, keys, col)) in tracks.iter().enumerate() {
+        let row_h = ((h - ruler_h) / Self::ROW_COUNT).max(12.0);
+        for (idx, (label, track_key, keys, col, read_only)) in tracks.iter().enumerate() {
             let y_top = ruler_h + idx as f32 * row_h;
             let y_mid = y_top + row_h * 0.5;
-            if idx % 2 == 1 {
+            let is_active = track_key.is_some_and(|k| k == self.active_track);
+            if is_active {
+                frame.fill_rectangle(
+                    Point::new(0.0, y_top),
+                    Size::new(w, row_h),
+                    Color { a: 0.08, ..*col },
+                );
+            } else if idx % 2 == 1 {
                 frame.fill_rectangle(
                     Point::new(0.0, y_top),
                     Size::new(w, row_h),
@@ -271,10 +321,10 @@ impl canvas::Program<Message> for TimelineScrubber {
                 );
             }
             frame.fill_text(Text {
-                content: (*label).to_owned(),
-                position: Point::new(6.0, y_top + 2.0),
+                content: if is_active { format!("•{label}") } else { (*label).to_owned() },
+                position: Point::new(4.0, y_top + 1.5),
                 color: *col,
-                size: 10.0.into(),
+                size: 9.6.into(),
                 ..Text::default()
             });
             // Draw range bar connecting first & last keyframe
@@ -284,13 +334,13 @@ impl canvas::Program<Message> for TimelineScrubber {
                 frame.fill_rectangle(
                     Point::new(x0, y_mid - 1.5),
                     Size::new((x1 - x0).max(1.0), 3.0),
-                    Color { a: 0.25, ..*col },
+                    Color { a: if *read_only { 0.16 } else { 0.25 }, ..*col },
                 );
             }
-            // Draw diamond markers for every keyframe
+            // Draw diamond markers for every keyframe (summary row uses hollow stroke markers)
             for &kf in *keys {
                 let x = self.frame_to_x(kf, w);
-                let r = 4.2;
+                let r = if *read_only { 3.4 } else { 4.2 };
                 let diamond = Path::new(|b| {
                     b.move_to(Point::new(x, y_mid - r));
                     b.line_to(Point::new(x + r, y_mid));
@@ -298,12 +348,19 @@ impl canvas::Program<Message> for TimelineScrubber {
                     b.line_to(Point::new(x - r, y_mid));
                     b.close();
                 });
-                let fill = if kf == self.current_frame {
-                    Color::from_rgb8(239, 68, 68)
+                if *read_only {
+                    frame.stroke(
+                        &diamond,
+                        Stroke::default().with_width(1.3).with_color(*col),
+                    );
                 } else {
-                    *col
-                };
-                frame.fill(&diamond, fill);
+                    let fill = if kf == self.current_frame {
+                        Color::from_rgb8(239, 68, 68)
+                    } else {
+                        *col
+                    };
+                    frame.fill(&diamond, fill);
+                }
             }
         }
 
@@ -321,12 +378,19 @@ impl canvas::Program<Message> for TimelineScrubber {
         });
         frame.fill(&head, self.accent);
 
-        // Highlight ghost diamond when dragging a keyframe directly on its track
+        // Highlight ghost diamond when dragging a keyframe directly on its track (warn on conflict)
         if let Some(dk) = state.dragging_key {
             let row = match dk.track {
                 "node" => 0usize,
-                "camera" => 1,
-                _ => 2,
+                "camera" => 2,
+                _ => 3,
+            };
+            let conflict = dk.target_frame != dk.origin_frame
+                && self.track_keys(dk.track).contains(&dk.target_frame);
+            let ghost_col = if conflict {
+                Color::from_rgb8(220, 38, 38)
+            } else {
+                Color::from_rgb8(234, 88, 12)
             };
             let y_mid = ruler_h + row as f32 * row_h + row_h * 0.5;
             let gx = self.frame_to_x(dk.target_frame, w);
@@ -338,11 +402,15 @@ impl canvas::Program<Message> for TimelineScrubber {
                 b.line_to(Point::new(gx - r, y_mid));
                 b.close();
             });
-            frame.fill(&ghost, Color::from_rgb8(234, 88, 12));
+            frame.fill(&ghost, ghost_col);
             frame.fill_text(Text {
-                content: format!("→{}", dk.target_frame),
+                content: if conflict {
+                    format!("⚠冲突({})", dk.target_frame)
+                } else {
+                    format!("→{}", dk.target_frame)
+                },
                 position: Point::new(gx + 7.0, y_mid - 6.0),
-                color: Color::from_rgb8(234, 88, 12),
+                color: ghost_col,
                 size: 9.8.into(),
                 ..Text::default()
             });
@@ -383,15 +451,27 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
     let phys_active = st.physics_preview.is_some();
     let interp = st.timeline_interp;
 
-    let mut node_frames: Vec<u32> = tl
+    let selected_node_frames: Vec<u32> = st
+        .scene
+        .selected_id
+        .and_then(|id| tl.node_tracks.get(&id))
+        .map(|v| v.iter().map(|k| k.frame).collect())
+        .unwrap_or_default();
+    let mut summary_node_frames: Vec<u32> = tl
         .node_tracks
         .values()
         .flat_map(|v| v.iter().map(|k| k.frame))
         .collect();
-    node_frames.sort_unstable();
-    node_frames.dedup();
+    summary_node_frames.sort_unstable();
+    summary_node_frames.dedup();
     let camera_frames: Vec<u32> = tl.camera_track.iter().map(|k| k.frame).collect();
     let lighting_frames: Vec<u32> = tl.lighting_track.iter().map(|k| k.frame).collect();
+    let active_track = st.timeline_active_track.as_str();
+    let del_label = match active_track {
+        "camera" => "删相机帧",
+        "lighting" => "删灯光帧",
+        _ => "删物体帧",
+    };
 
     let transport = row![
         toolbar_pill(
@@ -428,55 +508,36 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         ),
         toolbar_pill(
             "+物体",
-            false,
+            active_track == "node",
             p,
-            edit(Edit::SetKeyframe {
-                frame: cur,
-                interpolation: Some(interp),
-                target: "node".into(),
-                transform: None,
-                camera: None,
-                lighting: None,
-            }),
+            Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("node".into())),
         ),
         toolbar_pill(
             "+相机",
-            false,
+            active_track == "camera",
             p,
-            edit(Edit::SetKeyframe {
-                frame: cur,
-                interpolation: Some(interp),
-                target: "camera".into(),
-                transform: None,
-                camera: None,
-                lighting: None,
-            }),
+            Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("camera".into())),
         ),
         toolbar_pill(
             "+灯光",
-            false,
+            active_track == "lighting",
             p,
-            edit(Edit::SetKeyframe {
-                frame: cur,
-                interpolation: Some(interp),
-                target: "lighting".into(),
-                transform: None,
-                camera: None,
-                lighting: None,
-            }),
+            Message::Studio3D(Studio3DMessage::InsertKeyframeAtCurrent("lighting".into())),
         ),
         toolbar_pill(
-            "删帧",
+            del_label,
             false,
             p,
-            Message::Studio3D(Studio3DMessage::DeleteKeyframeAtCurrent("all".into())),
+            Message::Studio3D(Studio3DMessage::DeleteKeyframeAtCurrent(
+                st.timeline_active_track.clone(),
+            )),
         ),
         space::horizontal(),
         toolbar_pill(
             if phys_active { "物理中" } else { "刚体" },
             phys_active,
             p,
-            Message::Studio3D(Studio3DMessage::SimulatePhysicsPreview(cur.max(24))),
+            Message::Studio3D(Studio3DMessage::SimulatePhysicsPreview(cur)),
         ),
         toolbar_pill(
             "复位",
@@ -499,15 +560,17 @@ pub(super) fn view_timeline_bar<'a>(app: &'a AppRuntime, p: Palette) -> Element<
         frame_start: start,
         frame_end: end,
         current_frame: cur,
-        node_frames,
+        selected_node_frames,
+        summary_node_frames,
         camera_frames,
         lighting_frames,
+        active_track: st.timeline_active_track.clone(),
         bg: p.bg_tint_panel,
         ink2: rgba(p.ink_3),
         accent: CORAL_ACCENT,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(64.0));
+    .height(Length::Fixed(78.0));
 
     container(column![transport, scrubber].spacing(5).width(Length::Fill))
         .padding([7, 12])
@@ -524,13 +587,13 @@ pub(super) fn view_timeline_strip<'a>(app: &'a AppRuntime, p: Palette) -> Elemen
     let start = tl.frame_start;
     let end = tl.frame_end;
 
-    let mut node_frames: Vec<u32> = tl
+    let mut summary_node_frames: Vec<u32> = tl
         .node_tracks
         .values()
         .flat_map(|v| v.iter().map(|k| k.frame))
         .collect();
-    node_frames.sort_unstable();
-    node_frames.dedup();
+    summary_node_frames.sort_unstable();
+    summary_node_frames.dedup();
     let camera_frames: Vec<u32> = tl.camera_track.iter().map(|k| k.frame).collect();
     let lighting_frames: Vec<u32> = tl.lighting_track.iter().map(|k| k.frame).collect();
 
@@ -538,9 +601,11 @@ pub(super) fn view_timeline_strip<'a>(app: &'a AppRuntime, p: Palette) -> Elemen
         frame_start: start,
         frame_end: end,
         current_frame: cur,
-        node_frames,
+        selected_node_frames: Vec::new(),
+        summary_node_frames,
         camera_frames,
         lighting_frames,
+        active_track: st.timeline_active_track.clone(),
         bg: Color::TRANSPARENT,
         ink2: rgba(p.ink_3),
         accent: CORAL_ACCENT,
@@ -591,45 +656,66 @@ mod tests {
     use canvas::Program;
 
     #[test]
-    fn dragging_keyframe_diamond_publishes_move_keyframe() {
+    fn dragging_keyframe_diamond_publishes_move_keyframe_and_summary_track_is_read_only() {
         let scrubber = TimelineScrubber {
             frame_start: 1,
             frame_end: 100,
             current_frame: 1,
-            node_frames: vec![20],
+            selected_node_frames: vec![20],
+            summary_node_frames: vec![20, 40],
             camera_frames: vec![],
             lighting_frames: vec![],
+            active_track: "node".into(),
             bg: Color::WHITE,
             ink2: Color::BLACK,
             accent: Color::BLACK,
         };
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 62.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 78.0));
+        let row_h = (bounds.height - TimelineScrubber::RULER_H) / TimelineScrubber::ROW_COUNT;
         let mut state = TimelineDragState::default();
         let x20 = scrubber.frame_to_x(20, bounds.width);
+        let x40 = scrubber.frame_to_x(40, bounds.width);
         let x60 = scrubber.frame_to_x(60, bounds.width);
-        let y_node = TimelineScrubber::RULER_H + 6.0;
+        let y_selected = TimelineScrubber::RULER_H + row_h * 0.5;
+        let y_summary = TimelineScrubber::RULER_H + row_h * 1.5;
 
+        // 1. Clicking/dragging on summary track (row 1) MUST NOT start keyframe drag
         let _ = scrubber.update(
             &mut state,
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
-            mouse::Cursor::Available(Point::new(x20, y_node)),
+            mouse::Cursor::Available(Point::new(x40, y_summary)),
+        );
+        assert!(state.dragging_key.is_none(), "summary track must remain read-only");
+        let _ = scrubber.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(Point::new(x40, y_summary)),
+        );
+
+        // 2. Dragging on selected object track (row 0) publishes MoveKeyframe("node")
+        let _ = scrubber.update(
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(Point::new(x20, y_selected)),
         );
         assert!(state.dragging_key.is_some());
         let _ = scrubber.update(
             &mut state,
             &Event::Mouse(mouse::Event::CursorMoved {
-                position: Point::new(x60, y_node),
+                position: Point::new(x60, y_selected),
             }),
             bounds,
-            mouse::Cursor::Available(Point::new(x60, y_node)),
+            mouse::Cursor::Available(Point::new(x60, y_selected)),
         );
         let rel = scrubber
             .update(
                 &mut state,
                 &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
                 bounds,
-                mouse::Cursor::Available(Point::new(x60, y_node)),
+                mouse::Cursor::Available(Point::new(x60, y_selected)),
             )
             .expect("releasing dragged keyframe must publish MoveKeyframe");
         assert!(matches!(

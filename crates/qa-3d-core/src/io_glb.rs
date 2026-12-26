@@ -1,8 +1,9 @@
-//! Pure-Rust glTF 2.0 binary (`.glb`) importer & exporter (zero external crate dependencies).
+//! Pure-Rust glTF 2.0 binary (`.glb`) importer & exporter (including `KHR_draco_mesh_compression`).
 //!
 //! Exports valid glTF 2.0 `.glb` files with baked world-space positions, normals, UVs, uint32
 //! indices, and `pbrMetallicRoughness` materials (directly openable in Blender, Windows 3D Viewer,
-//! Godot, Unity, and Three.js). Imports standard `.glb` binary assets into QuickAgent 3D Studio.
+//! Godot, Unity, and Three.js). Imports standard and Draco-compressed `.glb` binary assets into
+//! QuickAgent 3D Studio.
 
 use std::path::Path;
 
@@ -147,7 +148,7 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
                 "roughnessFactor": m.roughness.clamp(0.0, 1.0),
             },
             "emissiveFactor": m.emissive.map(|v| v.max(0.0) / strength),
-            "doubleSided": true,
+            "doubleSided": m.double_sided,
         });
         if strength > 1.0 {
             uses_emissive_strength = true;
@@ -156,7 +157,7 @@ pub fn export_scene_glb(scene: &Scene3D, glb_path: &Path) -> Result<String> {
         if m.alpha_cutoff > 0.0 {
             mat["alphaMode"] = json!("MASK");
             mat["alphaCutoff"] = json!(m.alpha_cutoff.clamp(0.01, 0.99));
-        } else if base[3] < 1.0 {
+        } else if m.alpha_blend || base[3] < 1.0 {
             mat["alphaMode"] = json!("BLEND");
         }
         // Reuse one PNG and texture per scene slot, including packed ORM images.
@@ -313,13 +314,6 @@ pub fn import_glb_scene_assets(
     let doc: Value = serde_json::from_slice(
         json_slice.ok_or_else(|| anyhow::anyhow!("GLB 缺少 JSON 区块"))?,
     )?;
-    if let Some(req_exts) = doc["extensionsRequired"].as_array()
-        && req_exts
-            .iter()
-            .any(|v| v.as_str() == Some("KHR_draco_mesh_compression"))
-    {
-        bail!("该 GLB 使用了 Draco 网格压缩 (KHR_draco_mesh_compression)，请先在 Blender / gltf-transform 中解压后重新导入");
-    }
     let bin = bin_slice.unwrap_or(&[]);
     let buffer_views = doc["bufferViews"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let accessors = doc["accessors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -400,49 +394,84 @@ pub fn import_glb_scene_assets(
     }
 
     let mut out = Vec::new();
+    let mut draco_cache: std::collections::HashMap<(usize, usize), DecodedPrimitiveData> =
+        std::collections::HashMap::new();
     let fallback_stem = glb_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("ImportedGLB")
         .to_owned();
 
-    let mut emit_mesh = |mesh_idx: usize, node_name: &str, world: Mat4| {
+    let mut emit_mesh = |mesh_idx: usize, node_name: &str, world: Mat4| -> Result<()> {
         let Some(mesh_val) = meshes.get(mesh_idx) else {
-            return;
+            return Ok(());
         };
         let Some(prims) = mesh_val["primitives"].as_array() else {
-            return;
+            return Ok(());
         };
         let normal_mat = world.inverse().transpose();
         for (pi, prim) in prims.iter().enumerate() {
-            let Some(pos_acc) = prim["attributes"]["POSITION"].as_u64().map(|v| v as usize) else {
+            if prim["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
+            }
+            let decoded = if prim["extensions"]["KHR_draco_mesh_compression"].is_object() {
+                if !draco_cache.contains_key(&(mesh_idx, pi)) {
+                    let draco_ext = &prim["extensions"]["KHR_draco_mesh_compression"];
+                    let data =
+                        decode_draco_primitive(prim, draco_ext, accessors, buffer_views, bin)?;
+                    draco_cache.insert((mesh_idx, pi), data);
+                }
+                draco_cache[&(mesh_idx, pi)].clone()
+            } else {
+                let Some(pos_acc) = prim["attributes"]["POSITION"].as_u64().map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let positions = read_vec3_accessor(accessors, buffer_views, bin, pos_acc);
+                if positions.is_empty() {
+                    continue;
+                }
+                let normals = prim["attributes"]["NORMAL"]
+                    .as_u64()
+                    .map(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize))
+                    .unwrap_or_default();
+                let tangents = prim["attributes"]["TANGENT"]
+                    .as_u64()
+                    .map(|i| read_vec4_accessor(accessors, buffer_views, bin, i as usize))
+                    .unwrap_or_default();
+                let uvs = prim["attributes"]["TEXCOORD_0"]
+                    .as_u64()
+                    .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+                    .unwrap_or_default();
+                let uv1s = prim["attributes"]["TEXCOORD_1"]
+                    .as_u64()
+                    .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+                    .unwrap_or_default();
+                let indices = if let Some(ia) = prim["indices"].as_u64() {
+                    read_indices_accessor(accessors, buffer_views, bin, ia as usize)
+                } else {
+                    (0..positions.len() as u32).collect()
+                };
+                DecodedPrimitiveData {
+                    positions,
+                    normals,
+                    tangents,
+                    uvs,
+                    uv1s,
+                    indices,
+                }
             };
-            let positions = read_vec3_accessor(accessors, buffer_views, bin, pos_acc);
+            let DecodedPrimitiveData {
+                positions,
+                normals,
+                tangents: raw_tangents,
+                uvs,
+                uv1s,
+                mut indices,
+            } = decoded;
             if positions.is_empty() {
                 continue;
             }
-            let normals = prim["attributes"]["NORMAL"]
-                .as_u64()
-                .map(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize))
-                .unwrap_or_default();
-            let raw_tangents = prim["attributes"]["TANGENT"]
-                .as_u64()
-                .map(|i| read_vec4_accessor(accessors, buffer_views, bin, i as usize))
-                .unwrap_or_default();
-            let uvs = prim["attributes"]["TEXCOORD_0"]
-                .as_u64()
-                .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
-                .unwrap_or_default();
-            let uv1s = prim["attributes"]["TEXCOORD_1"]
-                .as_u64()
-                .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
-                .unwrap_or_default();
-            let mut indices = if let Some(ia) = prim["indices"].as_u64() {
-                read_indices_accessor(accessors, buffer_views, bin, ia as usize)
-            } else {
-                (0..positions.len() as u32).collect()
-            };
             if indices.len() < 3 || indices.iter().any(|&i| i as usize >= positions.len()) {
                 continue;
             }
@@ -519,6 +548,7 @@ pub fn import_glb_scene_assets(
             }
             out.push((label, mesh_data, mat));
         }
+        Ok(())
     };
 
     if !nodes.is_empty() {
@@ -528,12 +558,12 @@ pub fn import_glb_scene_assets(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&fallback_stem);
-                emit_mesh(mi, name, world_mats[ni]);
+                emit_mesh(mi, name, world_mats[ni])?;
             }
         }
     } else {
         for mi in 0..meshes.len() {
-            emit_mesh(mi, &fallback_stem, Mat4::IDENTITY);
+            emit_mesh(mi, &fallback_stem, Mat4::IDENTITY)?;
         }
     }
 
@@ -541,6 +571,160 @@ pub fn import_glb_scene_assets(
         bail!("GLB 文件中未找到可导入的三角网格");
     }
     Ok((out, out_textures))
+}
+
+#[derive(Clone)]
+struct DecodedPrimitiveData {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    tangents: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
+    uv1s: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+fn draco_norm_scale(att: &draco_core::PointAttribute, gltf_normalized: bool) -> Option<(f32, bool)> {
+    if !(gltf_normalized || att.normalized()) {
+        return None;
+    }
+    match att.data_type() {
+        draco_core::DataType::Uint8 => Some((1.0 / 255.0, false)),
+        draco_core::DataType::Uint16 => Some((1.0 / 65535.0, false)),
+        draco_core::DataType::Int8 => Some((1.0 / 127.0, true)),
+        draco_core::DataType::Int16 => Some((1.0 / 32767.0, true)),
+        _ => None,
+    }
+}
+
+fn read_draco_f32s<const N: usize>(
+    att: &draco_core::PointAttribute,
+    num_points: usize,
+    gltf_normalized: bool,
+) -> Vec<[f32; N]> {
+    let mut flat = att.read_f32s(num_points, N);
+    if let Some((scale, signed)) = draco_norm_scale(att, gltf_normalized) {
+        for v in &mut flat {
+            *v = if signed {
+                (*v * scale).max(-1.0)
+            } else {
+                *v * scale
+            };
+        }
+    }
+    flat.chunks_exact(N)
+        .map(|c| std::array::from_fn(|i| c[i]))
+        .collect()
+}
+
+fn decode_draco_primitive(
+    prim: &Value,
+    draco_ext: &Value,
+    accessors: &[Value],
+    buffer_views: &[Value],
+    bin: &[u8],
+) -> Result<DecodedPrimitiveData> {
+    let bv_idx = draco_ext["bufferView"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Draco 扩展缺少 bufferView"))? as usize;
+    let bv = buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| anyhow::anyhow!("Draco bufferView {bv_idx} 越界"))?;
+    if bv["buffer"].as_u64().unwrap_or(0) != 0 {
+        bail!("Draco 扩展引用了非内嵌外部 buffer");
+    }
+    let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let len = bv["byteLength"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Draco bufferView 缺少 byteLength"))? as usize;
+    let end = off
+        .checked_add(len)
+        .filter(|&e| e <= bin.len())
+        .ok_or_else(|| anyhow::anyhow!("Draco bufferView 数据越界"))?;
+    let drc_bytes = &bin[off..end];
+
+    let limits = draco_core::DecodeLimits::default()
+        .with_max_points(10_000_000)
+        .with_max_faces(20_000_000)
+        .with_max_decoded_bytes(512 << 20);
+    let drc_mesh = draco_core::MeshDecoder::new()
+        .decode_bytes(drc_bytes, limits)
+        .map_err(|e| anyhow::anyhow!("Draco 网格解码失败 (bufferView {bv_idx}): {e}"))?;
+
+    let num_points = drc_mesh.num_points();
+    let draco_attrs = draco_ext["attributes"].as_object();
+    let lookup_draco = |semantic: &str| -> Option<(&draco_core::PointAttribute, bool)> {
+        let uid = draco_attrs?.get(semantic)?.as_u64()? as u32;
+        let att = drc_mesh.attribute_by_unique_id(uid)?;
+        let gltf_norm = prim["attributes"][semantic]
+            .as_u64()
+            .and_then(|idx| accessors.get(idx as usize))
+            .and_then(|acc| acc["normalized"].as_bool())
+            .unwrap_or(false);
+        Some((att, gltf_norm))
+    };
+
+    let positions = if let Some((att, norm)) = lookup_draco("POSITION") {
+        read_draco_f32s::<3>(att, num_points, norm)
+    } else if let Some(pos_acc) = prim["attributes"]["POSITION"].as_u64().map(|v| v as usize) {
+        read_vec3_accessor(accessors, buffer_views, bin, pos_acc)
+    } else {
+        Vec::new()
+    };
+    if !positions.iter().all(|p| p.iter().all(|x| x.is_finite())) {
+        bail!("Draco 解码出的顶点位置包含非有限值");
+    }
+
+    let normals = if let Some((att, norm)) = lookup_draco("NORMAL") {
+        read_draco_f32s::<3>(att, num_points, norm)
+    } else {
+        prim["attributes"]["NORMAL"]
+            .as_u64()
+            .map(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize))
+            .unwrap_or_default()
+    };
+
+    let tangents = if let Some((att, norm)) = lookup_draco("TANGENT") {
+        read_draco_f32s::<4>(att, num_points, norm)
+    } else {
+        prim["attributes"]["TANGENT"]
+            .as_u64()
+            .map(|i| read_vec4_accessor(accessors, buffer_views, bin, i as usize))
+            .unwrap_or_default()
+    };
+
+    let uvs = if let Some((att, norm)) = lookup_draco("TEXCOORD_0") {
+        read_draco_f32s::<2>(att, num_points, norm)
+    } else {
+        prim["attributes"]["TEXCOORD_0"]
+            .as_u64()
+            .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+            .unwrap_or_default()
+    };
+
+    let uv1s = if let Some((att, norm)) = lookup_draco("TEXCOORD_1") {
+        read_draco_f32s::<2>(att, num_points, norm)
+    } else {
+        prim["attributes"]["TEXCOORD_1"]
+            .as_u64()
+            .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+            .unwrap_or_default()
+    };
+
+    let mut indices = Vec::with_capacity(drc_mesh.num_faces() * 3);
+    for face in drc_mesh.faces() {
+        indices.push(face[0].0);
+        indices.push(face[1].0);
+        indices.push(face[2].0);
+    }
+
+    Ok(DecodedPrimitiveData {
+        positions,
+        normals,
+        tangents,
+        uvs,
+        uv1s,
+        indices,
+    })
 }
 
 fn node_local_matrix(node: &Value) -> Mat4 {
@@ -705,6 +889,13 @@ fn parse_glb_material(
         alpha_cutoff,
         clearcoat,
         clearcoat_roughness,
+        double_sided: m["doubleSided"].as_bool().unwrap_or(false),
+        occlusion_uv_set: if m["occlusionTexture"]["texCoord"].as_u64() == Some(1) {
+            1
+        } else {
+            0
+        },
+        alpha_blend: alpha_mode == "BLEND",
         ..PbrMaterial::default()
     }
 }
@@ -866,6 +1057,909 @@ fn read_scalar_accessor(accessors: &[Value], bvs: &[Value], bin: &[u8], idx: usi
     out
 }
 
+/// Result metadata returned by [`import_glb_into_scene`].
+#[derive(Debug, Clone)]
+pub struct GlbImportReport {
+    pub imported_ids: Vec<u64>,
+    pub textures_loaded: usize,
+    pub animation_keyframes: usize,
+    pub animated_nodes: usize,
+    pub bounds: crate::Aabb3,
+}
+
+#[derive(Clone, Copy)]
+enum GlbAnimPath {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+#[derive(Clone, Copy)]
+enum GlbAnimInterp {
+    Linear,
+    Step,
+    CubicSpline,
+}
+
+enum GlbAnimValues {
+    Vec3(Vec<[f32; 3]>),
+    Quat(Vec<[f32; 4]>),
+}
+
+struct GlbAnimChannel {
+    node: usize,
+    path: GlbAnimPath,
+    interp: GlbAnimInterp,
+    times: Vec<f32>,
+    values: GlbAnimValues,
+}
+
+fn node_local_trs(node: &Value) -> (Vec3, Quat, Vec3) {
+    if let Some(arr) = node["matrix"].as_array()
+        && arr.len() == 16
+    {
+        let mut m = [0.0f32; 16];
+        for (i, v) in arr.iter().enumerate() {
+            m[i] = v.as_f64().unwrap_or(0.0) as f32;
+        }
+        let mat = Mat4::from_cols_array(&m);
+        if mat.determinant().abs() > 1e-12 {
+            let (s, r, t) = mat.to_scale_rotation_translation();
+            if s.is_finite() && r.is_finite() && t.is_finite() {
+                return (t, r.normalize(), s);
+            }
+        }
+        return (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE);
+    }
+    let t = node["translation"]
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ZERO);
+    let r = node["rotation"]
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .map(|a| {
+            Quat::from_xyzw(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+                a[3].as_f64().unwrap_or(1.0) as f32,
+            )
+            .normalize()
+        })
+        .unwrap_or(Quat::IDENTITY);
+    let s = node["scale"]
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(1.0) as f32,
+                a[1].as_f64().unwrap_or(1.0) as f32,
+                a[2].as_f64().unwrap_or(1.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ONE);
+    (t, r, s)
+}
+
+fn decompose_mat4_transform(mat: Mat4) -> Option<crate::Transform3D> {
+    if mat.determinant().abs() <= 1e-12 {
+        return None;
+    }
+    let (scale, rot, pos) = mat.to_scale_rotation_translation();
+    if !(scale.is_finite()
+        && rot.is_finite()
+        && pos.is_finite()
+        && scale.x.abs() > 1e-6
+        && scale.y.abs() > 1e-6
+        && scale.z.abs() > 1e-6)
+    {
+        return None;
+    }
+    let (ry, rx, rz) = rot.normalize().to_euler(glam::EulerRot::YXZ);
+    Some(crate::Transform3D {
+        position: pos.to_array(),
+        rotation_deg: [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+        scale: scale.to_array(),
+    })
+}
+
+fn unwrap_angle_deg(prev: f32, curr: f32) -> f32 {
+    let mut delta = (curr - prev) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    prev + delta
+}
+
+fn transforms_nearly_equal(a: &crate::Transform3D, b: &crate::Transform3D) -> bool {
+    let p_ok = a
+        .position
+        .iter()
+        .zip(&b.position)
+        .all(|(x, y)| (x - y).abs() < 1e-4);
+    let r_ok = a
+        .rotation_deg
+        .iter()
+        .zip(&b.rotation_deg)
+        .all(|(x, y)| (x - y).abs() < 0.05);
+    let s_ok = a
+        .scale
+        .iter()
+        .zip(&b.scale)
+        .all(|(x, y)| (x - y).abs() < 1e-4);
+    p_ok && r_ok && s_ok
+}
+
+fn sample_channel_vec3(ch: &GlbAnimChannel, time: f32) -> Option<Vec3> {
+    let GlbAnimValues::Vec3(vals) = &ch.values else {
+        return None;
+    };
+    let n = ch.times.len();
+    if n == 0 {
+        return None;
+    }
+    let stride = matches!(ch.interp, GlbAnimInterp::CubicSpline)
+        .then_some(3)
+        .unwrap_or(1);
+    let val_at = |k: usize| -> Option<Vec3> {
+        let idx = if stride == 3 { k * 3 + 1 } else { k };
+        vals.get(idx).copied().map(Vec3::from_array)
+    };
+    if n == 1 || time <= ch.times[0] {
+        return val_at(0);
+    }
+    if time >= ch.times[n - 1] {
+        return val_at(n - 1);
+    }
+    let hi = ch.times.partition_point(|&tk| tk <= time).clamp(1, n - 1);
+    let lo = hi - 1;
+    let dt = (ch.times[hi] - ch.times[lo]).max(1e-6);
+    let u = ((time - ch.times[lo]) / dt).clamp(0.0, 1.0);
+    match ch.interp {
+        GlbAnimInterp::Step => val_at(lo),
+        GlbAnimInterp::Linear => Some(val_at(lo)?.lerp(val_at(hi)?, u)),
+        GlbAnimInterp::CubicSpline => {
+            let v0 = Vec3::from_array(*vals.get(lo * 3 + 1)?);
+            let b0 = Vec3::from_array(*vals.get(lo * 3 + 2)?);
+            let a1 = Vec3::from_array(*vals.get(hi * 3)?);
+            let v1 = Vec3::from_array(*vals.get(hi * 3 + 1)?);
+            let u2 = u * u;
+            let u3 = u2 * u;
+            Some(
+                (2.0 * u3 - 3.0 * u2 + 1.0) * v0
+                    + (u3 - 2.0 * u2 + u) * dt * b0
+                    + (-2.0 * u3 + 3.0 * u2) * v1
+                    + (u3 - u2) * dt * a1,
+            )
+        }
+    }
+}
+
+fn sample_channel_quat(ch: &GlbAnimChannel, time: f32) -> Option<Quat> {
+    let GlbAnimValues::Quat(vals) = &ch.values else {
+        return None;
+    };
+    let n = ch.times.len();
+    if n == 0 {
+        return None;
+    }
+    let stride = matches!(ch.interp, GlbAnimInterp::CubicSpline)
+        .then_some(3)
+        .unwrap_or(1);
+    let q_at = |k: usize| -> Option<Quat> {
+        let idx = if stride == 3 { k * 3 + 1 } else { k };
+        vals.get(idx)
+            .copied()
+            .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize())
+    };
+    if n == 1 || time <= ch.times[0] {
+        return q_at(0);
+    }
+    if time >= ch.times[n - 1] {
+        return q_at(n - 1);
+    }
+    let hi = ch.times.partition_point(|&tk| tk <= time).clamp(1, n - 1);
+    let lo = hi - 1;
+    let dt = (ch.times[hi] - ch.times[lo]).max(1e-6);
+    let u = ((time - ch.times[lo]) / dt).clamp(0.0, 1.0);
+    match ch.interp {
+        GlbAnimInterp::Step => q_at(lo),
+        GlbAnimInterp::Linear => {
+            let qa = q_at(lo)?;
+            let mut qb = q_at(hi)?;
+            if qa.dot(qb) < 0.0 {
+                qb = -qb;
+            }
+            Some(qa.slerp(qb, u).normalize())
+        }
+        GlbAnimInterp::CubicSpline => {
+            let v0 = glam::Vec4::from_array(*vals.get(lo * 3 + 1)?);
+            let b0 = glam::Vec4::from_array(*vals.get(lo * 3 + 2)?);
+            let a1 = glam::Vec4::from_array(*vals.get(hi * 3)?);
+            let v1 = glam::Vec4::from_array(*vals.get(hi * 3 + 1)?);
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let res = (2.0 * u3 - 3.0 * u2 + 1.0) * v0
+                + (u3 - 2.0 * u2 + u) * dt * b0
+                + (-2.0 * u3 + 3.0 * u2) * v1
+                + (u3 - u2) * dt * a1;
+            Some(Quat::from_xyzw(res.x, res.y, res.z, res.w).normalize())
+        }
+    }
+}
+
+/// Import a glTF 2.0 `.glb` (including Draco-compressed meshes, PBR textures, `doubleSided`,
+/// `TEXCOORD_1` AO maps, and full multi-level parent/child keyframe animations) directly into
+/// `scene`.
+///
+/// Nodes affected by an animated glTF ancestor keep local-space mesh geometry and receive
+/// world-space animated transforms on `scene.timeline`, so even deeply nested glTF hierarchies
+/// (like `LittlestTokyo.glb`) animate accurately without breaking rest geometry.
+pub fn import_glb_into_scene(
+    glb_path: &Path,
+    scene: &mut Scene3D,
+    fps: f32,
+) -> Result<GlbImportReport> {
+    let data = std::fs::read(glb_path)
+        .with_context(|| format!("无法读取 GLB 文件：{}", normalize_portable_path(glb_path)))?;
+    if data.len() < 20 {
+        bail!("无效的 GLB 文件（长度不足）");
+    }
+    let magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if magic != GLB_MAGIC || ver != GLB_VERSION {
+        bail!("仅支持标准 glTF 2.0 二进制 (.glb) 文件");
+    }
+
+    let mut pos = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: Option<&[u8]> = None;
+    while pos + 8 <= data.len() {
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        if pos + len > data.len() {
+            break;
+        }
+        match kind {
+            CHUNK_JSON => json_slice = Some(&data[pos..pos + len]),
+            CHUNK_BIN => bin_slice = Some(&data[pos..pos + len]),
+            _ => {}
+        }
+        pos += len;
+    }
+
+    let doc: Value = serde_json::from_slice(
+        json_slice.ok_or_else(|| anyhow::anyhow!("GLB 缺少 JSON 区块"))?,
+    )?;
+    let bin = bin_slice.unwrap_or(&[]);
+    let buffer_views = doc["bufferViews"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let accessors = doc["accessors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let meshes = doc["meshes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let materials = doc["materials"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let nodes = doc["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let textures_json = doc["textures"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let images_json = doc["images"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+    // Decode embedded PNG/JPEG/WebP images
+    let mut decoded_images: Vec<Option<u32>> = vec![None; images_json.len()];
+    let mut out_textures: Vec<TextureImage> = Vec::new();
+    for (img_idx, img_val) in images_json.iter().enumerate() {
+        if let Some(bv_idx) = img_val["bufferView"].as_u64().map(|v| v as usize)
+            && let Some(bv) = buffer_views.get(bv_idx)
+        {
+            let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+            if bv["buffer"].as_u64().unwrap_or(0) == 0
+                && off.checked_add(len).is_some_and(|end| end <= bin.len())
+                && let Ok(dyn_img) = image::load_from_memory(&bin[off..off + len])
+            {
+                let rgba_img = if dyn_img.width() > 2048 || dyn_img.height() > 2048 {
+                    dyn_img
+                        .resize(2048, 2048, image::imageops::FilterType::Triangle)
+                        .to_rgba8()
+                } else {
+                    dyn_img.to_rgba8()
+                };
+                let slot = out_textures.len() as u32;
+                out_textures.push(TextureImage {
+                    width: rgba_img.width(),
+                    height: rgba_img.height(),
+                    rgba: rgba_img.into_raw(),
+                });
+                decoded_images[img_idx] = Some(slot);
+            }
+        }
+    }
+    let resolve_tex_slot = |tex_idx: usize| -> Option<u32> {
+        let src_img = textures_json.get(tex_idx)?["source"].as_u64()? as usize;
+        decoded_images.get(src_img).copied().flatten()
+    };
+
+    // Build parent links, topological order, base TRS, and rest world matrices
+    let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    for (pi, n) in nodes.iter().enumerate() {
+        if let Some(children) = n["children"].as_array() {
+            for c in children {
+                if let Some(ci) = c.as_u64().map(|v| v as usize)
+                    && ci < nodes.len()
+                {
+                    parent_of[ci] = Some(pi);
+                }
+            }
+        }
+    }
+    let mut topo_order: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut visited = vec![false; nodes.len()];
+    fn push_topo(
+        nodes: &[Value],
+        idx: usize,
+        visited: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if idx >= nodes.len() || visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        order.push(idx);
+        if let Some(children) = nodes[idx]["children"].as_array() {
+            for c in children {
+                if let Some(ci) = c.as_u64().map(|v| v as usize) {
+                    push_topo(nodes, ci, visited, order);
+                }
+            }
+        }
+    }
+    for i in 0..nodes.len() {
+        if parent_of[i].is_none() {
+            push_topo(nodes, i, &mut visited, &mut topo_order);
+        }
+    }
+    for i in 0..nodes.len() {
+        if !visited[i] {
+            push_topo(nodes, i, &mut visited, &mut topo_order);
+        }
+    }
+
+    let base_trs: Vec<(Vec3, Quat, Vec3)> = nodes.iter().map(node_local_trs).collect();
+    let mut rest_world = vec![Mat4::IDENTITY; nodes.len()];
+    for &ni in &topo_order {
+        let local = node_local_matrix(&nodes[ni]);
+        rest_world[ni] = match parent_of[ni] {
+            Some(p) => rest_world[p] * local,
+            None => local,
+        };
+    }
+
+    // Parse first animation clip (supporting multi-level parent hierarchy channels)
+    let mut anim_channels: Vec<GlbAnimChannel> = Vec::new();
+    let mut targeted_nodes = std::collections::HashSet::<usize>::new();
+    let mut max_time = 0.0f32;
+    if let Some(anim) = doc["animations"].as_array().and_then(|a| a.first())
+        && let Some(channels) = anim["channels"].as_array()
+        && let Some(samplers) = anim["samplers"].as_array()
+    {
+        for ch in channels {
+            let Some(ni) = ch["target"]["node"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            if ni >= nodes.len() {
+                continue;
+            }
+            let Some(si) = ch["sampler"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            let Some(sampler) = samplers.get(si) else {
+                continue;
+            };
+            let path = match ch["target"]["path"].as_str() {
+                Some("translation") => GlbAnimPath::Translation,
+                Some("rotation") => GlbAnimPath::Rotation,
+                Some("scale") => GlbAnimPath::Scale,
+                _ => continue,
+            };
+            let interp = match sampler["interpolation"].as_str() {
+                Some("STEP") => GlbAnimInterp::Step,
+                Some("CUBICSPLINE") => GlbAnimInterp::CubicSpline,
+                _ => GlbAnimInterp::Linear,
+            };
+            let Some(in_acc) = sampler["input"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            let Some(out_acc) = sampler["output"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            let times = read_scalar_accessor(accessors, buffer_views, bin, in_acc);
+            if times.is_empty() {
+                continue;
+            }
+            let values = match path {
+                GlbAnimPath::Translation | GlbAnimPath::Scale => {
+                    let v = read_vec3_accessor(accessors, buffer_views, bin, out_acc);
+                    if v.is_empty() {
+                        continue;
+                    }
+                    GlbAnimValues::Vec3(v)
+                }
+                GlbAnimPath::Rotation => {
+                    let v = read_vec4_accessor(accessors, buffer_views, bin, out_acc);
+                    if v.is_empty() {
+                        continue;
+                    }
+                    GlbAnimValues::Quat(v)
+                }
+            };
+            if let Some(&last_t) = times.last()
+                && last_t.is_finite()
+                && last_t > max_time
+            {
+                max_time = last_t;
+            }
+            targeted_nodes.insert(ni);
+            anim_channels.push(GlbAnimChannel {
+                node: ni,
+                path,
+                interp,
+                times,
+                values,
+            });
+        }
+    }
+    max_time = max_time.min(120.0);
+
+    let is_node_animated = |mut ni: usize| -> bool {
+        let mut hops = 0usize;
+        while hops <= nodes.len() {
+            if targeted_nodes.contains(&ni) {
+                return true;
+            }
+            match parent_of[ni] {
+                Some(p) => {
+                    ni = p;
+                    hops += 1;
+                }
+                None => break,
+            }
+        }
+        false
+    };
+
+    let tex_count = out_textures.len();
+    let tex_remap = scene.append_dedup_textures(out_textures);
+
+    let mut draco_cache: std::collections::HashMap<(usize, usize), DecodedPrimitiveData> =
+        std::collections::HashMap::new();
+    let fallback_stem = glb_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ImportedGLB")
+        .to_owned();
+
+    let mut imported_ids = Vec::new();
+    let mut animated_bindings: Vec<(u64, usize)> = Vec::new();
+    let mut bounds = crate::Aabb3::empty();
+
+    let mut emit_into_scene =
+        |mesh_idx: usize,
+         node_name: &str,
+         world: Mat4,
+         gltf_ni: Option<usize>,
+         scene: &mut Scene3D|
+         -> Result<()> {
+            let Some(mesh_val) = meshes.get(mesh_idx) else {
+                return Ok(());
+            };
+            let Some(prims) = mesh_val["primitives"].as_array() else {
+                return Ok(());
+            };
+            let anim_decomposed = gltf_ni
+                .filter(|&ni| max_time > 1e-4 && is_node_animated(ni))
+                .and_then(|_| {
+                    let t = decompose_mat4_transform(world)?;
+                    (t.scale[0] * t.scale[1] * t.scale[2] > 0.0).then_some(t)
+                });
+            let (bake_mat, node_transform, keep_animated) = match anim_decomposed {
+                Some(tr) => (Mat4::IDENTITY, tr, true),
+                None => (world, crate::Transform3D::default(), false),
+            };
+            let normal_mat = bake_mat.inverse().transpose();
+            let det_sign = if bake_mat.determinant() < 0.0 { -1.0 } else { 1.0 };
+
+            for (pi, prim) in prims.iter().enumerate() {
+                if prim["mode"].as_u64().unwrap_or(4) != 4 {
+                    continue;
+                }
+                let decoded = if prim["extensions"]["KHR_draco_mesh_compression"].is_object() {
+                    if !draco_cache.contains_key(&(mesh_idx, pi)) {
+                        let draco_ext = &prim["extensions"]["KHR_draco_mesh_compression"];
+                        let data =
+                            decode_draco_primitive(prim, draco_ext, accessors, buffer_views, bin)?;
+                        draco_cache.insert((mesh_idx, pi), data);
+                    }
+                    draco_cache[&(mesh_idx, pi)].clone()
+                } else {
+                    let Some(pos_acc) =
+                        prim["attributes"]["POSITION"].as_u64().map(|v| v as usize)
+                    else {
+                        continue;
+                    };
+                    let positions = read_vec3_accessor(accessors, buffer_views, bin, pos_acc);
+                    if positions.is_empty() {
+                        continue;
+                    }
+                    let normals = prim["attributes"]["NORMAL"]
+                        .as_u64()
+                        .map(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize))
+                        .unwrap_or_default();
+                    let tangents = prim["attributes"]["TANGENT"]
+                        .as_u64()
+                        .map(|i| read_vec4_accessor(accessors, buffer_views, bin, i as usize))
+                        .unwrap_or_default();
+                    let uvs = prim["attributes"]["TEXCOORD_0"]
+                        .as_u64()
+                        .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+                        .unwrap_or_default();
+                    let uv1s = prim["attributes"]["TEXCOORD_1"]
+                        .as_u64()
+                        .map(|i| read_vec2_accessor(accessors, buffer_views, bin, i as usize))
+                        .unwrap_or_default();
+                    let indices = if let Some(ia) = prim["indices"].as_u64() {
+                        read_indices_accessor(accessors, buffer_views, bin, ia as usize)
+                    } else {
+                        (0..positions.len() as u32).collect()
+                    };
+                    DecodedPrimitiveData {
+                        positions,
+                        normals,
+                        tangents,
+                        uvs,
+                        uv1s,
+                        indices,
+                    }
+                };
+                let DecodedPrimitiveData {
+                    positions,
+                    normals,
+                    tangents: raw_tangents,
+                    uvs,
+                    uv1s,
+                    mut indices,
+                } = decoded;
+                if positions.is_empty()
+                    || indices.len() < 3
+                    || indices.iter().any(|&i| i as usize >= positions.len())
+                {
+                    continue;
+                }
+
+                let mut verts = Vec::with_capacity(positions.len());
+                let mut out_tangents = if raw_tangents.len() == positions.len() {
+                    Vec::with_capacity(positions.len())
+                } else {
+                    Vec::new()
+                };
+                for (vi, &p) in positions.iter().enumerate() {
+                    let wp = bake_mat.transform_point3(Vec3::from_array(p));
+                    let wn = normals
+                        .get(vi)
+                        .map(|&n| {
+                            normal_mat
+                                .transform_vector3(Vec3::from_array(n))
+                                .normalize_or_zero()
+                        })
+                        .filter(|v| v.length_squared() > 1e-6)
+                        .unwrap_or(Vec3::Y);
+                    let uv = uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+                    verts.push(Vertex3D::new(wp.to_array(), wn.to_array(), uv));
+                    if raw_tangents.len() == positions.len() {
+                        let rt = raw_tangents[vi];
+                        let wt = bake_mat
+                            .transform_vector3(Vec3::new(rt[0], rt[1], rt[2]))
+                            .normalize_or_zero();
+                        let w = if rt[3] < 0.0 { -1.0 } else { 1.0 } * det_sign;
+                        if wt.length_squared() > 1e-6 {
+                            out_tangents.push([wt.x, wt.y, wt.z, w]);
+                        } else {
+                            out_tangents.push([0.0, 0.0, 0.0, 0.0]);
+                        }
+                    }
+                }
+                if normals.is_empty() {
+                    let mut flat_verts = Vec::with_capacity(indices.len());
+                    let mut flat_idx = Vec::with_capacity(indices.len());
+                    for tri in indices.chunks_exact(3) {
+                        let a = verts[tri[0] as usize];
+                        let b = verts[tri[1] as usize];
+                        let c = verts[tri[2] as usize];
+                        let n = (Vec3::from_array(b.pos) - Vec3::from_array(a.pos))
+                            .cross(Vec3::from_array(c.pos) - Vec3::from_array(a.pos))
+                            .normalize_or_zero();
+                        let n_arr = if n.length_squared() > 1e-6 {
+                            n.to_array()
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        let base = flat_verts.len() as u32;
+                        for mut v in [a, b, c] {
+                            v.normal = n_arr;
+                            flat_verts.push(v);
+                        }
+                        flat_idx.extend_from_slice(&[base, base + 1, base + 2]);
+                    }
+                    verts = flat_verts;
+                    indices = flat_idx;
+                    out_tangents.clear();
+                }
+
+                let mut mat = parse_glb_material(
+                    materials,
+                    prim["material"].as_u64().map(|v| v as usize),
+                    &|i| {
+                        (uvs.len() == positions.len() || uv1s.len() == positions.len())
+                            .then(|| resolve_tex_slot(i))
+                            .flatten()
+                    },
+                );
+                mat.remap_textures(&tex_remap);
+                let label = if prims.len() > 1 {
+                    format!("{node_name}_{pi}")
+                } else {
+                    node_name.to_owned()
+                };
+                let mut mesh_data = MeshData::from_parts(verts, indices);
+                if uv1s.len() == mesh_data.vertices.len() {
+                    mesh_data.uv1 = uv1s;
+                }
+                if out_tangents.len() == mesh_data.vertices.len() {
+                    mesh_data.tangents = out_tangents;
+                } else if uvs.len() == positions.len() && mat.normal_tex.is_some() {
+                    mesh_data.ensure_tangents();
+                }
+
+                bounds.merge(&mesh_data.aabb.transformed(node_transform.matrix()));
+                let id = scene.add_node(label, "导入资产", node_transform, mat, mesh_data);
+                imported_ids.push(id);
+                if keep_animated
+                    && let Some(ni) = gltf_ni
+                {
+                    animated_bindings.push((id, ni));
+                }
+            }
+            Ok(())
+        };
+
+    if !nodes.is_empty() {
+        for (ni, n) in nodes.iter().enumerate() {
+            if let Some(mi) = n["mesh"].as_u64().map(|v| v as usize) {
+                let name = n["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| meshes.get(mi).and_then(|m| m["name"].as_str()).filter(|s| !s.is_empty()))
+                    .unwrap_or(&fallback_stem);
+                emit_into_scene(mi, name, rest_world[ni], Some(ni), scene)?;
+            }
+        }
+    } else {
+        for mi in 0..meshes.len() {
+            emit_into_scene(mi, &fallback_stem, Mat4::IDENTITY, None, scene)?;
+        }
+    }
+
+    if imported_ids.is_empty() {
+        bail!("GLB 文件中未找到可导入的三角网格");
+    }
+
+    // Evaluate glTF hierarchy animation at project/target FPS and populate scene.timeline.
+    // Preserves existing project FPS/range/current_frame instead of overwriting them, and emits
+    // hold/STEP boundary keyframes so stationary plateaus and STEP jumps never drift into slow ramps.
+    let mut animation_keyframes = 0usize;
+    let mut animated_node_set = std::collections::HashSet::<u64>::new();
+    if !animated_bindings.is_empty() && !anim_channels.is_empty() && max_time > 1e-4 {
+        let has_existing_timeline = scene.timeline.has_keyframes()
+            || scene.timeline.fps != 24
+            || scene.timeline.frame_start != 1
+            || scene.timeline.frame_end != 120;
+        let fps_u32 = if has_existing_timeline {
+            scene.timeline.fps.clamp(1, 120)
+        } else {
+            fps.round().clamp(1.0, 120.0) as u32
+        };
+        let total_frames = ((max_time * fps_u32 as f32).ceil() as u32 + 1).clamp(2, 10_000);
+        if has_existing_timeline {
+            if total_frames > scene.timeline.frame_end {
+                let _ = scene
+                    .timeline
+                    .set_range(None, None, Some(total_frames));
+            }
+        } else {
+            let _ = scene
+                .timeline
+                .set_range(Some(fps_u32), Some(1), Some(total_frames));
+        }
+
+        // Propagate whether any affecting animation channel uses STEP interpolation.
+        let mut node_has_step = vec![false; nodes.len()];
+        for ch in &anim_channels {
+            if matches!(ch.interp, GlbAnimInterp::Step) {
+                node_has_step[ch.node] = true;
+            }
+        }
+        for &ni in &topo_order {
+            if let Some(p) = parent_of[ni]
+                && node_has_step[p]
+            {
+                node_has_step[ni] = true;
+            }
+        }
+
+        let mut prev_rot = std::collections::HashMap::<u64, [f32; 3]>::new();
+        let mut prev_emitted = std::collections::HashMap::<u64, (u32, crate::Transform3D)>::new();
+        let mut pending_hold = std::collections::HashMap::<u64, (u32, crate::Transform3D)>::new();
+        let mut frame_world = vec![Mat4::IDENTITY; nodes.len()];
+        let mut local_trs = vec![(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE); nodes.len()];
+
+        for frame in 1..=total_frames {
+            let t = ((frame - 1) as f32 / fps_u32 as f32).min(max_time);
+            local_trs.copy_from_slice(&base_trs);
+            for ch in &anim_channels {
+                match ch.path {
+                    GlbAnimPath::Translation => {
+                        if let Some(v) = sample_channel_vec3(ch, t) {
+                            local_trs[ch.node].0 = v;
+                        }
+                    }
+                    GlbAnimPath::Rotation => {
+                        if let Some(q) = sample_channel_quat(ch, t) {
+                            local_trs[ch.node].1 = q;
+                        }
+                    }
+                    GlbAnimPath::Scale => {
+                        if let Some(v) = sample_channel_vec3(ch, t) {
+                            local_trs[ch.node].2 = v;
+                        }
+                    }
+                }
+            }
+            for &ni in &topo_order {
+                let (tr, rot, sc) = local_trs[ni];
+                let local = Mat4::from_scale_rotation_translation(sc, rot, tr);
+                frame_world[ni] = match parent_of[ni] {
+                    Some(p) => frame_world[p] * local,
+                    None => local,
+                };
+            }
+            for &(scene_id, gltf_ni) in &animated_bindings {
+                let Some(mut tr) = decompose_mat4_transform(frame_world[gltf_ni]) else {
+                    continue;
+                };
+                if let Some(&pr) = prev_rot.get(&scene_id) {
+                    tr.rotation_deg = [
+                        unwrap_angle_deg(pr[0], tr.rotation_deg[0]),
+                        unwrap_angle_deg(pr[1], tr.rotation_deg[1]),
+                        unwrap_angle_deg(pr[2], tr.rotation_deg[2]),
+                    ];
+                }
+                prev_rot.insert(scene_id, tr.rotation_deg);
+
+                if frame == 1 {
+                    if let Some(node) = scene.nodes.iter_mut().find(|n| n.id == scene_id) {
+                        node.transform = tr;
+                    }
+                }
+
+                let is_step_node = node_has_step[gltf_ni];
+                let same_as_prev = prev_emitted
+                    .get(&scene_id)
+                    .is_some_and(|(_, prev)| transforms_nearly_equal(prev, &tr));
+
+                if frame == 1 {
+                    let interp = if is_step_node {
+                        crate::Interpolation::Step
+                    } else {
+                        crate::Interpolation::Linear
+                    };
+                    if scene
+                        .timeline
+                        .set_node_keyframe(scene_id, frame, tr, interp)
+                        .is_ok()
+                    {
+                        prev_emitted.insert(scene_id, (frame, tr));
+                        animation_keyframes += 1;
+                        animated_node_set.insert(scene_id);
+                    }
+                    continue;
+                }
+
+                if same_as_prev {
+                    if frame == total_frames {
+                        // Emit closing hold keyframe at end of clip
+                        if scene
+                            .timeline
+                            .set_node_keyframe(scene_id, frame, tr, crate::Interpolation::Linear)
+                            .is_ok()
+                        {
+                            prev_emitted.insert(scene_id, (frame, tr));
+                            pending_hold.remove(&scene_id);
+                            animation_keyframes += 1;
+                            animated_node_set.insert(scene_id);
+                        }
+                    } else {
+                        pending_hold.insert(scene_id, (frame, tr));
+                    }
+                    continue;
+                }
+
+                // Value changed: flush hold-end boundary keyframe first so holds never drift!
+                if let Some((hold_frame, hold_tr)) = pending_hold.remove(&scene_id) {
+                    let hold_interp = if is_step_node && hold_frame + 1 == frame {
+                        crate::Interpolation::Step
+                    } else {
+                        crate::Interpolation::Linear
+                    };
+                    if scene
+                        .timeline
+                        .set_node_keyframe(scene_id, hold_frame, hold_tr, hold_interp)
+                        .is_ok()
+                    {
+                        prev_emitted.insert(scene_id, (hold_frame, hold_tr));
+                        animation_keyframes += 1;
+                        animated_node_set.insert(scene_id);
+                    }
+                } else if is_step_node
+                    && let Some(&(prev_f, prev_tr)) = prev_emitted.get(&scene_id)
+                    && prev_f + 1 == frame
+                {
+                    let _ = scene.timeline.set_node_keyframe(
+                        scene_id,
+                        prev_f,
+                        prev_tr,
+                        crate::Interpolation::Step,
+                    );
+                }
+
+                let cur_interp = if is_step_node {
+                    crate::Interpolation::Step
+                } else {
+                    crate::Interpolation::Linear
+                };
+                if scene
+                    .timeline
+                    .set_node_keyframe(scene_id, frame, tr, cur_interp)
+                    .is_ok()
+                {
+                    prev_emitted.insert(scene_id, (frame, tr));
+                    animation_keyframes += 1;
+                    animated_node_set.insert(scene_id);
+                }
+            }
+        }
+        if animation_keyframes > 0 {
+            if !has_existing_timeline {
+                let _ = scene.timeline.set_current_frame(1);
+            }
+            scene.bump_revision();
+        }
+    }
+
+    Ok(GlbImportReport {
+        imported_ids,
+        textures_loaded: tex_count,
+        animation_keyframes,
+        animated_nodes: animated_node_set.len(),
+        bounds,
+    })
+}
+
 /// Import standard glTF 2.0 node keyframe animations (`translation`, `rotation`, `scale`)
 /// into `scene.timeline` mapped at `fps` (default 30 FPS). Returns imported keyframe count.
 pub fn import_glb_animations(
@@ -908,8 +2002,10 @@ pub fn import_glb_animations(
         && let Some(channels) = anim["channels"].as_array()
         && let Some(samplers) = anim["samplers"].as_array()
     {
-        let mut by_node_frame: std::collections::BTreeMap<(u64, u32), crate::Transform3D> =
-            std::collections::BTreeMap::new();
+        let mut by_node_frame: std::collections::BTreeMap<
+            (u64, u32),
+            (crate::Transform3D, crate::Interpolation),
+        > = std::collections::BTreeMap::new();
         for ch in channels {
             let Some(ni) = ch["target"]["node"].as_u64().map(|v| v as usize) else { continue };
             let Some(si) = ch["sampler"].as_u64().map(|v| v as usize) else { continue };
@@ -918,6 +2014,10 @@ pub fn import_glb_animations(
             let Some(&node_id) = node_ids_by_name.get(node_name) else { continue };
             let Some(base_t) = scene.nodes.iter().find(|n| n.id == node_id).map(|n| n.transform) else { continue };
             let Some(sampler) = samplers.get(si) else { continue };
+            let interp = match sampler["interpolation"].as_str() {
+                Some("STEP") => crate::Interpolation::Step,
+                _ => crate::Interpolation::Linear,
+            };
             let times = sampler["input"]
                 .as_u64()
                 .map(|i| read_scalar_accessor(accs, bvs, bin, i as usize))
@@ -928,8 +2028,11 @@ pub fn import_glb_animations(
                     let vals = read_vec3_accessor(accs, bvs, bin, out_acc);
                     for (t, v) in times.into_iter().zip(vals) {
                         let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
-                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
-                        entry.position = v;
+                        let entry = by_node_frame.entry((node_id, f)).or_insert((base_t, interp));
+                        entry.0.position = v;
+                        if interp == crate::Interpolation::Step {
+                            entry.1 = crate::Interpolation::Step;
+                        }
                     }
                 }
                 "rotation" => {
@@ -938,25 +2041,31 @@ pub fn import_glb_animations(
                         let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
                         let quat = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
                         let (rx, ry, rz) = quat.to_euler(glam::EulerRot::XYZ);
-                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
-                        entry.rotation_deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                        let entry = by_node_frame.entry((node_id, f)).or_insert((base_t, interp));
+                        entry.0.rotation_deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                        if interp == crate::Interpolation::Step {
+                            entry.1 = crate::Interpolation::Step;
+                        }
                     }
                 }
                 "scale" => {
                     let vals = read_vec3_accessor(accs, bvs, bin, out_acc);
                     for (t, v) in times.into_iter().zip(vals) {
                         let f = ((t * fps).round().max(0.0) as u32).saturating_add(1);
-                        let entry = by_node_frame.entry((node_id, f)).or_insert(base_t);
-                        entry.scale = v;
+                        let entry = by_node_frame.entry((node_id, f)).or_insert((base_t, interp));
+                        entry.0.scale = v;
+                        if interp == crate::Interpolation::Step {
+                            entry.1 = crate::Interpolation::Step;
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        for ((node_id, frame), tr) in by_node_frame {
+        for ((node_id, frame), (tr, interp)) in by_node_frame {
             if scene
                 .timeline
-                .set_node_keyframe(node_id, frame, tr, crate::Interpolation::Linear)
+                .set_node_keyframe(node_id, frame, tr, interp)
                 .is_ok()
             {
                 imported += 1;
@@ -987,6 +2096,8 @@ mod tests {
         assert_eq!((m.metallic, m.roughness), (1.0, 1.0));
         assert_eq!(m.normal_tex, None);
         assert_eq!(m.occlusion_tex, Some(2));
+        assert_eq!(m.occlusion_uv_set, 1);
+        assert!(!m.double_sided);
         assert_eq!(m.emissive_tex, Some(0));
         assert_eq!(m.emissive, [0.0; 3]);
         assert_eq!((m.normal_scale, m.occlusion_strength), (1.0, 1.0));
@@ -1086,6 +2197,550 @@ mod tests {
             (m.metallic_roughness_tex, 3), (m.occlusion_tex, 3), (m.emissive_tex, 1)] {
             assert_eq!(images[slot.unwrap() as usize - 7].rgba, scene.textures[source].rgba);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn glb_draco_compressed_mesh_imports_positions_normals_uvs_and_transforms() -> Result<()> {
+        use draco_core::{
+            DataType, EncoderOptions, GeometryAttributeType, Mesh as DracoMesh, MeshEncoder,
+            PointAttribute, PointIndex,
+        };
+        use image::ImageEncoder;
+
+        let src_mesh = crate::mesh::box_mesh(1.0, 2.0, 3.0);
+        let n_verts = src_mesh.vertices.len();
+
+        let mut drc = DracoMesh::new();
+        let mut pos_att = PointAttribute::new();
+        pos_att.init(GeometryAttributeType::Position, 3, DataType::Float32, false, n_verts);
+        let mut norm_att = PointAttribute::new();
+        norm_att.init(GeometryAttributeType::Normal, 3, DataType::Float32, false, n_verts);
+        let mut uv_att = PointAttribute::new();
+        uv_att.init(GeometryAttributeType::TexCoord, 2, DataType::Float32, false, n_verts);
+        for (i, v) in src_mesh.vertices.iter().enumerate() {
+            for (c, f) in v.pos.iter().enumerate() {
+                pos_att.buffer_mut().write(i * 12 + c * 4, &f.to_le_bytes());
+            }
+            for (c, f) in v.normal.iter().enumerate() {
+                norm_att.buffer_mut().write(i * 12 + c * 4, &f.to_le_bytes());
+            }
+            for (c, f) in v.uv.iter().enumerate() {
+                uv_att.buffer_mut().write(i * 8 + c * 4, &f.to_le_bytes());
+            }
+        }
+        let pos_uid = drc.add_attribute(pos_att) as u32;
+        let norm_uid = drc.add_attribute(norm_att) as u32;
+        let uv_uid = drc.add_attribute(uv_att) as u32;
+        for tri in src_mesh.indices.chunks_exact(3) {
+            drc.add_face([PointIndex(tri[0]), PointIndex(tri[1]), PointIndex(tri[2])]);
+        }
+
+        let mut opts = EncoderOptions::new();
+        opts.set_attribute_int(pos_uid as i32, "quantization_bits", 14);
+        opts.set_attribute_int(norm_uid as i32, "quantization_bits", 10);
+        opts.set_attribute_int(uv_uid as i32, "quantization_bits", 12);
+        let drc_bytes = MeshEncoder::encode_to_vec(drc, &opts)
+            .map_err(|e| anyhow::anyhow!("draco encode failed: {e}"))?;
+
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[200, 80, 40, 255], 1, 1, image::ExtendedColorType::Rgba8)?;
+
+        let mut bin = drc_bytes.clone();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let png_off = bin.len();
+        bin.extend_from_slice(&png);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_draco_mesh_compression"],
+            "extensionsRequired": ["KHR_draco_mesh_compression"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "TowerMain", "mesh": 0, "translation": [2.0, 1.0, -3.0] },
+                { "name": "TowerClone", "mesh": 0, "translation": [-4.0, 0.0, 5.0] }
+            ],
+            "meshes": [{
+                "name": "HeritageBox",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                    "indices": 3,
+                    "material": 0,
+                    "extensions": {
+                        "KHR_draco_mesh_compression": {
+                            "bufferView": 0,
+                            "attributes": {
+                                "POSITION": pos_uid,
+                                "NORMAL": norm_uid,
+                                "TEXCOORD_0": uv_uid
+                            }
+                        }
+                    }
+                }]
+            }],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 },
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.6
+                }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "bufferView": 1, "mimeType": "image/png" }],
+            "accessors": [
+                { "componentType": 5126, "count": n_verts, "type": "VEC3" },
+                { "componentType": 5126, "count": n_verts, "type": "VEC3" },
+                { "componentType": 5126, "count": n_verts, "type": "VEC2" },
+                { "componentType": 5125, "count": src_mesh.indices.len(), "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": drc_bytes.len() },
+                { "buffer": 0, "byteOffset": png_off, "byteLength": png.len() }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&doc)?;
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let path = std::env::temp_dir().join(format!("qa-draco-test-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb)?;
+        let imported = import_glb_scene_assets(&path);
+        let _ = std::fs::remove_file(&path);
+        let (meshes, textures) = imported?;
+
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(textures.len(), 1);
+        assert_eq!(textures[0].rgba, vec![200, 80, 40, 255]);
+        assert_eq!(meshes[0].0, "TowerMain");
+        assert_eq!(meshes[0].1.triangle_count(), src_mesh.triangle_count());
+        assert_eq!(meshes[0].2.base_color_tex, Some(0));
+        assert!((meshes[0].1.aabb.min - Vec3::new(1.5, 0.0, -4.5)).length() < 0.01);
+        assert!((meshes[0].1.aabb.max - Vec3::new(2.5, 2.0, -1.5)).length() < 0.01);
+
+        assert_eq!(meshes[1].0, "TowerClone");
+        assert_eq!(meshes[1].1.triangle_count(), src_mesh.triangle_count());
+        assert!((meshes[1].1.aabb.min - Vec3::new(-4.5, -1.0, 3.5)).length() < 0.01);
+        assert!((meshes[1].1.aabb.max - Vec3::new(-3.5, 1.0, 6.5)).length() < 0.01);
+
+        // Corrupt Draco bitstream should return a clear error rather than panicking.
+        let mut corrupt_doc = doc.clone();
+        corrupt_doc["bufferViews"][0]["byteLength"] = json!(8);
+        let mut bad_json = serde_json::to_vec(&corrupt_doc)?;
+        while bad_json.len() % 4 != 0 {
+            bad_json.push(b' ');
+        }
+        let bad_bin = vec![0xDEu8, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0];
+        let bad_total = 12 + 8 + bad_json.len() + 8 + bad_bin.len();
+        let mut bad_glb = Vec::with_capacity(bad_total);
+        bad_glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        bad_glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        bad_glb.extend_from_slice(&(bad_total as u32).to_le_bytes());
+        bad_glb.extend_from_slice(&(bad_json.len() as u32).to_le_bytes());
+        bad_glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        bad_glb.extend_from_slice(&bad_json);
+        bad_glb.extend_from_slice(&(bad_bin.len() as u32).to_le_bytes());
+        bad_glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        bad_glb.extend_from_slice(&bad_bin);
+
+        let bad_path =
+            std::env::temp_dir().join(format!("qa-draco-bad-{}.glb", std::process::id()));
+        std::fs::write(&bad_path, &bad_glb)?;
+        let err = import_glb_scene_assets(&bad_path).unwrap_err();
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(
+            format!("{err:#}").contains("Draco"),
+            "expected Draco error message, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glb_hierarchical_animation_imports_parent_driven_mesh_keyframes() -> Result<()> {
+        // Build a GLB where an empty parent group node ("TramParent") is animated
+        // (translation + Y rotation) and drives a child mesh node ("TramBody").
+        let mesh = crate::mesh::box_mesh(1.0, 0.5, 2.0);
+        let mut bin = Vec::new();
+        let push = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+        let mut pos_b = Vec::new();
+        let mut norm_b = Vec::new();
+        for v in &mesh.vertices {
+            for f in v.pos {
+                pos_b.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in v.normal {
+                norm_b.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut idx_b = Vec::new();
+        for &i in &mesh.indices {
+            idx_b.extend_from_slice(&i.to_le_bytes());
+        }
+        let times_b: Vec<u8> = [0.0f32, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let trans_b: Vec<u8> = [0.0f32, 0.0, 0.0, 4.0, 0.0, -2.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let rot_b: Vec<u8> = [q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        let (p_off, p_len) = push(&mut bin, &pos_b);
+        let (n_off, n_len) = push(&mut bin, &norm_b);
+        let (i_off, i_len) = push(&mut bin, &idx_b);
+        let (t_off, t_len) = push(&mut bin, &times_b);
+        let (tr_off, tr_len) = push(&mut bin, &trans_b);
+        let (r_off, r_len) = push(&mut bin, &rot_b);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "TramParent", "children": [1] },
+                { "name": "TramBody", "mesh": 0, "translation": [0.0, 1.0, 0.0] }
+            ],
+            "meshes": [{
+                "name": "TramMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1 },
+                    "indices": 2,
+                    "material": 0
+                }]
+            }],
+            "materials": [{
+                "name": "OutlineMat",
+                "doubleSided": false,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.2, 0.5, 0.4, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.5
+                }
+            }],
+            "animations": [{
+                "name": "Take 001",
+                "channels": [
+                    { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                    { "sampler": 1, "target": { "node": 0, "path": "rotation" } }
+                ],
+                "samplers": [
+                    { "input": 3, "interpolation": "LINEAR", "output": 4 },
+                    { "input": 3, "interpolation": "LINEAR", "output": 5 }
+                ]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3" },
+                { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+                { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": tr_off, "byteLength": tr_len },
+                { "buffer": 0, "byteOffset": r_off, "byteLength": r_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_b = serde_json::to_vec(&doc)?;
+        while json_b.len() % 4 != 0 {
+            json_b.push(b' ');
+        }
+        let total = 12 + 8 + json_b.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_b.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_b);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let path = std::env::temp_dir().join(format!("qa-hier-anim-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb)?;
+        let mut scene = Scene3D::new("hier");
+        let report = import_glb_into_scene(&path, &mut scene, 24.0);
+        let _ = std::fs::remove_file(&path);
+        let report = report?;
+
+        assert_eq!(report.imported_ids.len(), 1);
+        assert_eq!(report.animated_nodes, 1);
+        assert!(report.animation_keyframes >= 20);
+        assert!(!scene.nodes[0].material.double_sided);
+
+        // Frame 1: at (0, 1, 0), rot_y ≈ 0°
+        let f1 = scene.timeline.evaluate_scene(&scene, 1);
+        assert!((Vec3::from_array(f1.nodes[0].transform.position) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3);
+        // Last frame (25): at (4, 1, -2), rot_y ≈ 90°
+        let end = scene.timeline.frame_end;
+        let f_end = scene.timeline.evaluate_scene(&scene, end);
+        assert!((Vec3::from_array(f_end.nodes[0].transform.position) - Vec3::new(4.0, 1.0, -2.0)).length() < 1e-2);
+        assert!((f_end.nodes[0].transform.rotation_deg[1] - 90.0).abs() < 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn glb_animation_import_preserves_project_timeline_and_hold_step_boundaries() -> Result<()> {
+        let mesh = crate::mesh::box_mesh(0.4, 0.4, 0.4);
+        let mut bin = Vec::<u8>::new();
+        let pad4 = |b: &mut Vec<u8>| {
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+        };
+        let push_f32s = |b: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+            pad4(b);
+            let off = b.len();
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, b.len() - off)
+        };
+        let push_u32s = |b: &mut Vec<u8>, vals: &[u32]| -> (usize, usize) {
+            pad4(b);
+            let off = b.len();
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, b.len() - off)
+        };
+
+        let pos: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.pos).collect();
+        let nrm: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.normal).collect();
+        let (p_off, p_len) = push_f32s(&mut bin, &pos);
+        let (n_off, n_len) = push_f32s(&mut bin, &nrm);
+        let (i_off, i_len) = push_u32s(&mut bin, &mesh.indices);
+
+        // STEP animation: holds at X=0.0 from 0.0s..0.5s, jumps to X=5.0 at 0.5s, holds until 1.0s
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 0.5, 1.0]);
+        let (tr_off, tr_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 5.0, 0.0, 0.0]);
+        pad4(&mut bin);
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "Stepper", "mesh": 0 }],
+            "meshes": [{
+                "name": "Box",
+                "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2 }]
+            }],
+            "animations": [{
+                "name": "StepHold",
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }],
+                "samplers": [{ "input": 3, "interpolation": "STEP", "output": 4 }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR" },
+                { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+                { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": tr_off, "byteLength": tr_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_b = serde_json::to_vec(&doc)?;
+        while json_b.len() % 4 != 0 {
+            json_b.push(b' ');
+        }
+        let total = 12 + 8 + json_b.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_b.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_b);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let path = std::env::temp_dir().join(format!("qa-step-hold-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb)?;
+
+        // Existing project timeline: 30 FPS, frames 5..=180, current frame 12
+        let mut scene = Scene3D::new("existing_project");
+        let existing_id = scene.add_primitive(crate::PrimitiveKind::Cube);
+        scene.timeline.set_range(Some(30), Some(5), Some(180))?;
+        scene.timeline.set_current_frame(12)?;
+        scene.timeline.set_node_keyframe(
+            existing_id,
+            5,
+            scene.nodes[0].transform,
+            crate::Interpolation::Linear,
+        )?;
+
+        let report = import_glb_into_scene(&path, &mut scene, 24.0);
+        let _ = std::fs::remove_file(&path);
+        let report = report?;
+        let imported_id = report.imported_ids[0];
+
+        // 1. Existing project FPS / range / current_frame MUST NOT be overwritten
+        assert_eq!(scene.timeline.fps, 30);
+        assert_eq!(scene.timeline.frame_start, 5);
+        assert_eq!(scene.timeline.frame_end, 180);
+        assert_eq!(scene.timeline.current_frame, 12);
+
+        // 2. Hold plateau & STEP boundary preserved: frames 1..=15 (and sub-frame 15.5) stay at X=0.0, then frame 16 jumps to X=5.0
+        for &f in &[1.0f32, 8.0, 14.0, 15.0, 15.5] {
+            let x = scene.timeline.evaluate_pose_at(&scene, f).node_transforms[&imported_id].position[0];
+            assert!(x.abs() < 1e-3, "expected hold at X=0.0 on frame {f}, got {x}");
+        }
+        for &f in &[16.0f32, 24.0, 31.0] {
+            let x = scene.timeline.evaluate_pose_at(&scene, f).node_transforms[&imported_id].position[0];
+            assert!((x - 5.0).abs() < 1e-3, "expected stepped X=5.0 on frame {f}, got {x}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glb_linear_hold_then_move_preserves_hold_boundary_without_early_drift() -> Result<()> {
+        let mesh = crate::mesh::box_mesh(0.4, 0.4, 0.4);
+        let mut bin = Vec::<u8>::new();
+        let pad4 = |b: &mut Vec<u8>| {
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+        };
+        let push_f32s = |b: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+            pad4(b);
+            let off = b.len();
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, b.len() - off)
+        };
+        let push_u32s = |b: &mut Vec<u8>, vals: &[u32]| -> (usize, usize) {
+            pad4(b);
+            let off = b.len();
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, b.len() - off)
+        };
+
+        let pos: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.pos).collect();
+        let nrm: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.normal).collect();
+        let (p_off, p_len) = push_f32s(&mut bin, &pos);
+        let (n_off, n_len) = push_f32s(&mut bin, &nrm);
+        let (i_off, i_len) = push_u32s(&mut bin, &mesh.indices);
+
+        // Pure LINEAR animation: holds flat at X=0.0 across 0.0s..0.5s, then ramps linearly to X=6.0 at 1.0s
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 0.5, 1.0]);
+        let (tr_off, tr_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0]);
+        pad4(&mut bin);
+
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "LinearHold", "mesh": 0 }],
+            "meshes": [{
+                "name": "Box",
+                "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2 }]
+            }],
+            "animations": [{
+                "name": "LinearHoldRamp",
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }],
+                "samplers": [{ "input": 3, "interpolation": "LINEAR", "output": 4 }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR" },
+                { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": n_off, "byteLength": n_len },
+                { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": tr_off, "byteLength": tr_len }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_b = serde_json::to_vec(&doc)?;
+        while json_b.len() % 4 != 0 {
+            json_b.push(b' ');
+        }
+        let total = 12 + 8 + json_b.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_b.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_b);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let path = std::env::temp_dir().join(format!("qa-linear-hold-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb)?;
+
+        let mut scene = Scene3D::new("linear_hold");
+        let report = import_glb_into_scene(&path, &mut scene, 24.0);
+        let _ = std::fs::remove_file(&path);
+        let report = report?;
+        let id = report.imported_ids[0];
+
+        // 24fps: frame 1 = 0.0s, frame 13 = 0.5s -> entire hold plateau must stay at X=0.0 (no early drift!)
+        for &f in &[1.0f32, 4.0, 8.0, 12.0, 13.0] {
+            let x = scene.timeline.evaluate_pose_at(&scene, f).node_transforms[&id].position[0];
+            assert!(x.abs() < 1e-3, "pure LINEAR hold drifted early on frame {f}: x={x}");
+        }
+        // Frame 19 = 0.75s (midpoint of 0.5..1.0s ramp) -> X=3.0; Frame 25 = 1.0s -> X=6.0
+        let x_mid = scene.timeline.evaluate_pose_at(&scene, 19.0).node_transforms[&id].position[0];
+        assert!((x_mid - 3.0).abs() < 0.05, "expected linear ramp midpoint x≈3.0 on frame 19, got {x_mid}");
+        let x_end = scene.timeline.evaluate_pose_at(&scene, 25.0).node_transforms[&id].position[0];
+        assert!((x_end - 6.0).abs() < 1e-3, "expected end x=6.0 on frame 25, got {x_end}");
         Ok(())
     }
 }

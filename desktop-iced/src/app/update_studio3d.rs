@@ -25,6 +25,31 @@ use crate::state::{ActiveDock, Message, Studio3DMessage, ViewportTool};
 const OFFSCREEN_W: u32 = 960;
 const OFFSCREEN_H: u32 = 540;
 
+/// Pick a non-clobbering desktop export path (`{stem}.{ext}`, then `{stem}-2.{ext}`, …)
+/// while also ensuring any companion file (`.mtl` or `.exr`) will not be silently overwritten.
+fn unique_export_path(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    companion_ext: Option<&str>,
+) -> std::path::PathBuf {
+    let fits = |candidate: &Path| {
+        !candidate.exists()
+            && companion_ext.is_none_or(|cext| !candidate.with_extension(cext).exists())
+    };
+    let base = dir.join(format!("{stem}.{ext}"));
+    if fits(&base) {
+        return base;
+    }
+    for idx in 2..=9999 {
+        let candidate = dir.join(format!("{stem}-{idx}.{ext}"));
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4()))
+}
+
 impl QuickAgentApp {
     fn execute_desktop_mesh_export(
         &mut self,
@@ -33,7 +58,6 @@ impl QuickAgentApp {
     ) -> Task<Message> {
         let dir = self.state.effective_download_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let evaluated = self.state.studio3d.render_scene();
         match format {
             crate::state::ExportMeshFormat::Glb => {
                 let fallback = if self.state.studio3d.active_preset == "default_cube" {
@@ -42,9 +66,11 @@ impl QuickAgentApp {
                     "quickagent-workstation-3d"
                 };
                 let slug = self.studio3d_export_stem(fallback);
-                let out = dir.join(format!("{slug}.glb"));
-                match evaluated
-                    .export_geometry_checked(confirm_bake)
+                let out = unique_export_path(&dir, &slug, "glb", None);
+                match self
+                    .state
+                    .studio3d
+                    .export_scene_checked(confirm_bake)
                     .and_then(|(s, _)| export_scene_glb(&s, &out))
                 {
                     Ok(saved) => {
@@ -66,9 +92,11 @@ impl QuickAgentApp {
             }
             crate::state::ExportMeshFormat::Obj => {
                 let slug = self.studio3d_export_stem("quickagent-scene-3d");
-                let out = dir.join(format!("{slug}.obj"));
-                match evaluated
-                    .export_geometry_checked(confirm_bake)
+                let out = unique_export_path(&dir, &slug, "obj", Some("mtl"));
+                match self
+                    .state
+                    .studio3d
+                    .export_scene_checked(confirm_bake)
                     .and_then(|(s, _)| export_scene_obj_mtl(&s, &out))
                 {
                     Ok((obj_p, _)) => {
@@ -156,6 +184,7 @@ impl QuickAgentApp {
             msg,
             Studio3DMessage::ToggleTopMenu(_)
                 | Studio3DMessage::TimelineTick
+                | Studio3DMessage::TimelineFrame(_)
                 | Studio3DMessage::ActionPoll(_)
                 | Studio3DMessage::ViewportAspect(_)
                 | Studio3DMessage::RefreshOffscreen
@@ -176,7 +205,7 @@ impl QuickAgentApp {
                 return Task::none();
             }
             Studio3DMessage::LoadPreset(key) => {
-                self.state.studio3d.env_request = self.state.studio3d.env_request.wrapping_add(1);
+                self.state.studio3d.bump_document_generation();
                 let previous_revision = self.state.studio3d.scene.revision;
                 self.state.studio3d.push_undo();
                 if key == "default_cube" {
@@ -296,7 +325,8 @@ impl QuickAgentApp {
             }
             Studio3DMessage::FocusSelected(aspect) => {
                 let st = &mut self.state.studio3d;
-                if let Some(bounds) = st.scene.selection_bounds() {
+                let eval_bounds = st.evaluated_interactive_scene().selection_bounds();
+                if let Some(bounds) = eval_bounds {
                     st.navigation_camera().frame_bounds(bounds, aspect);
                 } else {
                     st.notice = Some("请先选中一个可见物体".into());
@@ -309,7 +339,11 @@ impl QuickAgentApp {
                 }
             }
             Studio3DMessage::PickAt { norm_x, norm_y, aspect } => {
-                let hit = self.state.studio3d.scene.pick_node(norm_x, norm_y, aspect);
+                let hit = self
+                    .state
+                    .studio3d
+                    .evaluated_interactive_scene()
+                    .pick_node(norm_x, norm_y, aspect);
                 let select = match (hit, self.state.studio3d.extend_selection) {
                     (Some(id), true) => Edit::ToggleSelect { id },
                     (Some(id), false) => Edit::Select { id },
@@ -523,6 +557,7 @@ impl QuickAgentApp {
                 let state = &mut self.state.studio3d;
                 state.env_request = state.env_request.wrapping_add(1);
                 let request = state.env_request;
+                let doc_gen = state.document_generation;
                 state.error = None;
                 state.notice = Some("选择 2:1 HDR / EXR 全景图，后台预计算环境光…".into());
                 return Task::perform(
@@ -536,12 +571,24 @@ impl QuickAgentApp {
                         .map_err(|e| e.to_string())
                         .and_then(|v| v.map_err(|e| format!("{e:#}")))
                     },
-                    move |r| Message::Studio3D(Studio3DMessage::EnvironmentLoaded(request, r)),
+                    move |result| {
+                        Message::Studio3D(Studio3DMessage::EnvironmentLoaded {
+                            request,
+                            doc_gen,
+                            result,
+                        })
+                    },
                 );
             }
-            Studio3DMessage::EnvironmentLoaded(request, result) => {
+            Studio3DMessage::EnvironmentLoaded {
+                request,
+                doc_gen,
+                result,
+            } => {
                 let state = &mut self.state.studio3d;
-                if request != state.env_request { return Task::none(); }
+                if request != state.env_request || doc_gen != state.document_generation {
+                    return Task::none();
+                }
                 state.notice = None;
                 match result {
                     Ok(Some(env)) => {
@@ -567,6 +614,11 @@ impl QuickAgentApp {
                 state.notice = Some("已恢复默认环境光".into());
             }
             Studio3DMessage::PickImageTexture => {
+                let state = &mut self.state.studio3d;
+                state.image_texture_request = state.image_texture_request.wrapping_add(1);
+                let request = state.image_texture_request;
+                let doc_gen = state.document_generation;
+                let target_node_id = state.scene.selected_id;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(|| {
@@ -581,11 +633,30 @@ impl QuickAgentApp {
                         .ok()
                         .flatten()
                     },
-                    |opt| Message::Studio3D(Studio3DMessage::ImageTexturePicked(opt)),
+                    move |path| {
+                        Message::Studio3D(Studio3DMessage::ImageTexturePicked {
+                            request,
+                            doc_gen,
+                            target_node_id,
+                            path,
+                        })
+                    },
                 );
             }
-            Studio3DMessage::ImageTexturePicked(opt) => {
-                if let Some(raw_path) = opt {
+            Studio3DMessage::ImageTexturePicked {
+                request,
+                doc_gen,
+                target_node_id,
+                path,
+            } => {
+                let st = &self.state.studio3d;
+                if request != st.image_texture_request
+                    || doc_gen != st.document_generation
+                    || target_node_id != st.scene.selected_id
+                {
+                    return Task::none();
+                }
+                if let Some(raw_path) = path {
                     let clean = strip_verbatim_prefix(raw_path.trim());
                     return self.update_studio3d(Studio3DMessage::Edit(Edit::SetImageTexture {
                         path: clean,
@@ -594,6 +665,10 @@ impl QuickAgentApp {
                 return Task::none();
             }
             Studio3DMessage::ImportAssetPick => {
+                let state = &mut self.state.studio3d;
+                state.import_asset_request = state.import_asset_request.wrapping_add(1);
+                let request = state.import_asset_request;
+                let doc_gen = state.document_generation;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(|| {
@@ -608,10 +683,25 @@ impl QuickAgentApp {
                         .ok()
                         .flatten()
                     },
-                    |opt| Message::Studio3D(Studio3DMessage::ImportAssetPath(opt)),
+                    move |path| {
+                        Message::Studio3D(Studio3DMessage::ImportAssetPath {
+                            request,
+                            doc_gen,
+                            path,
+                        })
+                    },
                 );
             }
-            Studio3DMessage::ImportAssetPath(opt) => {
+            Studio3DMessage::ImportAssetPath {
+                request,
+                doc_gen,
+                path: opt,
+            } => {
+                if request != self.state.studio3d.import_asset_request
+                    || doc_gen != self.state.studio3d.document_generation
+                {
+                    return Task::none();
+                }
                 if let Some(raw_path) = opt {
                     let clean = strip_verbatim_prefix(raw_path.trim());
                     let path = Path::new(&clean);
@@ -621,24 +711,31 @@ impl QuickAgentApp {
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     let imported = if ext == "glb" {
-                        import_glb_scene_assets(path)
+                        // Import into a draft first so a failing GLB NEVER calls `push_undo()`
+                        // and NEVER wipes the existing redo stack.
+                        let mut draft = self.state.studio3d.scene.clone();
+                        let fps = draft.timeline.fps as f32;
+                        match qa_3d_core::import_glb_into_scene(path, &mut draft, fps) {
+                            Ok(report) => {
+                                self.state.studio3d.push_undo();
+                                self.state.studio3d.scene = draft;
+                                self.state.studio3d.scene.bump_revision();
+                                Ok((
+                                    report.imported_ids,
+                                    report.textures_loaded,
+                                    report.animation_keyframes,
+                                    report.bounds,
+                                ))
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else if ext == "obj" {
-                        import_obj_meshes(path).map(|m| (m, Vec::new()))
-                    } else {
-                        Err(anyhow::anyhow!("暂仅支持 .glb 与 .obj 格式（收到 .{ext}）"))
-                    };
-                    match imported {
-                        Ok((items, textures)) => {
+                        import_obj_meshes(path).map(|items| {
                             self.state.studio3d.push_undo();
-                            let tex_base = self.state.studio3d.scene.textures.len();
-                            let tex_count = textures.len();
-                            self.state.studio3d.scene.textures.extend(textures);
-                            let count = items.len();
-                            let mut last_id = None;
-                            let mut imported_bounds = qa_3d_core::Aabb3::empty();
-                            for (name, mesh, mut mat) in items {
-                                mat.relocate_textures(tex_base, tex_count);
-                                imported_bounds.merge(&mesh.aabb);
+                            let mut ids = Vec::with_capacity(items.len());
+                            let mut bounds = qa_3d_core::Aabb3::empty();
+                            for (name, mesh, mat) in items {
+                                bounds.merge(&mesh.aabb);
                                 let id = self.state.studio3d.scene.add_node(
                                     name,
                                     "导入资产",
@@ -646,15 +743,28 @@ impl QuickAgentApp {
                                     mat,
                                     mesh,
                                 );
-                                last_id = Some(id);
+                                ids.push(id);
                             }
-                            self.state.studio3d.scene.select_one(last_id);
+                            (ids, 0, 0, bounds)
+                        })
+                    } else {
+                        Err(anyhow::anyhow!("暂仅支持 .glb 与 .obj 格式（收到 .{ext}）"))
+                    };
+                    match imported {
+                        Ok((ids, tex_count, anim_kfs, imported_bounds)) => {
+                            let count = ids.len();
+                            if anim_kfs > 0 {
+                                self.state.studio3d.timeline_expanded = true;
+                            }
+                            self.state.studio3d.scene.select_one(ids.last().copied());
                             if imported_bounds.is_valid() {
                                 let aspect = self.state.studio3d.viewport_aspect;
                                 self.state.studio3d.navigation_camera().frame_bounds(imported_bounds, aspect);
                             }
                             self.state.studio3d.current_file_path = Some(clean.replace('\\', "/"));
-                            let msg = if tex_count > 0 {
+                            let msg = if anim_kfs > 0 {
+                                format!("成功导入 {count} 个 3D 网格（{tex_count} 张贴图，{anim_kfs} 个动画关键帧）")
+                            } else if tex_count > 0 {
                                 format!("成功导入 {count} 个 3D 网格（含 {tex_count} 张 PBR 纹理）")
                             } else {
                                 format!("成功导入 {count} 个 3D 网格资产")
@@ -785,7 +895,7 @@ impl QuickAgentApp {
                 if self.state.studio3d.offline_rendering {
                     return Task::none();
                 }
-                let scene = self.state.studio3d.render_scene();
+                let export_input = self.state.studio3d.export_render_input();
                 let dir = self.state.effective_download_dir();
                 let opts = qa_3d_core::PathTraceOptions {
                     width: self.state.studio3d.export_width.clamp(64, 3840),
@@ -813,17 +923,22 @@ impl QuickAgentApp {
                     async move {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
-                            let evaluated = scene.export_geometry()?;
+                            let evaluated = export_input.evaluate()?;
                             let exec = qa_3d_renderer::render_scene_pathtraced_gpu_or_cpu(
                                 &evaluated,
                                 opts,
                                 Some(cancel.as_ref()),
                             )?;
                             let rendered = exec.output;
-                            let png_out = dir.join(format!("{stem}-pathtrace.png"));
+                            let png_out = unique_export_path(
+                                &dir,
+                                &format!("{stem}-pathtrace"),
+                                "png",
+                                write_exr.then_some("exr"),
+                            );
                             rendered.write_png(&png_out)?;
                             if write_exr {
-                                let exr_out = dir.join(format!("{stem}-pathtrace.exr"));
+                                let exr_out = png_out.with_extension("exr");
                                 rendered.write_exr(&exr_out)?;
                             }
                             Ok((
@@ -899,7 +1014,7 @@ impl QuickAgentApp {
                 if self.state.studio3d.exporting_png {
                     return Task::none();
                 }
-                let scene = self.state.studio3d.render_scene();
+                let export_input = self.state.studio3d.export_render_input();
                 let dir = self.state.effective_download_dir();
                 let opts = ExportRenderOptions {
                     width: self.state.studio3d.export_width,
@@ -907,10 +1022,10 @@ impl QuickAgentApp {
                     samples: self.state.studio3d.export_samples,
                     background: self.state.studio3d.export_background,
                 };
-                let png_name = if self.state.studio3d.project.path.is_some() {
-                    format!("{}-render.png", self.studio3d_export_stem("quickagent-3d"))
+                let png_stem = if self.state.studio3d.project.path.is_some() {
+                    format!("{}-render", self.studio3d_export_stem("quickagent-3d"))
                 } else {
-                    "quickagent-3d-render.png".to_owned()
+                    "quickagent-3d-render".to_owned()
                 };
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.state.studio3d.export_cancel = Some(cancel.clone());
@@ -924,8 +1039,8 @@ impl QuickAgentApp {
                     async move {
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                             std::fs::create_dir_all(&dir)?;
-                            let scene = scene.export_geometry()?;
-                            let out = dir.join(png_name);
+                            let scene = export_input.evaluate()?;
+                            let out = unique_export_path(&dir, &png_stem, "png", None);
                             let report = Offscreen3DRenderer::new()?
                                 .render_export(&scene, opts, Some(cancel.as_ref()))?;
                             image::save_buffer_with_format(
@@ -999,6 +1114,11 @@ impl QuickAgentApp {
                 let Some(client) = self.state.client.clone() else {
                     return Task::none();
                 };
+                let st = &mut self.state.studio3d;
+                st.kernel_sync_request = st.kernel_sync_request.wrapping_add(1);
+                let request_id = st.kernel_sync_request;
+                let expected_doc_gen = st.document_generation;
+                let expected_edit_revision = st.edit_revision;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -1007,35 +1127,59 @@ impl QuickAgentApp {
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
                     },
-                    |r| Message::Studio3D(Studio3DMessage::KernelSceneLoaded(r)),
+                    move |result| {
+                        Message::Studio3D(Studio3DMessage::KernelSceneLoaded {
+                            request_id,
+                            expected_doc_gen,
+                            expected_edit_revision,
+                            result,
+                        })
+                    },
                 );
             }
-            Studio3DMessage::KernelSceneLoaded(res) => match res {
-                Ok(val) => match serde_json::from_value::<qa_3d_core::Scene3D>(val["scene"].clone())
+            Studio3DMessage::KernelSceneLoaded {
+                request_id,
+                expected_doc_gen,
+                expected_edit_revision,
+                result,
+            } => {
+                let st = &mut self.state.studio3d;
+                // P0-02: Discard stale/superseded kernel snapshots so a slow poll never overwrites
+                // newer local edits, an active drag, or a newly switched document.
+                if request_id != st.kernel_sync_request
+                    || expected_doc_gen != st.document_generation
+                    || expected_edit_revision != st.edit_revision
+                    || st.dragging()
                 {
-                    Ok(mut scene) => {
-                        scene.environment = self.state.studio3d.scene.environment.clone();
-                        self.state.studio3d.scene = scene;
-                        if let Some(preset) = val["active_preset"].as_str() {
-                            self.state.studio3d.active_preset = preset.to_owned();
-                        }
-                        if let Some(fp) = val["current_file_path"].as_str() {
-                            self.state.studio3d.current_file_path = Some(fp.to_owned());
-                        }
-                        if let Some(notice) = val["notice"].as_str() {
-                            self.state.studio3d.notice = Some(notice.to_owned());
-                        }
-                        self.state.studio3d.error = None;
-                    }
-                    Err(err) => {
-                        self.state.studio3d.error =
-                            Some(format!("同步建模工厂场景失败：{err}"));
-                    }
-                },
-                Err(err) => {
-                    self.state.studio3d.error = Some(format!("拉取建模工厂场景失败：{err}"));
+                    return Task::none();
                 }
-            },
+                match result {
+                    Ok(val) => match serde_json::from_value::<qa_3d_core::Scene3D>(val["scene"].clone())
+                    {
+                        Ok(mut scene) => {
+                            scene.environment = st.scene.environment.clone();
+                            st.scene = scene;
+                            st.edit_revision += 1;
+                            if let Some(preset) = val["active_preset"].as_str() {
+                                st.active_preset = preset.to_owned();
+                            }
+                            if let Some(fp) = val["current_file_path"].as_str() {
+                                st.current_file_path = Some(fp.to_owned());
+                            }
+                            if let Some(notice) = val["notice"].as_str() {
+                                st.notice = Some(notice.to_owned());
+                            }
+                            st.error = None;
+                        }
+                        Err(err) => {
+                            st.error = Some(format!("同步建模工厂场景失败：{err}"));
+                        }
+                    },
+                    Err(err) => {
+                        st.error = Some(format!("拉取建模工厂场景失败：{err}"));
+                    }
+                }
+            }
             other => {
                 if let Some(p1_task) = self.handle_p1_studio3d(other) {
                     return p1_task;
@@ -1141,7 +1285,15 @@ mod tests {
             "notice": "建模工厂已添加 1 个 3D 部件",
             "scene": custom,
         });
-        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded(Ok(payload))));
+        let req = app.state.studio3d.kernel_sync_request;
+        let doc_gen = app.state.studio3d.document_generation;
+        let edit_rev = app.state.studio3d.edit_revision;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded {
+            request_id: req,
+            expected_doc_gen: doc_gen,
+            expected_edit_revision: edit_rev,
+            result: Ok(payload),
+        }));
         assert_eq!(app.state.studio3d.scene.title, "办公桌重建");
         assert_eq!(app.state.studio3d.scene.nodes.len(), 1);
         assert_eq!(app.state.studio3d.active_preset, "custom");
@@ -1329,5 +1481,238 @@ mod tests {
         );
         let _ = app.update(Message::Studio3D(Studio3DMessage::CancelExportBake));
         assert!(app.state.studio3d.pending_export_bake.is_none());
+    }
+
+    #[test]
+    fn desktop_export_prep_matches_sequence_without_double_skinning_and_propagates_mismatch() {
+        let mut st = crate::state::Studio3DState::default();
+        st.scene = qa_3d_core::Scene3D::new("desktop_skin_export_parity");
+        let cyl_id = st.scene.add_primitive(qa_3d_core::PrimitiveKind::Cylinder);
+        st.scene.nodes[0].mesh.ensure_tangents();
+        st.scene.nodes[0].mesh.uv1 = st.scene.nodes[0]
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| [v.uv[0] * 0.5, v.uv[1] * 0.5])
+            .collect();
+        let rest_vertices = st.scene.nodes[0].mesh.vertices.clone();
+        let bones = vec![
+            qa_3d_core::Bone {
+                name: "base".into(),
+                parent: None,
+                rest_head: [0.0, -0.5, 0.0],
+                rest_tail: [0.0, 0.0, 0.0],
+                pose_rotation_deg: [0.0, 0.0, 0.0],
+                pose_translation: [0.0, 0.0, 0.0],
+            },
+            qa_3d_core::Bone {
+                name: "tip".into(),
+                parent: Some(0),
+                rest_head: [0.0, 0.0, 0.0],
+                rest_tail: [0.0, 0.5, 0.0],
+                pose_rotation_deg: [0.0, 0.0, 45.0],
+                pose_translation: [0.0, 0.0, 0.0],
+            },
+        ];
+        let skel = qa_3d_core::Skeleton::bind_auto(&st.scene.nodes[0].mesh, bones).unwrap();
+        let once_skinned = skel.try_evaluate_mesh(&st.scene.nodes[0].mesh).unwrap();
+        let twice_skinned = skel.try_evaluate_mesh(&once_skinned).unwrap();
+        st.scene.nodes[0].skeleton = Some(skel);
+
+        // Dynamic physics block + overlays enabled
+        let dyn_id = st.scene.add_primitive(qa_3d_core::PrimitiveKind::Cube);
+        st.scene.nodes[1].transform.position = [2.0, 2.5, 0.0];
+        st.scene.nodes[1].rigid_body = Some(qa_3d_core::RigidBody {
+            kind: qa_3d_core::RigidBodyKind::Dynamic,
+            ..Default::default()
+        });
+        st.scene.timeline.current_frame = 18;
+        let phys_snap = qa_3d_core::simulate_rigid_bodies(&st.scene, 18, st.scene.timeline.fps);
+        let expected_dyn_y = phys_snap.poses[&dyn_id].position[1];
+        assert!(expected_dyn_y < 1.5);
+        st.physics_preview = Some(phys_snap.clone());
+        st.scene.show_gizmo = true;
+        st.scene.show_grid = true;
+        st.scene.select_one(Some(cyl_id));
+
+        // Actual desktop export prep path used by RenderOffline, ExportPng, OfflineJob, and GLB/OBJ export
+        let desktop_eval = st.export_render_input().evaluate().unwrap();
+        // Sequence export path on the exact same frame & physics snapshot
+        let seq_eval = st
+            .scene
+            .evaluate_frame_for_export(18, Some(&phys_snap))
+            .unwrap();
+
+        // 1. Vertices, tangents, uv1 match sequence export bit-for-bit and were skinned EXACTLY ONCE (never twice!)
+        assert_eq!(desktop_eval.nodes[0].mesh.vertices, seq_eval.nodes[0].mesh.vertices);
+        assert_eq!(desktop_eval.nodes[0].mesh.vertices, once_skinned.vertices);
+        assert_ne!(desktop_eval.nodes[0].mesh.vertices, rest_vertices);
+        assert_ne!(desktop_eval.nodes[0].mesh.vertices, twice_skinned.vertices, "single-frame export must never double-skin");
+        assert_eq!(desktop_eval.nodes[0].mesh.tangents, once_skinned.tangents);
+        assert_eq!(desktop_eval.nodes[0].mesh.uv1, once_skinned.uv1);
+        assert!(desktop_eval.nodes[0].skeleton.is_none());
+
+        // 2. Physics override preserved and interactive overlays stripped
+        assert!((desktop_eval.nodes[1].transform.position[1] - expected_dyn_y).abs() < 1e-4);
+        assert!(!desktop_eval.show_gizmo && !desktop_eval.show_grid && desktop_eval.selected_id.is_none());
+
+        // 3. Vertex count mismatch propagates an explicit error through desktop export prep
+        st.scene.nodes[0].mesh.vertices.pop();
+        let err = st.export_render_input().evaluate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("顶点数不匹配"),
+            "desktop export prep must propagate skinning mismatch error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn kernel_scene_loaded_rejects_stale_revision_doc_generation_and_superseded_request() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+
+        let req0 = app.state.studio3d.kernel_sync_request;
+        let gen0 = app.state.studio3d.document_generation;
+        let rev0 = app.state.studio3d.edit_revision;
+
+        // Local user edit advances edit_revision
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
+            kind: PrimitiveKind::Sphere,
+            position: Some([1.0, 2.0, 0.0]),
+        })));
+        assert_eq!(app.state.studio3d.scene.nodes.len(), 2);
+
+        let mut stale_scene = qa_3d_core::Scene3D::new("stale_kernel_overwrite");
+        stale_scene.add_primitive(PrimitiveKind::Cube);
+        let stale_payload = serde_json::json!({
+            "active_preset": "stale",
+            "scene": stale_scene,
+        });
+
+        // 1. Stale edit_revision MUST be discarded (cannot overwrite newer local edit)
+        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded {
+            request_id: req0,
+            expected_doc_gen: gen0,
+            expected_edit_revision: rev0,
+            result: Ok(stale_payload.clone()),
+        }));
+        assert_eq!(app.state.studio3d.scene.nodes.len(), 2);
+        assert_ne!(app.state.studio3d.scene.title, "stale_kernel_overwrite");
+
+        // 2. Superseded request_id MUST be discarded
+        let rev1 = app.state.studio3d.edit_revision;
+        app.state.studio3d.kernel_sync_request = req0 + 2;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded {
+            request_id: req0 + 1,
+            expected_doc_gen: gen0,
+            expected_edit_revision: rev1,
+            result: Ok(stale_payload.clone()),
+        }));
+        assert_ne!(app.state.studio3d.scene.title, "stale_kernel_overwrite");
+
+        // 3. Stale document_generation (after preset switch) MUST be discarded
+        let req2 = app.state.studio3d.kernel_sync_request;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+        let rev_new = app.state.studio3d.edit_revision;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::KernelSceneLoaded {
+            request_id: req2,
+            expected_doc_gen: gen0,
+            expected_edit_revision: rev_new,
+            result: Ok(stale_payload),
+        }));
+        assert_ne!(app.state.studio3d.scene.title, "stale_kernel_overwrite");
+    }
+
+    #[test]
+    fn async_pickers_env_asset_browser_reject_stale_ownership_and_failed_glb_keeps_redo() {
+        let mut app = QuickAgentApp::boot_headless(iced::Size::new(1420.0, 880.0), 1.0);
+        app.state.graphics.backend = "tiny-skia".into();
+        let _ = app.update(Message::Studio3D(Studio3DMessage::LoadPreset("default_cube".into())));
+
+        // Create an undo + redo history entry so we can verify failed GLB import preserves redo!
+        let _ = app.update(Message::Studio3D(Studio3DMessage::Edit(Edit::Add {
+            kind: PrimitiveKind::Sphere,
+            position: Some([2.0, 0.0, 0.0]),
+        })));
+        assert!(app.state.studio3d.undo());
+        assert_eq!(app.state.studio3d.redo_stack.len(), 1);
+        let undo_len_before = app.state.studio3d.undo_stack.len();
+        let nodes_before = app.state.studio3d.scene.nodes.len();
+
+        // 1. Failed GLB import (nonexistent file) MUST NOT call push_undo() or wipe redo_stack!
+        let req = app.state.studio3d.import_asset_request;
+        let doc_gen = app.state.studio3d.document_generation;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ImportAssetPath {
+            request: req,
+            doc_gen,
+            path: Some("nonexistent_corrupt_model_p0_11.glb".into()),
+        }));
+        assert_eq!(
+            app.state.studio3d.redo_stack.len(),
+            1,
+            "failed GLB import must preserve existing redo_stack"
+        );
+        assert_eq!(app.state.studio3d.undo_stack.len(), undo_len_before);
+        assert_eq!(app.state.studio3d.scene.nodes.len(), nodes_before);
+        assert!(app.state.studio3d.error.is_some());
+
+        // 2. Stale ImageTexturePicked (wrong target_node_id or stale doc_gen) MUST be ignored
+        app.state.studio3d.error = None;
+        let tex_req = app.state.studio3d.image_texture_request;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ImageTexturePicked {
+            request: tex_req,
+            doc_gen,
+            target_node_id: Some(999_999), // selection changed!
+            path: Some("stale_texture.png".into()),
+        }));
+        assert!(app.state.studio3d.error.is_none(), "stale image picker must be silently ignored");
+
+        // 3. Stale ImportAssetPath (old doc_gen) MUST be ignored
+        let _ = app.update(Message::Studio3D(Studio3DMessage::ImportAssetPath {
+            request: req,
+            doc_gen: doc_gen.wrapping_sub(1),
+            path: Some("stale_model.glb".into()),
+        }));
+        assert!(app.state.studio3d.error.is_none(), "stale model import must be silently ignored");
+
+        // 4. Stale EnvironmentLoaded (old doc_gen) MUST be ignored
+        let env_req = app.state.studio3d.env_request;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::EnvironmentLoaded {
+            request: env_req,
+            doc_gen: doc_gen.wrapping_sub(1),
+            result: Err("stale env error".into()),
+        }));
+        assert!(app.state.studio3d.error.is_none(), "stale environment result must be ignored");
+
+        // 5. Stale AssetBrowserLoaded (wrong dir or old request) MUST be ignored
+        let ab_req = app.state.studio3d.asset_browser_request;
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetBrowserLoaded {
+            request: ab_req,
+            expected_dir: std::path::PathBuf::from("C:/wrong_workspace/.studio3d-assets"),
+            result: Err("stale asset refresh error".into()),
+        }));
+        assert!(app.state.studio3d.error.is_none(), "cross-workspace asset refresh must be ignored");
+        let _ = app.update(Message::Studio3D(Studio3DMessage::AssetBrowserLoaded {
+            request: ab_req.wrapping_sub(1),
+            expected_dir: app.studio3d_asset_library_dir(),
+            result: Err("superseded asset refresh error".into()),
+        }));
+        assert!(app.state.studio3d.error.is_none(), "superseded asset refresh must be ignored");
+    }
+
+    #[test]
+    fn p0_12_unique_export_path_avoids_overwriting_primary_and_companion_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fresh dir returns base name
+        let p1 = unique_export_path(dir.path(), "chair", "obj", Some("mtl"));
+        assert_eq!(p1, dir.path().join("chair.obj"));
+        // Even if only companion .mtl exists, skip chair.obj -> chair-2.obj
+        std::fs::write(dir.path().join("chair.mtl"), "m").unwrap();
+        let p2 = unique_export_path(dir.path(), "chair", "obj", Some("mtl"));
+        assert_eq!(p2, dir.path().join("chair-2.obj"));
+        // If chair-2.obj exists, advance to chair-3.obj
+        std::fs::write(&p2, "o").unwrap();
+        let p3 = unique_export_path(dir.path(), "chair", "obj", Some("mtl"));
+        assert_eq!(p3, dir.path().join("chair-3.obj"));
     }
 }

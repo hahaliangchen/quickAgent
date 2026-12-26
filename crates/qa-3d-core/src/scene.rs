@@ -220,6 +220,19 @@ pub struct PbrMaterial {
     pub clearcoat: f32,
     /// Clearcoat layer surface roughness (0.02..=1.0).
     pub clearcoat_roughness: f32,
+    /// Render both triangle faces (`true` by default for procedural/legacy scenes; glTF `doubleSided: false` enables back-face culling).
+    #[serde(default = "default_true")]
+    pub double_sided: bool,
+    /// UV channel index (`0` = `TEXCOORD_0`, `1` = `TEXCOORD_1` / `mesh.uv1`) used to sample `occlusion_tex`.
+    #[serde(default)]
+    pub occlusion_uv_set: u8,
+    /// Explicit alpha blending flag (glTF `alphaMode: "BLEND"`, including texture-alpha glass where `base_color[3] == 1.0`).
+    #[serde(default)]
+    pub alpha_blend: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PbrMaterial {
@@ -249,11 +262,20 @@ impl Default for PbrMaterial {
             alpha_cutoff: 0.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.08,
+            double_sided: true,
+            occlusion_uv_set: 0,
+            alpha_blend: false,
         }
     }
 }
 
 impl PbrMaterial {
+    /// Whether this material requires the alpha-blended transparent render pass.
+    pub fn is_transparent(&self) -> bool {
+        self.alpha_cutoff <= 0.0
+            && (self.alpha_blend || self.transmission > 0.01 || self.base_color[3] < 0.995)
+    }
+
     pub fn set_texture_slot(&mut self, channel: TextureChannel, slot: Option<u32>) {
         match channel {
             TextureChannel::BaseColor => self.base_color_tex = slot,
@@ -276,6 +298,19 @@ impl PbrMaterial {
             *slot = slot
                 .filter(|&i| (i as usize) < count)
                 .and_then(|i| u32::try_from(base.checked_add(i as usize)?).ok());
+        }
+    }
+
+    /// Remap asset-local texture indices using an explicit destination slot lookup table.
+    pub fn remap_textures(&mut self, remap: &[u32]) {
+        for slot in [
+            &mut self.base_color_tex,
+            &mut self.normal_tex,
+            &mut self.metallic_roughness_tex,
+            &mut self.occlusion_tex,
+            &mut self.emissive_tex,
+        ] {
+            *slot = slot.and_then(|i| remap.get(i as usize).copied());
         }
     }
 
@@ -477,12 +512,14 @@ impl Camera3D {
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
         let aspect = aspect.max(0.1);
+        let near = (self.distance * 0.002).clamp(0.02, 2.0);
+        let far = (self.distance * 15.0).max(120.0);
         if self.orthographic {
             let half_h = self.target_half_height();
             let half_w = half_h * aspect;
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.05, 80.0)
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
         } else {
-            Mat4::perspective_rh(self.fov_y_deg.to_radians(), aspect, 0.05, 80.0)
+            Mat4::perspective_rh(self.fov_y_deg.to_radians(), aspect, near, far)
         }
     }
 
@@ -567,12 +604,12 @@ impl Camera3D {
             half_angle.atan().sin()
         };
         self.target = bounds.center().to_array();
-        self.distance = (radius / fit).clamp(0.15, 100.0);
+        self.distance = (radius / fit).clamp(0.15, 2500.0);
     }
 
     pub fn zoom(&mut self, wheel_delta: f32) {
         let factor = (1.0 - wheel_delta * 0.11).clamp(0.75, 1.32);
-        self.distance = (self.distance * factor).clamp(0.15, 100.0);
+        self.distance = (self.distance * factor).clamp(0.15, 2500.0);
     }
 
     /// Build a world-space picking ray from normalized screen coords `nx, ny` in `0.0..=1.0`
@@ -1011,6 +1048,25 @@ impl Scene3D {
         Ok(id)
     }
 
+    /// Append imported or asset-library textures into `self.textures`, reusing existing
+    /// identical `(width, height, rgba)` slots so repeated imports/instances never duplicate RAM.
+    /// Returns a mapping from incoming texture index to destination `self.textures` slot index.
+    pub fn append_dedup_textures(&mut self, incoming: Vec<TextureImage>) -> Vec<u32> {
+        let mut remap = Vec::with_capacity(incoming.len());
+        for tex in incoming {
+            if let Some(existing) = self.textures.iter().position(|t| {
+                t.width == tex.width && t.height == tex.height && t.rgba == tex.rgba
+            }) {
+                remap.push(existing as u32);
+            } else {
+                let slot = self.textures.len() as u32;
+                self.textures.push(tex);
+                remap.push(slot);
+            }
+        }
+        remap
+    }
+
     /// Decode a local PNG/JPEG/WebP image into `self.textures` (clamped to 2048px max dim,
     /// deduplicated against identical existing textures) and return its texture slot index.
     pub fn load_image_texture_from_path(&mut self, path: &std::path::Path) -> anyhow::Result<u32> {
@@ -1115,21 +1171,37 @@ impl Scene3D {
     /// Pick the nearest visible mesh surface under normalized viewport `(nx, ny)` and return
     /// `(node_id, [u, v])` in the material's transformed texture UV space (matching `shaders.wgsl::xform_uv`).
     pub fn pick_surface_uv(&self, nx: f32, ny: f32, aspect: f32) -> Option<(u64, [f32; 2])> {
+        self.pick_surface_uv_island(nx, ny, aspect)
+            .map(|(id, uv, _)| (id, uv))
+    }
+
+    /// Pick the nearest visible mesh surface returning `(node_id, transformed_uv, uv_island_id)`.
+    /// The UV island ID is derived topologically from connected `(pos, uv)` mesh edges so 3D brush
+    /// strokes never bleed across distinct UV islands or break during fast same-island drags.
+    pub fn pick_surface_uv_island(&self, nx: f32, ny: f32, aspect: f32) -> Option<(u64, [f32; 2], u32)> {
         let ray = self.camera.screen_ray(nx, ny, aspect);
-        let mut best: Option<(f32, u64, [f32; 2])> = None;
+        let mut best: Option<(f32, u64, [f32; 2], usize)> = None;
         for node in self.visible_meshes() {
             if !node.selectable {
                 continue;
             }
             let model = node.transform.matrix();
-            if let Some((t, uv)) = node.mesh.intersect_ray_world_uv(&ray, model) {
-                if best.is_none_or(|(bt, _, _)| t < bt) {
+            if let Some((t, uv, tri_idx)) = node.mesh.intersect_ray_world_hit(&ray, model) {
+                if best.is_none_or(|(bt, _, _, _)| t < bt) {
                     let mapped = node.material.transform_uv(uv);
-                    best = Some((t, node.id, mapped));
+                    best = Some((t, node.id, mapped, tri_idx));
                 }
             }
         }
-        best.map(|(_, id, uv)| (id, uv))
+        let (_, id, uv, tri_idx) = best?;
+        let island_id = self
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.mesh.compute_uv_islands())
+            .and_then(|islands| islands.get(tri_idx).copied())
+            .unwrap_or(0);
+        Some((id, uv, island_id))
     }
 
     pub fn total_stats(&self) -> (usize, usize, usize) {
@@ -1323,5 +1395,43 @@ mod navigation_tests {
                 assert!(clip.x.abs() < 1.0 && clip.y.abs() < 1.0);
             }
         }
+    }
+
+    #[test]
+    fn append_dedup_textures_reuses_identical_slots_and_remaps_materials() {
+        let mut scene = Scene3D::new("dedup");
+        let tex_a = TextureImage {
+            width: 2,
+            height: 1,
+            rgba: vec![10, 20, 30, 255, 40, 50, 60, 255],
+        };
+        let tex_b = TextureImage {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 255, 255],
+        };
+        let r1 = scene.append_dedup_textures(vec![tex_a.clone(), tex_b.clone()]);
+        assert_eq!(r1, vec![0, 1]);
+        assert_eq!(scene.textures.len(), 2);
+
+        let tex_c = TextureImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 255, 0, 255],
+        };
+        let r2 = scene.append_dedup_textures(vec![tex_b.clone(), tex_c.clone(), tex_a.clone()]);
+        assert_eq!(r2, vec![1, 2, 0]);
+        assert_eq!(scene.textures.len(), 3);
+
+        let mut mat = PbrMaterial {
+            base_color_tex: Some(2),
+            normal_tex: Some(0),
+            occlusion_tex: Some(1),
+            ..Default::default()
+        };
+        mat.remap_textures(&r2);
+        assert_eq!(mat.base_color_tex, Some(0));
+        assert_eq!(mat.normal_tex, Some(1));
+        assert_eq!(mat.occlusion_tex, Some(2));
     }
 }

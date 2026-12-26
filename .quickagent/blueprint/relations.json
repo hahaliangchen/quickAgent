@@ -907,34 +907,6 @@
       "target_port": ""
     },
     {
-      "id": "rel-d82542cf",
-      "invariant": null,
-      "label": "元素编辑命令经 Edit::apply_to_draft 分发：模式/选区命令调 set_mesh_mode 与 elements_mut，变形命令调 deform，六条拓扑重塑命令调 reshape，模式校验与几何修改都落在拓扑引擎",
-      "provenance": [
-        {
-          "note": "archivist update",
-          "seq": 11009,
-          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
-          "turn": 10,
-          "updated_at": "2026-12-24T13:43:18.623701900+00:00"
-        },
-        {
-          "note": "archivist update",
-          "seq": 12018,
-          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
-          "turn": 11,
-          "updated_at": "2026-12-24T13:58:22.523589900+00:00"
-        }
-      ],
-      "relation": "relates_to",
-      "severity": "info",
-      "source": null,
-      "source_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
-      "source_port": "",
-      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
-      "target_port": ""
-    },
-    {
       "id": "rel-ef39e2ab",
       "invariant": null,
       "label": "AI 工具面的编辑与测量入口走桌面同一份 Scene3D 与 Studio3DState::edit 事务，离线渲染、序列渲染、资产库、物理模拟与工程保存打开挂在同一插件包",
@@ -995,76 +967,6 @@
       "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
       "source_port": "",
       "target_entity": "js:decision.qa_3d_studio.positioning.AiBlenderPositioning",
-      "target_port": ""
-    },
-    {
-      "id": "rel-a4741807",
-      "invariant": null,
-      "label": "视口、桌面 PNG 导出、离线路径追踪与 AI 导出共用 render_scene() 的当前帧求值，桌面与 AI 两侧导出姿态一致",
-      "provenance": [
-        {
-          "note": "archivist update",
-          "seq": 816,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 1,
-          "updated_at": "2026-12-25T03:25:49.581789051+00:00"
-        },
-        {
-          "note": "archivist update",
-          "seq": 1653,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 2,
-          "updated_at": "2026-12-25T04:40:10.045473755+00:00"
-        },
-        {
-          "note": "archivist update",
-          "seq": 2628,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 3,
-          "updated_at": "2026-12-25T05:15:12.504089659+00:00"
-        }
-      ],
-      "relation": "relates_to",
-      "severity": "info",
-      "source": null,
-      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
-      "source_port": "",
-      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
-      "target_port": ""
-    },
-    {
-      "id": "rel-ca7901f5",
-      "invariant": null,
-      "label": "桌面与 AI 导出都要求确认烘焙结果，且都经 render_scene() 的当前帧场景求值",
-      "provenance": [
-        {
-          "note": "archivist update",
-          "seq": 816,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 1,
-          "updated_at": "2026-12-25T03:25:49.581791426+00:00"
-        },
-        {
-          "note": "archivist update",
-          "seq": 1653,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 2,
-          "updated_at": "2026-12-25T04:40:10.045481800+00:00"
-        },
-        {
-          "note": "archivist update",
-          "seq": 2628,
-          "task_id": "task_8effc9d130df29bd81a982adabb61646",
-          "turn": 3,
-          "updated_at": "2026-12-25T05:15:12.504100729+00:00"
-        }
-      ],
-      "relation": "relates_to",
-      "severity": "info",
-      "source": null,
-      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
-      "source_port": "",
-      "target_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
       "target_port": ""
     },
     {
@@ -1205,6 +1107,230 @@
       "source_entity": "js:decision.agent_ui.office_chat_scope.OfficeSideDockChatScope",
       "source_port": "",
       "target_entity": "js:code.desktop_iced.local_ui_state.LocalUiMetadataPersistence",
+      "target_port": ""
+    },
+    {
+      "id": "rel-05618d3e",
+      "invariant": null,
+      "label": "桌面时间轴播放与关键帧拖动取用的子帧姿态由该动画插值器计算，跨极点多轴旋转走最短弧而非逐轴欧拉插值",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 540,
+          "task_id": "task_bcc9fd426e324253515f204a01ee7a85",
+          "turn": 1,
+          "updated_at": "2026-12-25T15:17:04.824273200+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.animation.Studio3DAnimationInterpolation",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "target_port": ""
+    },
+    {
+      "id": "rel-225ef3fc",
+      "invariant": null,
+      "label": "桌面 GPU 视口在时间轴播放期间经 viewport_render_bundle 保留物理快照，并在播放头的整数帧变化时按共享刚体模拟重算",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 251,
+          "task_id": "task_2c0bfe6923c8392734ca45a801521931",
+          "turn": 1,
+          "updated_at": "2026-12-26T03:52:12.684186900+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.physics.Studio3DRigidBodySimulation",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.Studio3DViewportControls",
+      "target_port": ""
+    },
+    {
+      "id": "rel-9e9c600c",
+      "invariant": null,
+      "label": "AI 的模拟物理工具、桌面预览与动画序列渲染共用 qa-3d-core 的同一套固定子步刚体模拟与第 1 帧初态约定",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 251,
+          "task_id": "task_2c0bfe6923c8392734ca45a801521931",
+          "turn": 1,
+          "updated_at": "2026-12-26T03:52:12.684190200+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.physics.Studio3DRigidBodySimulation",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "target_port": ""
+    },
+    {
+      "id": "rel-49c18b48",
+      "invariant": null,
+      "label": "桌面单帧导出准备路径（RenderOffline/ExportPng/OfflineJob 与 export_scene_checked）经 Studio3DExportInput 复用 evaluate_frame_for_export 单次求值，与序列导出同一求值顺序且不重复蒙皮",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 781,
+          "task_id": "task_2c0bfe6923c8392734ca45a801521931",
+          "turn": 6,
+          "updated_at": "2026-12-26T04:50:38.574718600+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.export_pipeline.Studio3DExportEvaluation",
+      "target_port": ""
+    },
+    {
+      "id": "rel-a4741807",
+      "invariant": null,
+      "label": "桌面 PNG 导出、离线路径追踪与 GLB/OBJ 导出都从 Studio3DState::export_render_input() 捕获未求值 rest 场景，经 Studio3DExportInput::evaluate() 走 Scene3D::evaluate_frame_for_export 单次求值，与序列导出姿态一致；render_scene() 只服务视口预览",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581789051+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 1653,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 2,
+          "updated_at": "2026-12-25T04:40:10.045473755+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 2628,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 3,
+          "updated_at": "2026-12-25T05:15:12.504089659+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 781,
+          "task_id": "task_2c0bfe6923c8392734ca45a801521931",
+          "turn": 6,
+          "updated_at": "2026-12-26T04:50:55.403702+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:code.qa_iced_studio3d.editing.SharedEditTransactions",
+      "target_port": ""
+    },
+    {
+      "id": "rel-ca7901f5",
+      "invariant": null,
+      "label": "桌面与 AI 导出都要求确认烘焙结果，且都经 Studio3DExportInput::evaluate() 调用 Scene3D::evaluate_frame_for_export 做统一单次求值，不再先经 render_scene() 预求值",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 816,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 1,
+          "updated_at": "2026-12-25T03:25:49.581791426+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 1653,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 2,
+          "updated_at": "2026-12-25T04:40:10.045481800+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 2628,
+          "task_id": "task_8effc9d130df29bd81a982adabb61646",
+          "turn": 3,
+          "updated_at": "2026-12-25T05:15:12.504100729+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 781,
+          "task_id": "task_2c0bfe6923c8392734ca45a801521931",
+          "turn": 6,
+          "updated_at": "2026-12-26T04:50:55.403705400+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_iced_studio3d.gaps.Studio3DDesktopGaps",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "target_port": ""
+    },
+    {
+      "id": "rel-afed9d81",
+      "invariant": null,
+      "label": "整场几何体检经 studio3d 插件工具面暴露为 studio3d__lint_scene，在桌面端求值后的交互场景上执行，并在 tools.json 与 plugin.json 同步登记",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 476,
+          "task_id": "task_95823e27ef30fec0706d2a558333ceb8",
+          "turn": 2,
+          "updated_at": "2026-12-26T09:04:04.333490400+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.diagnostics.SceneGeometryLint",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_studio.plugin.Studio3DAiToolSurface",
+      "target_port": ""
+    },
+    {
+      "id": "rel-d82542cf",
+      "invariant": null,
+      "label": "元素编辑命令经 Edit::apply_to_draft 分发：模式/选区命令调 set_mesh_mode 与 elements_mut（SelectSemantic 经 elements_mut 调 Topology::select_semantic 与 select_semantic_ids），变形命令调 deform，六条拓扑重塑命令调 reshape，模式校验与几何修改都落在拓扑引擎",
+      "provenance": [
+        {
+          "note": "archivist update",
+          "seq": 11009,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 10,
+          "updated_at": "2026-12-24T13:43:18.623701900+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 12018,
+          "task_id": "task_555ac2d41b13705a7d085ac86bac3aee",
+          "turn": 11,
+          "updated_at": "2026-12-24T13:58:22.523589900+00:00"
+        },
+        {
+          "note": "archivist update",
+          "seq": 476,
+          "task_id": "task_95823e27ef30fec0706d2a558333ceb8",
+          "turn": 2,
+          "updated_at": "2026-12-26T09:04:04.333493400+00:00"
+        }
+      ],
+      "relation": "relates_to",
+      "severity": "info",
+      "source": null,
+      "source_entity": "js:code.qa_3d_scene.topology.HalfEdgeMeshEditing",
+      "source_port": "",
+      "target_entity": "js:code.qa_3d_scene.edit.SceneEditVocabulary",
       "target_port": ""
     }
   ]

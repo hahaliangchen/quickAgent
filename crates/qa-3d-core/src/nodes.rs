@@ -707,6 +707,55 @@ pub fn paint_texture_stroke_on_node(
     strength: f32,
     resolution: Option<u32>,
 ) -> Result<u32> {
+    paint_texture_stroke_inner(
+        scene,
+        target_id,
+        from_uv.map(|uv| (uv, None)),
+        (to_uv, None),
+        radius,
+        color,
+        strength,
+        resolution,
+    )
+}
+
+/// UV-island-aware stroke painting: interpolates continuously whenever `from_island == to_island`
+/// (even for fast long drags >= 0.35), and NEVER interpolates across distinct UV islands (even if < 0.05).
+pub fn paint_texture_stroke_with_island(
+    scene: &mut Scene3D,
+    target_id: u64,
+    from_hit: Option<([f32; 2], u32)>,
+    to_hit: ([f32; 2], u32),
+    radius: f32,
+    color: [f32; 4],
+    strength: f32,
+    resolution: Option<u32>,
+) -> Result<u32> {
+    paint_texture_stroke_inner(
+        scene,
+        target_id,
+        from_hit.map(|(uv, isl)| (uv, Some(isl))),
+        (to_hit.0, Some(to_hit.1)),
+        radius,
+        color,
+        strength,
+        resolution,
+    )
+}
+
+fn paint_texture_stroke_inner(
+    scene: &mut Scene3D,
+    target_id: u64,
+    from_hit: Option<([f32; 2], Option<u32>)>,
+    to_hit: ([f32; 2], Option<u32>),
+    radius: f32,
+    color: [f32; 4],
+    strength: f32,
+    resolution: Option<u32>,
+) -> Result<u32> {
+    let (to_uv, to_island) = to_hit;
+    let from_uv = from_hit.map(|(u, _)| u);
+    let from_island = from_hit.and_then(|(_, isl)| isl);
     ensure!(
         to_uv[0].is_finite()
             && to_uv[1].is_finite()
@@ -738,17 +787,31 @@ pub fn paint_texture_stroke_on_node(
         .context("目标对象不存在")?;
     ensure!(!scene.nodes[active_idx].is_group, "组合容器不能直接进行纹理绘制");
 
-    // Ensure the active node owns a dedicated writable texture slot (never mutate a texture shared by another node).
+    // Ensure the active node owns a dedicated writable texture slot: never mutate a
+    // texture shared by another node, another material channel on the same node, or
+    // a saved shared material definition.
+    let uses_slot = |mat: &crate::PbrMaterial, tid: u32, skip_base: bool| -> bool {
+        (!skip_base && mat.base_color_tex == Some(tid))
+            || mat.normal_tex == Some(tid)
+            || mat.metallic_roughness_tex == Some(tid)
+            || mat.occlusion_tex == Some(tid)
+            || mat.emissive_tex == Some(tid)
+    };
     let existing = scene.nodes[active_idx].material.base_color_tex;
-    let shared_by_other = existing.is_some_and(|tid| {
-        scene
+    let shared_elsewhere = existing.is_some_and(|tid| {
+        let used_by_nodes = scene
             .nodes
             .iter()
             .enumerate()
-            .any(|(i, n)| i != active_idx && n.material.base_color_tex == Some(tid))
+            .any(|(i, n)| uses_slot(&n.material, tid, i == active_idx));
+        let used_by_shared = scene
+            .shared_materials
+            .values()
+            .any(|m| uses_slot(m, tid, false));
+        used_by_nodes || used_by_shared
     });
     let tex_idx = match existing {
-        Some(tid) if !shared_by_other && (tid as usize) < scene.textures.len() => tid,
+        Some(tid) if !shared_elsewhere && (tid as usize) < scene.textures.len() => tid,
         Some(tid) if (tid as usize) < scene.textures.len() => {
             let cloned = scene.textures[tid as usize].clone();
             let next_id = scene.textures.len() as u32;
@@ -786,10 +849,15 @@ pub fn paint_texture_stroke_on_node(
         let du = to_uv[0] - prev[0];
         let dv = to_uv[1] - prev[1];
         let dist = du.hypot(dv);
-        // Only interpolate within the same UV chart; skip large jumps across UV seams/wraps.
-        if dist > 1e-4 && dist < 0.35 {
+        // Prefer exact topological UV island continuity when available; otherwise fall back to distance guard.
+        let continuous = match (from_island, to_island) {
+            (Some(a), Some(b)) => a == b && dist > 1e-4,
+            _ => dist > 1e-4 && dist < 0.35,
+        };
+        if continuous {
             let step = (radius * 0.35).max(0.004);
-            let count = ((dist / step).ceil() as usize).clamp(1, 64);
+            let max_steps = if from_island.is_some() && to_island.is_some() { 128 } else { 64 };
+            let count = ((dist / step).ceil() as usize).clamp(1, max_steps);
             for i in 1..=count {
                 let t = i as f32 / count as f32;
                 dabs.push([prev[0] + du * t, prev[1] + dv * t]);
@@ -826,14 +894,17 @@ pub fn paint_texture_stroke_on_node(
                 let falloff = (1.0 - d2.sqrt()).clamp(0.0, 1.0);
                 let a = (falloff * falloff * (3.0 - 2.0 * falloff) * alpha_mul).clamp(0.0, 1.0);
                 let off = ((y * w + x) * 4) as usize;
-                for c in 0..3 {
-                    let dst = tex.rgba[off + c] as f32 / 255.0;
-                    let src = color[c].clamp(0.0, 1.0);
-                    tex.rgba[off + c] = ((dst * (1.0 - a) + src * a) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+                let dst_a = tex.rgba[off + 3] as f32 / 255.0;
+                let out_a = (a + dst_a * (1.0 - a)).clamp(0.0, 1.0);
+                if out_a > 1e-6 {
+                    for c in 0..3 {
+                        let dst = tex.rgba[off + c] as f32 / 255.0;
+                        let src = color[c].clamp(0.0, 1.0);
+                        let blended = (src * a + dst * dst_a * (1.0 - a)) / out_a;
+                        tex.rgba[off + c] = (blended * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
-                tex.rgba[off + 3] = 255;
+                tex.rgba[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -893,20 +964,53 @@ impl Scene3D {
                 node.source_mesh = None;
                 let existing = node.modifiers.clone();
                 if let Err(first_err) = node.set_modifiers(existing.clone()) {
-                    // Only retry by disabling enabled legacy box-only Bevel modifiers (never deleting them).
-                    let has_enabled_bevel = existing
+                    // Pinpoint ONLY the specific enabled Bevel modifier(s) that fail evaluation;
+                    // healthy Bevel modifiers elsewhere in the stack MUST stay enabled!
+                    let bevel_indices: Vec<usize> = existing
                         .iter()
-                        .any(|m| m.enabled && matches!(m.modifier, Modifier::Bevel { .. }));
-                    if has_enabled_bevel {
+                        .enumerate()
+                        .filter_map(|(i, m)| {
+                            (m.enabled && matches!(m.modifier, Modifier::Bevel { .. })).then_some(i)
+                        })
+                        .collect();
+                    if bevel_indices.is_empty() {
+                        return Err(first_err);
+                    }
+                    // Fast path: check from downstream backward so a downstream failing Bevel
+                    // is disabled before touching an upstream healthy Bevel!
+                    let mut fixed = false;
+                    for &bi in bevel_indices.iter().rev() {
+                        let mut trial = existing.clone();
+                        trial[bi].enabled = false;
+                        if node.set_modifiers(trial).is_ok() {
+                            fixed = true;
+                            break;
+                        }
+                    }
+                    if !fixed {
+                        // Greedy forward-prefix pinpointing: disable only the Bevel(s) whose prefix fails.
                         let mut adjusted = existing;
-                        for m in &mut adjusted {
-                            if m.enabled && matches!(m.modifier, Modifier::Bevel { .. }) {
-                                m.enabled = false;
+                        let mut active_prefix: Vec<crate::StackItem> = Vec::with_capacity(adjusted.len());
+                        let mut disabled_any = false;
+                        for item in &mut adjusted {
+                            if item.enabled && matches!(item.modifier, Modifier::Bevel { .. }) {
+                                active_prefix.push(item.clone());
+                                if node.set_modifiers(active_prefix.clone()).is_err() {
+                                    active_prefix.pop();
+                                    item.enabled = false;
+                                    active_prefix.push(item.clone());
+                                    disabled_any = true;
+                                }
+                            } else {
+                                active_prefix.push(item.clone());
                             }
                         }
-                        node.set_modifiers(adjusted).with_context(|| format!("{first_err:#}"))?;
-                    } else {
-                        return Err(first_err);
+                        if disabled_any {
+                            node.set_modifiers(adjusted)
+                                .with_context(|| format!("{first_err:#}"))?;
+                        } else {
+                            return Err(first_err);
+                        }
                     }
                 }
                 updated += 1;
@@ -1126,6 +1230,130 @@ mod tests {
     }
 
     #[test]
+    fn uv_island_stroke_blocks_close_separate_islands_and_keeps_fast_same_island_drag() {
+        let mut s = crate::default_cube_scene();
+        let id = s.nodes[0].id;
+        // 1. Two DIFFERENT UV islands that sit very close in UV space (dist = 0.08 < 0.35!)
+        //    must NOT interpolate a streak across the midpoint.
+        let tid = paint_texture_stroke_with_island(
+            &mut s,
+            id,
+            Some(([0.20, 0.20], 0)),
+            ([0.28, 0.20], 1),
+            0.02,
+            [0.95, 0.05, 0.05, 1.0],
+            1.0,
+            Some(64),
+        )
+        .unwrap();
+        let mid_sep = ((13 * 64 + 15) * 4) as usize; // u ≈ 0.24, v ≈ 0.20
+        assert!(
+            s.textures[tid as usize].rgba[mid_sep] < 220
+                || s.textures[tid as usize].rgba[mid_sep + 1] > 80,
+            "separate UV islands must NOT bleed even when UV distance is only 0.08"
+        );
+
+        // 2. Fast drag across the SAME UV island with dist = 0.70 (>= 0.35!)
+        //    MUST interpolate continuously through the midpoint.
+        paint_texture_stroke_with_island(
+            &mut s,
+            id,
+            Some(([0.15, 0.65], 2)),
+            ([0.85, 0.65], 2),
+            0.04,
+            [0.05, 0.90, 0.15, 1.0],
+            1.0,
+            Some(64),
+        )
+        .unwrap();
+        let mid_same = ((42 * 64 + 32) * 4) as usize; // u = 0.50, v ≈ 0.65
+        assert!(
+            s.textures[tid as usize].rgba[mid_same + 1] > 180
+                && s.textures[tid as usize].rgba[mid_same] < 80,
+            "same UV island fast drag (dist=0.70) MUST remain continuous through midpoint"
+        );
+    }
+
+    #[test]
+    fn pick_surface_uv_island_returns_distinct_ids_across_cube_faces() {
+        let raw_box = crate::mesh::box_mesh(1.0, 1.0, 1.0);
+        let islands = raw_box.compute_uv_islands();
+        assert_eq!(islands.len(), 12);
+        let unique: std::collections::HashSet<u32> = islands.iter().copied().collect();
+        // Standard box_mesh has 6 faces with independent 0..1 UVs -> 6 distinct UV islands.
+        assert_eq!(unique.len(), 6, "box_mesh should yield 6 distinct UV islands");
+        // Verify two triangles on the same face share the same island ID.
+        assert_eq!(islands[0], islands[1]);
+
+        let mut s = crate::default_cube_scene();
+        s.nodes[0].modifiers.clear();
+        s.nodes[0].source_mesh = None;
+        s.nodes[0].mesh = raw_box;
+        let (hit_a, _, isl_a) = s.pick_surface_uv_island(0.5, 0.5, 16.0 / 9.0).unwrap();
+        assert_eq!(hit_a, s.nodes[0].id);
+        // Rotate cube 90° around Y so ray hits a different face -> different island ID!
+        s.nodes[0].transform.rotation_deg = [0.0, 90.0, 0.0];
+        let (hit_b, _, isl_b) = s.pick_surface_uv_island(0.5, 0.5, 16.0 / 9.0).unwrap();
+        assert_eq!(hit_b, s.nodes[0].id);
+        assert_ne!(isl_a, isl_b, "adjacent box faces must report distinct UV island IDs");
+    }
+
+    #[test]
+    fn apply_geometry_graph_disables_only_the_failing_bevel_preserving_healthy_bevels() {
+        let mut s = crate::default_cube_scene();
+        // Put 2 valid-param Bevel modifiers in the stack: index 0 bevels the box cleanly
+        // (turning it into a rounded non-box mesh); index 1 fails at evaluation time because
+        // legacy box-only Bevel cannot run on the already-beveled non-box output of index 0!
+        let m0 = crate::StackItem {
+            enabled: true,
+            modifier: Modifier::Bevel {
+                width: 0.01,
+                segments: 2,
+            },
+        };
+        let m1 = crate::StackItem {
+            enabled: true,
+            modifier: Modifier::Bevel {
+                width: 0.01,
+                segments: 2,
+            },
+        };
+        s.nodes[0].modifiers = vec![m0, m1];
+
+        let box_graph = GeometryGraph {
+            nodes: vec![
+                GeometryNode {
+                    id: 1,
+                    kind: GeometryNodeKind::Primitive {
+                        primitive: ParametricPrimitive::Box {
+                            width: 0.6,
+                            height: 0.6,
+                            depth: 0.6,
+                        },
+                    },
+                },
+                GeometryNode {
+                    id: 2,
+                    kind: GeometryNodeKind::GroupOutput { input: 1 },
+                },
+            ],
+        };
+        s.geometry_graphs.insert("two_bevels".into(), box_graph);
+        s.nodes[0].geometry_graph = Some("two_bevels".into());
+
+        s.apply_geometry_graph("two_bevels").unwrap();
+        assert_eq!(s.nodes[0].modifiers.len(), 2, "neither Bevel may be deleted");
+        assert!(
+            s.nodes[0].modifiers[0].enabled,
+            "healthy Bevel at index 0 MUST remain enabled"
+        );
+        assert!(
+            !s.nodes[0].modifiers[1].enabled,
+            "only failing Bevel at index 1 should be disabled"
+        );
+    }
+
+    #[test]
     fn pick_surface_uv_applies_material_uv_transform_and_stroke_interpolates_without_seam_streaks() {
         let mut s = crate::default_cube_scene();
         let id = s.nodes[0].id;
@@ -1260,5 +1488,119 @@ mod tests {
         assert_eq!(track.len(), 1);
         assert_eq!(track[0].frame, 42);
         assert_eq!(track[0].interpolation, crate::Interpolation::Step);
+    }
+
+    #[test]
+    fn paint_texture_stroke_copies_shared_channel_textures_and_preserves_alpha() {
+        let bind_slot = |mat: &mut crate::PbrMaterial, slot: usize, tid: u32| match slot {
+            0 => mat.base_color_tex = Some(tid),
+            1 => mat.normal_tex = Some(tid),
+            2 => mat.metallic_roughness_tex = Some(tid),
+            3 => mat.occlusion_tex = Some(tid),
+            4 => mat.emissive_tex = Some(tid),
+            _ => unreachable!(),
+        };
+
+        // 1. Parameterized COW across ALL 4 other texture slots on the SAME node
+        for slot in 1..=4 {
+            let mut s = crate::default_cube_scene();
+            let node_id = s.nodes[0].id;
+            let shared_tid = s.textures.len() as u32;
+            s.textures.push(TextureImage {
+                width: 16,
+                height: 16,
+                rgba: vec![128, 128, 255, 255].repeat(16 * 16),
+            });
+            s.nodes[0].material.base_color_tex = Some(shared_tid);
+            bind_slot(&mut s.nodes[0].material, slot, shared_tid);
+            let orig = s.textures[shared_tid as usize].rgba.clone();
+
+            let painted_tid = paint_texture_stroke_on_node(
+                &mut s, node_id, None, [0.5, 0.5], 0.2, [1.0, 0.0, 0.0, 1.0], 1.0, None,
+            ).unwrap();
+            assert_ne!(painted_tid, shared_tid, "same-node slot {slot} must trigger COW");
+            assert_eq!(s.nodes[0].material.base_color_tex, Some(painted_tid));
+            assert_eq!(s.textures[shared_tid as usize].rgba, orig, "same-node slot {slot} bytes must stay untouched");
+        }
+
+        // 2. Parameterized COW across ALL 5 texture slots on ANOTHER node
+        for slot in 0..=4 {
+            let mut s = crate::default_cube_scene();
+            let node_id = s.nodes[0].id;
+            let other_id = s.add_primitive(crate::PrimitiveKind::Cube);
+            let shared_tid = s.textures.len() as u32;
+            s.textures.push(TextureImage {
+                width: 16,
+                height: 16,
+                rgba: vec![64, 128, 192, 255].repeat(16 * 16),
+            });
+            s.nodes[0].material.base_color_tex = Some(shared_tid);
+            let other = s.nodes.iter_mut().find(|n| n.id == other_id).unwrap();
+            bind_slot(&mut other.material, slot, shared_tid);
+            let orig = s.textures[shared_tid as usize].rgba.clone();
+
+            let painted_tid = paint_texture_stroke_on_node(
+                &mut s, node_id, None, [0.5, 0.5], 0.2, [0.0, 1.0, 0.0, 1.0], 1.0, None,
+            ).unwrap();
+            assert_ne!(painted_tid, shared_tid, "other-node slot {slot} must trigger COW");
+            assert_eq!(s.textures[shared_tid as usize].rgba, orig, "other-node slot {slot} bytes must stay untouched");
+        }
+
+        // 3. Parameterized COW across ALL 5 texture slots in `scene.shared_materials`
+        for slot in 0..=4 {
+            let mut s = crate::default_cube_scene();
+            let node_id = s.nodes[0].id;
+            let shared_tid = s.textures.len() as u32;
+            s.textures.push(TextureImage {
+                width: 16,
+                height: 16,
+                rgba: vec![90, 90, 90, 255].repeat(16 * 16),
+            });
+            s.nodes[0].material.base_color_tex = Some(shared_tid);
+            let mut shared_mat = crate::PbrMaterial::default();
+            bind_slot(&mut shared_mat, slot, shared_tid);
+            s.shared_materials.insert(format!("shared_{slot}"), shared_mat);
+            let orig = s.textures[shared_tid as usize].rgba.clone();
+
+            let painted_tid = paint_texture_stroke_on_node(
+                &mut s, node_id, None, [0.5, 0.5], 0.2, [0.0, 0.0, 1.0, 1.0], 1.0, None,
+            ).unwrap();
+            assert_ne!(painted_tid, shared_tid, "shared_materials slot {slot} must trigger COW");
+            assert_eq!(s.textures[shared_tid as usize].rgba, orig, "shared_materials slot {slot} bytes must stay untouched");
+        }
+
+        // 4. Transparent (alpha=0) and semi-transparent (alpha=128) canvases composite via Porter-Duff source-over
+        let mut s = crate::default_cube_scene();
+        let node_id = s.nodes[0].id;
+        let zero_tid = s.textures.len() as u32;
+        s.textures.push(TextureImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0, 0, 0, 0].repeat(32 * 32),
+        });
+        s.nodes[0].material.base_color_tex = Some(zero_tid);
+        paint_texture_stroke_on_node(
+            &mut s, node_id, None, [0.5, 0.5], 0.25, [0.9, 0.2, 0.1, 0.5], 1.0, None,
+        ).unwrap();
+        let center_off = ((16 * 32 + 16) * 4) as usize;
+        let zero_a = s.textures[zero_tid as usize].rgba[center_off + 3];
+        assert!(zero_a > 80 && zero_a < 180, "alpha=0 canvas should composite ~128, got {zero_a}");
+        assert_eq!(s.textures[zero_tid as usize].rgba[3], 0, "untouched corner must stay alpha=0");
+
+        let semi_tid = s.textures.len() as u32;
+        s.textures.push(TextureImage {
+            width: 32,
+            height: 32,
+            rgba: vec![0, 0, 255, 128].repeat(32 * 32),
+        });
+        s.nodes[0].material.base_color_tex = Some(semi_tid);
+        paint_texture_stroke_on_node(
+            &mut s, node_id, None, [0.5, 0.5], 0.25, [1.0, 0.0, 0.0, 0.5], 1.0, None,
+        ).unwrap();
+        let semi_px = &s.textures[semi_tid as usize].rgba[center_off..center_off + 4];
+        // Porter-Duff: a~0.5 over dst_a~0.5 -> out_a ~ 0.75 (~191), never slammed to 255; RGB blends red over blue
+        assert!(semi_px[3] > 160 && semi_px[3] < 220, "semi-transparent canvas should composite ~191, got {}", semi_px[3]);
+        assert!(semi_px[0] > 120 && semi_px[2] > 40, "RGB should blend source red over destination blue: {:?}", semi_px);
+        assert_eq!(s.textures[semi_tid as usize].rgba[3], 128, "untouched corner must preserve original alpha=128");
     }
 }

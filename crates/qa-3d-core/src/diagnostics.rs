@@ -1,6 +1,11 @@
 //! Mesh topology diagnostics and previewable, undoable local repairs.
 //! Preserves UV seams, creases/sharp edges, and outward winding.
 
+pub mod scene_lint;
+pub use scene_lint::{
+    ContactEdge, NodeLintItem, SceneLintReport, count_connected_shells, lint_scene,
+};
+
 use crate::{MeshData, SceneNode, Vertex3D, polygon::Cage};
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};

@@ -4,6 +4,8 @@ mod cut;
 mod ops;
 mod patch;
 mod reshape;
+mod semantic;
+pub use semantic::SemanticSelector;
 #[cfg(test)]
 mod reshape_tests;
 #[cfg(test)]
@@ -266,6 +268,19 @@ impl MeshSelection {
                     self.ids.remove(&i);
                 }
             }
+        }
+        self.notice = None;
+        Ok(())
+    }
+    pub(crate) fn select_semantic_ids(&mut self, ids: Vec<usize>, extend: bool) -> Result<()> {
+        ensure!(
+            ids.iter().all(|&i| i < self.topology.count(self.mode)),
+            "元素编号越界，请刷新网格"
+        );
+        if extend {
+            self.ids.extend(ids);
+        } else {
+            self.ids = ids.into_iter().collect();
         }
         self.notice = None;
         Ok(())

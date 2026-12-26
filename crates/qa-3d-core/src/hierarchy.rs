@@ -138,6 +138,7 @@ impl Scene3D {
         );
         let mut promoted = Vec::new();
         self.nodes.retain(|n| !groups.contains_key(&n.id));
+        self.timeline.node_tracks.retain(|id, _| !groups.contains_key(id));
         for n in &mut self.nodes {
             let old = n.parent_id;
             while let Some(parent) = n.parent_id.and_then(|id| groups.get(&id)) {
@@ -201,6 +202,19 @@ impl Scene3D {
                 n.parent_id = Some(new_id);
             }
         }
+        let mut cloned_tracks = Vec::new();
+        for (&old_id, &new_id) in &remap {
+            if let Some(track) = self.timeline.node_tracks.get(&old_id) {
+                let mut new_track = track.clone();
+                for kf in &mut new_track {
+                    kf.value.position[0] += 0.35;
+                }
+                cloned_tracks.push((new_id, new_track));
+            }
+        }
+        for (new_id, track) in cloned_tracks {
+            self.timeline.node_tracks.insert(new_id, track);
+        }
         let mut selection: Vec<_> = self.selected_ids().map(|id| remap[&id]).collect();
         self.selected_id = selection.pop();
         self.secondary_ids = selection;
@@ -215,6 +229,7 @@ impl Scene3D {
             return false;
         }
         self.nodes.retain(|n| !targets.contains(&n.id));
+        self.timeline.node_tracks.retain(|id, _| !targets.contains(id));
         self.select_one(None);
         self.bump_revision();
         true
@@ -505,5 +520,126 @@ mod tests {
         );
         apply(&mut s, Edit::Scale { factor: 2. });
         near(s.nodes[0].transform.scale, [2.; 3]);
+    }
+
+    #[test]
+    fn delete_and_duplicate_sync_timeline_node_tracks() {
+        let mut s = pair();
+        // Group nodes 1 and 2 under group 3
+        apply(&mut s, Edit::Group {});
+        let group_id = s.selected_id.unwrap();
+        let child_id = 1u64;
+
+        let mut g_end = s.nodes.iter().find(|n| n.id == group_id).unwrap().transform;
+        g_end.position[1] += 1.0;
+        let c_start = s.nodes.iter().find(|n| n.id == child_id).unwrap().transform;
+        let mut c_end = c_start;
+        c_end.position[2] += 2.0;
+
+        s.timeline
+            .set_node_keyframe(group_id, 1, s.nodes.iter().find(|n| n.id == group_id).unwrap().transform, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_node_keyframe(group_id, 20, g_end, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_node_keyframe(child_id, 1, c_start, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_node_keyframe(child_id, 20, c_end, crate::Interpolation::Linear)
+            .unwrap();
+
+        // Duplicate group subtree -> cloned nodes must receive cloned tracks offset by +0.35 on X
+        let dup_group_id = s.duplicate_selected().expect("duplicate group");
+        assert_ne!(dup_group_id, group_id);
+        assert!(s.timeline.node_tracks.contains_key(&dup_group_id));
+        assert_eq!(s.timeline.node_tracks[&dup_group_id].len(), 2);
+        let orig_x = s.timeline.node_tracks[&group_id][0].value.position[0];
+        let dup_x = s.timeline.node_tracks[&dup_group_id][0].value.position[0];
+        assert!((dup_x - (orig_x + 0.35)).abs() < 1e-4);
+
+        let dup_child_ids: Vec<u64> = s
+            .nodes
+            .iter()
+            .filter(|n| n.parent_id == Some(dup_group_id))
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(dup_child_ids.len(), 2);
+        let cloned_child_tracks: Vec<u64> = dup_child_ids
+            .iter()
+            .copied()
+            .filter(|id| s.timeline.node_tracks.contains_key(id))
+            .collect();
+        assert_eq!(cloned_child_tracks.len(), 1);
+        assert_eq!(s.timeline.node_tracks[&cloned_child_tracks[0]].len(), 2);
+
+        // Delete original group subtree -> original group + child tracks removed, duplicated tracks preserved
+        s.select_one(Some(group_id));
+        assert!(s.delete_selected());
+        assert!(!s.timeline.node_tracks.contains_key(&group_id));
+        assert!(!s.timeline.node_tracks.contains_key(&child_id));
+        assert!(s.timeline.node_tracks.contains_key(&dup_group_id));
+        assert!(s.timeline.node_tracks.contains_key(&cloned_child_tracks[0]));
+    }
+
+    #[test]
+    fn set_keyframe_records_evaluated_pose_and_remove_keyframe_validates_existence() {
+        let mut s = pair();
+        s.select_one(Some(1));
+        let start = s.nodes[0].transform;
+        let mut end = start;
+        end.position = [10.0, 4.0, 0.0];
+        s.timeline
+            .set_node_keyframe(1, 1, start, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_node_keyframe(1, 21, end, crate::Interpolation::Linear)
+            .unwrap();
+
+        let mut cam1 = crate::CameraKeyframe::from_camera(&s.camera);
+        let mut cam2 = cam1;
+        cam1.yaw_deg = 0.0;
+        cam2.yaw_deg = 100.0;
+        s.timeline
+            .set_camera_keyframe(1, cam1, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_camera_keyframe(21, cam2, crate::Interpolation::Linear)
+            .unwrap();
+
+        let mut lk1 = crate::LightingKeyframe::from_scene(&s);
+        let mut lk2 = lk1;
+        lk1.sun_intensity = 1.0;
+        lk2.sun_intensity = 5.0;
+        s.timeline
+            .set_lighting_keyframe(1, lk1, crate::Interpolation::Linear)
+            .unwrap();
+        s.timeline
+            .set_lighting_keyframe(21, lk2, crate::Interpolation::Linear)
+            .unwrap();
+
+        // Inserting with None at midpoint frame 11 records evaluated pose, NOT rest pose
+        apply(&mut s, Edit::SetKeyframe { frame: 11, interpolation: Some(crate::Interpolation::Linear), target: "node".into(), transform: None, camera: None, lighting: None });
+        apply(&mut s, Edit::SetKeyframe { frame: 11, interpolation: Some(crate::Interpolation::Linear), target: "camera".into(), transform: None, camera: None, lighting: None });
+        apply(&mut s, Edit::SetKeyframe { frame: 11, interpolation: Some(crate::Interpolation::Linear), target: "lighting".into(), transform: None, camera: None, lighting: None });
+
+        let kf_node = s.timeline.node_tracks[&1].iter().find(|k| k.frame == 11).unwrap();
+        let expected_mid_x = (start.position[0] + end.position[0]) * 0.5;
+        assert!((kf_node.value.position[0] - expected_mid_x).abs() < 1e-3, "expected midpoint x={expected_mid_x}, got {:?}", kf_node.value.position);
+        let kf_cam = s.timeline.camera_track.iter().find(|k| k.frame == 11).unwrap();
+        assert!((kf_cam.value.yaw_deg - 50.0).abs() < 1e-3, "expected midpoint yaw=50, got {}", kf_cam.value.yaw_deg);
+        let kf_lk = s.timeline.lighting_track.iter().find(|k| k.frame == 11).unwrap();
+        assert!((kf_lk.value.sun_intensity - 3.0).abs() < 1e-3, "expected midpoint intensity=3, got {}", kf_lk.value.sun_intensity);
+
+        // Removing existing keyframe succeeds; removing nonexistent keyframe returns Err without bumping revision
+        let rev_before_ok = s.revision;
+        Edit::RemoveKeyframe { frame: 11, target: "node".into(), node_id: Some(1) }.apply_to_draft(&mut s, false).unwrap();
+        assert!(s.revision > rev_before_ok);
+        let rev_before_err = s.revision;
+        assert!(Edit::RemoveKeyframe { frame: 11, target: "node".into(), node_id: Some(1) }.apply_to_draft(&mut s, false).is_err());
+        assert_eq!(s.revision, rev_before_err, "failed RemoveKeyframe must not bump revision");
+        // Camera and lighting keyframes at frame 11 were NOT touched
+        assert!(s.timeline.camera_track.iter().any(|k| k.frame == 11));
+        assert!(s.timeline.lighting_track.iter().any(|k| k.frame == 11));
     }
 }

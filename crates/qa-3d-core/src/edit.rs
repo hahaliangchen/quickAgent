@@ -74,6 +74,15 @@ pub enum Edit {
         #[serde(default)]
         extend: bool,
     },
+    SelectSemantic {
+        selector: crate::SemanticSelector,
+        #[serde(default)]
+        mode: Option<crate::Element>,
+        #[serde(default)]
+        extend: bool,
+        #[serde(default)]
+        threshold_deg: Option<f32>,
+    },
     ExpandElements {
         axis: Option<Axis>,
     },
@@ -559,6 +568,7 @@ impl Edit {
             Self::MeshMode { .. }
                 | Self::SelectStrip {}
                 | Self::SelectElements { .. }
+                | Self::SelectSemantic { .. }
                 | Self::ExpandElements { .. }
                 | Self::Select { .. }
                 | Self::SelectByName { .. }
@@ -652,6 +662,33 @@ impl Edit {
             | Self::DeleteFaces {}) => scene.reshape(op)?,
             Self::MeshMode { mode } => scene.set_mesh_mode(mode)?,
             Self::SelectElements { ids, extend } => scene.elements_mut()?.select(ids, extend)?,
+            Self::SelectSemantic {
+                selector,
+                mode,
+                extend,
+                threshold_deg,
+            } => {
+                if let Some(deg) = threshold_deg {
+                    ensure!(
+                        deg.is_finite() && (0.5..=89.5).contains(&deg),
+                        "threshold_deg 需在 0.5..=89.5 度之间"
+                    );
+                }
+                let target_mode = mode.unwrap_or_else(|| {
+                    match scene.mesh_edit.as_ref().map(|m| m.mode) {
+                        Some(cur) if !selector.prefers_edge_switch() => cur,
+                        _ => selector.preferred_mode(),
+                    }
+                });
+                if scene.mesh_edit.as_ref().map(|m| m.mode) != Some(target_mode) {
+                    scene.set_mesh_mode(Some(target_mode))?;
+                }
+                let sel = scene.elements_mut()?;
+                let ids = sel
+                    .topology
+                    .select_semantic(sel.mode, selector, threshold_deg);
+                sel.select_semantic_ids(ids, extend)?;
+            }
             Self::ExpandElements { axis } => scene.elements_mut()?.expand(axis)?,
             op @ (Self::MoveElements { .. }
             | Self::ScaleElements { .. }
@@ -1134,7 +1171,7 @@ impl Edit {
                     scene.camera.pitch_deg = finite(p)?.clamp(-90.0, 90.0);
                 }
                 if let Some(d) = distance {
-                    ensure!((0.15..=200.0).contains(&finite(d)?), "相机距离需在 0.15–200 m");
+                    ensure!((0.15..=2500.0).contains(&finite(d)?), "相机距离需在 0.15–2500 m");
                     scene.camera.distance = d;
                 }
                 if let Some(o) = orthographic {
@@ -1389,19 +1426,38 @@ impl Edit {
                 lighting,
             } => {
                 let interp = interpolation.unwrap_or_default();
+                let eval_pose = scene
+                    .timeline
+                    .has_keyframes()
+                    .then(|| scene.timeline.evaluate_pose_at(scene, frame as f32));
                 match target.as_str() {
                     "node" => {
                         let node = selected(scene)?;
                         let nid = node.id;
-                        let val = transform.unwrap_or(node.transform);
+                        let val = transform.unwrap_or_else(|| {
+                            eval_pose
+                                .as_ref()
+                                .and_then(|p| p.node_transforms.get(&nid).copied())
+                                .unwrap_or(node.transform)
+                        });
                         scene.timeline.set_node_keyframe(nid, frame, val, interp)?;
                     }
                     "camera" => {
-                        let val = camera.unwrap_or_else(|| crate::CameraKeyframe::from_camera(&scene.camera));
+                        let val = camera.unwrap_or_else(|| {
+                            eval_pose
+                                .as_ref()
+                                .and_then(|p| p.camera)
+                                .unwrap_or_else(|| crate::CameraKeyframe::from_camera(&scene.camera))
+                        });
                         scene.timeline.set_camera_keyframe(frame, val, interp)?;
                     }
                     "lighting" => {
-                        let val = lighting.unwrap_or_else(|| crate::LightingKeyframe::from_scene(scene));
+                        let val = lighting.unwrap_or_else(|| {
+                            eval_pose
+                                .as_ref()
+                                .and_then(|p| p.lighting)
+                                .unwrap_or_else(|| crate::LightingKeyframe::from_scene(scene))
+                        });
                         scene.timeline.set_lighting_keyframe(frame, val, interp)?;
                     }
                     other => anyhow::bail!("未知关键帧目标：{other}（支持 node / camera / lighting）"),
@@ -1413,21 +1469,18 @@ impl Edit {
                 target,
                 node_id,
             } => {
-                match target.as_str() {
+                let removed = match target.as_str() {
                     "node" => {
                         let nid = node_id
                             .or(scene.selected_id)
                             .context("删除对象关键帧前请先选中对象或传 node_id")?;
-                        scene.timeline.remove_node_keyframe(nid, frame);
+                        scene.timeline.remove_node_keyframe(nid, frame)
                     }
-                    "camera" => {
-                        scene.timeline.remove_camera_keyframe(frame);
-                    }
-                    "lighting" => {
-                        scene.timeline.remove_lighting_keyframe(frame);
-                    }
+                    "camera" => scene.timeline.remove_camera_keyframe(frame),
+                    "lighting" => scene.timeline.remove_lighting_keyframe(frame),
                     other => anyhow::bail!("未知关键帧目标：{other}"),
-                }
+                };
+                ensure!(removed, "第 {frame} 帧的 {target} 轨道不存在关键帧");
                 scene.bump_revision();
             }
             Self::BindSkeleton { bones } => {

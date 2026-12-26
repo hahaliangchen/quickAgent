@@ -113,7 +113,7 @@ impl Studio3DState {
         self.edit_revision += 1;
         self.next_doc_version += 1;
         self.doc_version = self.next_doc_version;
-        self.env_request = self.env_request.wrapping_add(1);
+        self.bump_document_generation();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.clear_transients();
@@ -494,6 +494,70 @@ mod tests {
 
         assert!(st.redo());
         assert!(st.dirty(), "redoing past the saved state must restore dirty()");
+        Ok(())
+    }
+
+    #[test]
+    fn q3d_v4_deduplicates_high_poly_clones_and_binary_packs_tangents_uv1() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("garden_boulders.q3d");
+        let mut st = Studio3DState::default();
+        let mut s = Scene3D::new("大园林场景");
+        s.textures.push(TextureImage {
+            width: 2,
+            height: 2,
+            rgba: vec![128, 128, 255, 255].repeat(4),
+        });
+
+        // Build a high-poly mesh with tangents + uv1 (similar to imported boulder_01.glb).
+        // 40 copies × ~8,320 verts would previously emit > 20 MiB of JSON tangents/uv1 and
+        // fail the 16 MiB manifest ceiling; Q3D v4 packs them into a single binary pool entry.
+        let mut boulder = qa_3d_core::mesh::sphere_mesh(1.2, 128, 64);
+        boulder.ensure_tangents();
+        boulder.uv1 = boulder
+            .vertices
+            .iter()
+            .map(|v| [v.uv[0] * 0.5, v.uv[1] * 0.5])
+            .collect();
+        assert_eq!(boulder.tangents.len(), boulder.vertices.len());
+        assert_eq!(boulder.uv1.len(), boulder.vertices.len());
+
+        let mut mat = qa_3d_core::PbrMaterial::solid(0.55, 0.54, 0.50, 0.0, 0.82);
+        mat.normal_tex = Some(0);
+        for i in 0..40 {
+            let x = (i % 8) as f32 * 3.0;
+            let z = (i / 8) as f32 * 3.0;
+            s.add_node(
+                format!("boulder_{i:02}"),
+                "假山",
+                qa_3d_core::Transform3D::from_pos(x, 0.0, z),
+                mat,
+                boulder.clone(),
+            );
+        }
+        s.select_one(Some(1));
+        st.scene = s;
+
+        save(st.document(), &path, false)?;
+        let raw = std::fs::read(&path)?;
+        assert_eq!(raw[4], 4, "expected Q3D v4 pooled format");
+        // Single deduplicated gzipped boulder + 40 node descriptors stays well under 1 MiB.
+        assert!(
+            raw.len() < 1 << 20,
+            "expected deduplicated .q3d < 1 MiB, got {} bytes",
+            raw.len()
+        );
+
+        let restored = load(&path)?;
+        assert_eq!(restored.scene.nodes.len(), 40);
+        for (orig, loaded) in st.scene.nodes.iter().zip(&restored.scene.nodes) {
+            assert_eq!(loaded.name, orig.name);
+            assert_eq!(loaded.transform.position, orig.transform.position);
+            assert_eq!(loaded.mesh.vertices, orig.mesh.vertices);
+            assert_eq!(loaded.mesh.indices, orig.mesh.indices);
+            assert_eq!(loaded.mesh.tangents, orig.mesh.tangents);
+            assert_eq!(loaded.mesh.uv1, orig.mesh.uv1);
+        }
         Ok(())
     }
 }

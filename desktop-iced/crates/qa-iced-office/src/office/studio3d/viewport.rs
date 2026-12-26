@@ -5,8 +5,8 @@ use iced::wgpu;
 use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
 use iced::widget::{canvas, column, container, image, row, space, stack, text};
 use iced::{Alignment, Border, Element, Event, Length, Rectangle, mouse};
-use qa_3d_core::{Channel, Scene3D, ShadingMode};
-use qa_3d_renderer::{PREVIEW_SAMPLES, Studio3DPipeline};
+use qa_3d_core::{Camera3D, Channel, FrameEval, Scene3D, ShadingMode};
+use qa_3d_renderer::{FrameRenderOverrides, PREVIEW_SAMPLES, Studio3DPipeline};
 use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,11 @@ impl Pipeline for Studio3DGpuPipeline {
 
 #[derive(Debug)]
 pub struct Studio3DPrimitive {
-    scene: Scene3D,
+    scene: Arc<Scene3D>,
+    pose: Option<Arc<FrameEval>>,
+    camera: Camera3D,
+    texture_key: u64,
+    playing: bool,
     signature: u64,
     content_key: u64,
     refine: bool,
@@ -54,12 +58,20 @@ impl Primitive for Studio3DPrimitive {
         let vp_w = (bounds.width * scale).round().max(1.0) as u32;
         let vp_h = (bounds.height * scale).round().max(1.0) as u32;
         let aspect = (bounds.width / bounds.height.max(1.0)).max(0.1);
-        let count = if self.refine {
-            pipeline.0.prepare_preview(
-                device, queue, &self.scene, (vp_w, vp_h), aspect, self.signature, self.samples,
+        let overrides = FrameRenderOverrides {
+            pose: self.pose.as_deref(),
+            camera: Some(&self.camera),
+            texture_key: Some(self.texture_key),
+            playing: self.playing,
+        };
+        let count = if self.refine && !self.playing {
+            pipeline.0.prepare_preview_posed(
+                device, queue, &self.scene, (vp_w, vp_h), aspect, self.signature, self.samples, overrides,
             )
         } else {
-            pipeline.0.prepare_interactive(device, queue, &self.scene, (vp_w, vp_h), aspect, self.content_key);
+            pipeline.0.prepare_interactive_posed(
+                device, queue, &self.scene, (vp_w, vp_h), aspect, self.content_key, overrides,
+            );
             0
         };
         self.progress.store(count, Ordering::Relaxed);
@@ -91,7 +103,11 @@ pub struct ViewportInteractionState {
 }
 
 pub struct Studio3DViewportProgram {
-    scene: Scene3D,
+    scene: Arc<Scene3D>,
+    pose: Option<Arc<FrameEval>>,
+    camera: Camera3D,
+    texture_key: u64,
+    playing: bool,
     signature: u64,
     content_key: u64,
     samples: u32,
@@ -109,7 +125,7 @@ impl shader::Program<Message> for Studio3DViewportProgram {
         _cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
-            if self.samples == 0 || self.scene.shading != qa_3d_core::ShadingMode::Rendered {
+            if self.playing || self.samples == 0 || self.scene.shading != qa_3d_core::ShadingMode::Rendered {
                 state.idle = None;
                 state.refine = false;
                 return None;
@@ -149,11 +165,15 @@ impl shader::Program<Message> for Studio3DViewportProgram {
         _bounds: Rectangle,
     ) -> Self::Primitive {
         Studio3DPrimitive {
-            scene: self.scene.clone(),
+            scene: Arc::clone(&self.scene),
+            pose: self.pose.as_ref().map(Arc::clone),
+            camera: self.camera,
+            texture_key: self.texture_key,
+            playing: self.playing,
             signature: self.signature,
             content_key: self.content_key,
             samples: self.samples,
-            refine: state.refine && state.idle.is_some_and(|(key, _)| key.0 == self.signature),
+            refine: !self.playing && state.refine && state.idle.is_some_and(|(key, _)| key.0 == self.signature),
             progress: Arc::clone(&state.progress),
         }
     }
@@ -213,8 +233,13 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
             .into()
         }
     } else {
+        let (scene, pose, camera, texture_key) = st.viewport_render_bundle();
         iced::widget::shader(Studio3DViewportProgram {
-            scene: st.viewport_scene(),
+            scene,
+            pose,
+            camera,
+            texture_key,
+            playing: st.timeline_playing,
             signature: st.visual_signature() ^ u64::from(samples),
             samples,
             content_key: st.content_signature(),
@@ -485,29 +510,32 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
     .width(Length::Fill)
     .height(Length::Fill);
 
+    let (eval_camera, eval_poses) = st.evaluated_interactive_pose();
     let gizmo = st.scene.transform_target().filter(|node| {
         st.scene.show_gizmo
             && st.tool != ViewportTool::BoxSelect
             && st.tool != ViewportTool::TexturePaint
             && st.scene.tree_rows().iter().any(|r| r.node.id == node.id && r.visible)
     }).map(|node| {
-        let mut transform = st.preview.get(&node.id).copied().unwrap_or(node.transform);
-        if let Some(mut center) = st.scene.common_center() {
+        let base_transform = eval_poses.get(&node.id).copied().unwrap_or(node.transform);
+        let mut transform = st.preview.get(&node.id).copied().unwrap_or(base_transform);
+        if let Some(mut center) = st.evaluated_common_center(&eval_poses) {
             if st.gizmo == qa_3d_core::Channel::Position {
                 for (i, value) in center.iter_mut().enumerate() {
-                    *value += transform.position[i] - node.transform.position[i];
+                    *value += transform.position[i] - base_transform.position[i];
                 }
             }
             transform.position = center;
         }
-        super::gizmo::Gizmo { camera: st.scene.camera, transform, channel: st.gizmo }
+        super::gizmo::Gizmo { camera: eval_camera, transform, channel: st.gizmo }
     });
     let cage = st.scene.mesh_edit.as_ref().and_then(|mesh| {
         let node = st.scene.selected_node()?;
+        let model = eval_poses.get(&node.id).copied().unwrap_or(node.transform);
         Some(super::elements::Cage {
             mesh: mesh.clone(),
-            camera: st.scene.camera,
-            model: node.transform,
+            camera: eval_camera,
+            model,
             drag: st.mesh_drag,
         })
     });
@@ -516,7 +544,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
             .world_center(c.model)
             .filter(|_| st.tool != ViewportTool::BoxSelect)
             .map(|position| super::gizmo::Gizmo {
-                camera: st.scene.camera,
+                camera: eval_camera,
                 transform: qa_3d_core::Transform3D {
                     position,
                     ..Default::default()
@@ -532,7 +560,7 @@ pub fn view_studio3d_viewport<'a>(app: &'a AppRuntime, p: Palette) -> Element<'a
         tool: st.tool,
         software,
         gizmo,
-        orientation: super::orientation_cube::OrientationCube::new(st.scene.camera),
+        orientation: super::orientation_cube::OrientationCube::new(eval_camera),
         revision: st.edit_revision,
         extend: st.extend_selection,
     })
@@ -561,8 +589,14 @@ mod tests {
 
     #[test]
     fn idle_preview_waits_stops_and_restarts_on_edit_or_resize() {
+        let scene = qa_3d_core::workstation_lab_scene();
+        let camera = scene.camera;
         let mut program = Studio3DViewportProgram {
-            scene: qa_3d_core::workstation_lab_scene(),
+            scene: Arc::new(scene),
+            pose: None,
+            camera,
+            texture_key: 0,
+            playing: false,
             signature: 1,
             content_key: 1,
             samples: PREVIEW_SAMPLES,
@@ -588,7 +622,7 @@ mod tests {
         assert!(tick(&program, &mut state, 730, 640.0));
         assert!(tick(&program, &mut state, 750, 720.0));
         assert!(!state.refine);
-        program.scene.shading = qa_3d_core::ShadingMode::Clay;
+        Arc::make_mut(&mut program.scene).shading = qa_3d_core::ShadingMode::Clay;
         assert!(!tick(&program, &mut state, 990, 720.0));
     }
 }

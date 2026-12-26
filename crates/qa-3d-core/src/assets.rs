@@ -13,6 +13,10 @@ pub struct AssetLink {
     pub asset_id: String,
     #[serde(default = "default_shared")]
     pub shared: bool,
+    /// Stable per-node identity inside the source asset (`None` on the instance root container,
+    /// `Some(src_node_id)` on instantiated asset nodes) for 1-to-1 remap across shared reloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<u64>,
 }
 
 fn default_shared() -> bool {
@@ -113,12 +117,63 @@ impl AssetLibrary {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
         std::fs::create_dir_all(dir)
             .with_context(|| format!("创建资产库目录失败：{}", dir.display()))?;
         let index = dir.join(Self::INDEX_FILE);
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&index, json)
-            .with_context(|| format!("写入资产库索引失败：{}", index.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".{}.tmp-{}-{seq}",
+            Self::INDEX_FILE,
+            std::process::id()
+        ));
+        let write_res = (|| -> Result<()> {
+            let mut file = std::fs::File::create(&tmp)
+                .with_context(|| format!("创建临时资产库索引失败：{}", tmp.display()))?;
+            file.write_all(json.as_bytes())
+                .with_context(|| format!("写入临时资产库索引失败：{}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("同步资产库索引落盘失败：{}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(first_err) = std::fs::rename(&tmp, &index) {
+            #[cfg(windows)]
+            {
+                if index.exists() {
+                    let bak = dir.join(format!(
+                        ".{}.bak-{}-{seq}",
+                        Self::INDEX_FILE,
+                        std::process::id()
+                    ));
+                    if std::fs::rename(&index, &bak).is_ok() {
+                        match std::fs::rename(&tmp, &index) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&bak);
+                                return Ok(());
+                            }
+                            Err(swap_err) => {
+                                let _ = std::fs::rename(&bak, &index);
+                                let _ = std::fs::remove_file(&tmp);
+                                return Err(swap_err).with_context(|| {
+                                    format!("原子替换资产库索引失败：{}", index.display())
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(first_err)
+                .with_context(|| format!("原子写入资产库索引失败：{}", index.display()));
+        }
         Ok(())
     }
 
@@ -303,10 +358,32 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("循环引用"));
 
-        // Persist & reload
+        // Persist & reload (initial + atomic overwrite leaves no stray tmp/bak files)
         lib.save(&dir).unwrap();
         let reloaded = AssetLibrary::load(&dir).unwrap();
         assert_eq!(reloaded, lib);
+
+        lib.upsert(AssetEntry {
+            id: "lamp".into(),
+            name: "台灯".into(),
+            category: "lighting".into(),
+            file: "lamp.q3d".into(),
+            license: "CC0-1.0".into(),
+            dependencies: vec![],
+            thumbnail: None,
+            node_count: 3,
+            triangle_count: 120,
+            created_at: "2026-12-26".into(),
+        })
+        .unwrap();
+        lib.save(&dir).unwrap();
+        assert_eq!(AssetLibrary::load(&dir).unwrap(), lib);
+        let stray: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(stray.is_empty(), "atomic save must not leave temp files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
