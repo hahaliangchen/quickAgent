@@ -161,6 +161,8 @@ impl QuickAgentApp {
                     && should_poll_studio(self.state.active_dock == ActiveDock::Medical, "medical__", false);
                 let poll_studio3d = !self.state.studio3d.action_polling
                     && should_poll_studio(self.state.active_dock == ActiveDock::Studio3D, "studio3d__", true);
+                let poll_soulsmod = !self.state.soulsmod_studio.action_polling
+                    && should_poll_studio(self.state.active_dock == ActiveDock::SoulsMod, "soulsmod__", false);
                 if poll_db {
                     self.state.db.action_polling = true;
                     let action_client = client.clone();
@@ -224,6 +226,14 @@ impl QuickAgentApp {
                     batch.push(Task::perform(async move {
                         tokio::task::spawn_blocking(move || action_client.plugin_studio_actions("studio3d", after).map_err(|e| e.to_string())).await.unwrap_or_else(|e| Err(e.to_string()))
                     }, |result| Message::Studio3D(Studio3DMessage::ActionPoll(result))));
+                }
+                if poll_soulsmod {
+                    self.state.soulsmod_studio.action_polling = true;
+                    let action_client = client.clone();
+                    let after = self.state.soulsmod_studio.action_seq;
+                    batch.push(Task::perform(async move {
+                        tokio::task::spawn_blocking(move || action_client.soulsmod_poll_actions(after).map_err(|e| e.to_string())).await.unwrap_or_else(|e| Err(e.to_string()))
+                    }, |result| Message::SoulsMod(SoulsModMessage::ActionPoll(result))));
                 }
                 if !self.state.main_chat_polling
                     && let Some(tid) = self.state.active_task_id.clone()
@@ -905,6 +915,7 @@ impl QuickAgentApp {
                     ActiveDock::Design => self.update(Message::Design(DesignMessage::RefreshFiles)),
                     ActiveDock::Medical => self.update(Message::Medical(MedicalMessage::RefreshState)),
                     ActiveDock::Nes => self.update(Message::Nes(NesMessage::RefreshState)),
+                    ActiveDock::SoulsMod => self.update(Message::SoulsMod(SoulsModMessage::RefreshState)),
                     ActiveDock::Studio3D => self.update(Message::Studio3D(Studio3DMessage::RefreshOffscreen)),
                     _ => Task::none(),
                 }

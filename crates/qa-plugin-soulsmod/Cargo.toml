@@ -1,0 +1,19 @@
+[package]
+name = "qa-plugin-soulsmod"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust FromSoftware / Elden Ring Mod Studio: regulation.bin, BND4/DCX, Paramdex, HKS memory-slot auditor & AI merge pipeline"
+
+[dependencies]
+aes = "0.9"
+anyhow = "1.0"
+axum = "0.8"
+chrono = "0.4"
+flate2 = "1"
+libloading = "0.8"
+quick-xml = "0.41"
+regex = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }

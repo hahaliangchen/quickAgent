@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "id": "soulsmod",
+  "library": "soulsmod",
+  "title": "魂游 Mod 工坊",
+  "enabled_by_default": true,
+  "skill": "SKILL.md",
+  "tools": [
+    "soulsmod__get_state",
+    "soulsmod__configure_project",
+    "soulsmod__scan_registry",
+    "soulsmod__inspect_regulation",
+    "soulsmod__param_diff_merge",
+    "soulsmod__hks_audit",
+    "soulsmod__hks_merge_function",
+    "soulsmod__container_io",
+    "soulsmod__generate_weapon_list_lua",
+    "soulsmod__build_pack"
+  ]
+}

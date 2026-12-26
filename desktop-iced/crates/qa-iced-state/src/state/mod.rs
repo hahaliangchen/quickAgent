@@ -7,6 +7,7 @@ mod db_diagnosis;
 mod design_studio;
 mod medical_studio;
 mod nes_studio;
+mod soulsmod_studio;
 mod studio3d;
 mod editor;
 mod event_index;
@@ -30,6 +31,7 @@ pub use db_diagnosis::*;
 pub use design_studio::*;
 pub use medical_studio::*;
 pub use nes_studio::*;
+pub use soulsmod_studio::*;
 pub use studio3d::*;
 pub use editor::*;
 pub use event_index::EventIndex;
@@ -250,6 +252,7 @@ pub struct AppRuntime {
     pub design_studio: DesignStudioState,
     pub medical_studio: MedicalStudioState,
     pub nes_studio: NesStudioState,
+    pub soulsmod_studio: SoulsModStudioState,
     pub studio3d: Studio3DState,
     /// Most recently active concrete Office Studio app (Word/Excel/Design/NES/etc.) so switching
     /// back from Home/Code/Git resumes where the user left off instead of dropping them at the hub.
@@ -561,6 +564,7 @@ impl AppRuntime {
                 | ActiveDock::Medical
                 | ActiveDock::Nes
                 | ActiveDock::Studio3D
+                | ActiveDock::SoulsMod
         ) || (self.active_dock == ActiveDock::Workbench
             && self.workbench_mode == WorkbenchMode::Flows)
     }
@@ -715,14 +719,24 @@ impl AppRuntime {
                     None
                 }
             }
+            "soulsmod" => {
+                if let Some(s) = self.soulsmod_studio.running_summary() {
+                    Some(s)
+                } else if is_last {
+                    Some("魂游 Mod 工坊".into())
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
 
     /// List all currently active/open Office Studio apps, with `last_office_dock` prioritized first.
     pub fn running_office_apps(&self) -> Vec<(ActiveDock, &'static str, &'static str, String)> {
-        const ORDER: [ActiveDock; 10] = [
+        const ORDER: [ActiveDock; 11] = [
             ActiveDock::Studio3D,
+            ActiveDock::SoulsMod,
             ActiveDock::Nes,
             ActiveDock::Word,
             ActiveDock::Excel,
@@ -1159,6 +1173,7 @@ impl AppRuntime {
                 | ActiveDock::Medical
                 | ActiveDock::Nes
                 | ActiveDock::Studio3D
+                | ActiveDock::SoulsMod
                 | ActiveDock::Word
                 | ActiveDock::Excel
                 | ActiveDock::Pdf

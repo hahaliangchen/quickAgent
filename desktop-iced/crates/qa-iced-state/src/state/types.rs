@@ -30,6 +30,7 @@ pub enum ActiveDock {
     Medical,
     Nes,
     Studio3D,
+    SoulsMod,
 }
 
 impl ActiveDock {
@@ -47,6 +48,7 @@ impl ActiveDock {
                 | Self::Medical
                 | Self::Nes
                 | Self::Studio3D
+                | Self::SoulsMod
         )
     }
 
@@ -68,6 +70,7 @@ impl ActiveDock {
             Self::Medical => Some("medical"),
             Self::Nes => Some("nes"),
             Self::Studio3D => Some("studio3d"),
+            Self::SoulsMod => Some("soulsmod"),
             _ => None,
         }
     }
@@ -84,6 +87,7 @@ impl ActiveDock {
             "medical" => Some(Self::Medical),
             "nes" => Some(Self::Nes),
             "studio3d" => Some(Self::Studio3D),
+            "soulsmod" => Some(Self::SoulsMod),
             _ => None,
         }
     }
@@ -100,6 +104,7 @@ impl ActiveDock {
             Self::Medical => Some("医学工作台"),
             Self::Nes => Some("复古游戏机"),
             Self::Studio3D => Some("建模工厂"),
+            Self::SoulsMod => Some("魂游 Mod 工坊"),
             _ => None,
         }
     }

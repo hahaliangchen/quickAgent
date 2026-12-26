@@ -175,6 +175,7 @@ static STUDIO_DESIGN_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/d
 static STUDIO_MEDICAL_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/medical.png");
 static STUDIO_NES_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/nes.png");
 static STUDIO_3D_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/studio3d.png");
+static STUDIO_SOULSMOD_PNG: &[u8] = include_bytes!("../../../assets/studio-icons/soulsmod.png");
 
 /// Decode an embedded HD RGBA PNG, area-downsample in premultiplied space to `dst_px`,
 /// restore straight RGBA, and bleed transparent neighbor RGB so GPU bilinear sampling has zero fringe.
@@ -1667,6 +1668,8 @@ fn studio_png_bytes(slot_id: &str) -> Option<&'static [u8]> {
         Some(STUDIO_NES_PNG)
     } else if lower == "studio3d" || lower == "3d" || lower == "blender" || lower == "glb" || lower == "obj" {
         Some(STUDIO_3D_PNG)
+    } else if lower == "soulsmod" || lower == "elden" || lower == "souls" || lower == "modstudio" {
+        Some(STUDIO_SOULSMOD_PNG)
     } else {
         None
     }

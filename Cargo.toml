@@ -16,6 +16,7 @@ members = [
     "crates/qa-plugin-design",
     "crates/qa-plugin-medical",
     "crates/qa-plugin-nes",
+    "crates/qa-plugin-soulsmod",
     "crates/qa-plugin-ssh",
 ]
 exclude = ["desktop-iced"]
@@ -96,6 +97,7 @@ qa-code-index = { path = "crates/qa-code-index" }
 qa-hermitcrab = { path = "crates/qa-hermitcrab", optional = true }
 qa-plugin-medical = { path = "crates/qa-plugin-medical" }
 qa-plugin-nes = { path = "crates/qa-plugin-nes" }
+qa-plugin-soulsmod = { path = "crates/qa-plugin-soulsmod" }
 qa-plugin-ssh = { path = "crates/qa-plugin-ssh" }
 
 [dev-dependencies]

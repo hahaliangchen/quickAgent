@@ -934,6 +934,7 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         ActiveDock::Medical => medical_context(&app.medical_studio),
         ActiveDock::Nes => nes_context(&app.nes_studio),
         ActiveDock::Studio3D => studio3d_context(&app.studio3d),
+        ActiveDock::SoulsMod => soulsmod_context(&app.soulsmod_studio),
         _ => return None,
     };
 
@@ -941,6 +942,21 @@ pub(super) fn derive_active_studio_context(app: &AppRuntime) -> Option<StudioCon
         None
     } else {
         Some(ctx)
+    }
+}
+
+fn soulsmod_context(st: &crate::state::SoulsModStudioState) -> StudioContextTag {
+    let summary = st
+        .running_summary()
+        .unwrap_or_else(|| "待扫描 Mod 目录".into());
+    StudioContextTag {
+        id: format!("soulsmod:{}:{}", st.active_tab, summary),
+        badge: "魂游 Mod 工坊".into(),
+        detail: summary.clone(),
+        prompt_text: format!(
+            "当前处于纯 Rust 魂游 Mod AI 工坊（当前页签：{}，{}）。Mod A: `{}`，Mod B: `{}`，输出目录: `{}`。可直接调用 `soulsmod__configure_project`、`soulsmod__scan_registry`、`soulsmod__inspect_regulation`、`soulsmod__param_diff_merge`、`soulsmod__hks_audit`、`soulsmod__hks_merge_function`、`soulsmod__container_io` 与 `soulsmod__build_pack` 自动完成 regulation.bin 解析合并、5 万行 c0000.hks 内存槽位/骑马下马信号体检与 ModEngine2 出包。",
+            st.active_tab, summary, st.mod_a_dir, st.mod_b_dir, st.output_dir,
+        ),
     }
 }
 

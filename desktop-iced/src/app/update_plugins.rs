@@ -51,6 +51,9 @@ impl QuickAgentApp {
                 if slot_id == "studio3d" {
                     return self.update(Message::Studio3D(Studio3DMessage::Enter));
                 }
+                if slot_id == "soulsmod" {
+                    return self.update(Message::SoulsMod(SoulsModMessage::Enter));
+                }
                 // If another Studio app already has an active session/document open, resume it
                 // directly so navigating back never feels like losing work.
                 if self.state.running_office_summary(&slot_id).is_some()

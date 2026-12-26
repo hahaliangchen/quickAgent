@@ -39,6 +39,7 @@ mod update_preview;
 pub(crate) const SIDEBAR_TASK_LIMIT: usize = 200;
 mod update_shell;
 mod update_shortcuts;
+mod update_soulsmod;
 mod update_studio3d;
 mod session_switch;
 mod update_ssh;
@@ -239,6 +240,7 @@ impl QuickAgentApp {
             Message::Design(message) => self.update_design(message),
             Message::Medical(message) => self.update_medical(message),
             Message::Nes(message) => self.update_nes(message),
+            Message::SoulsMod(message) => self.update_soulsmod(message),
             Message::Studio3D(message) => self.update_studio3d(message),
             msg @ (
                 Message::KernelConnected(..)

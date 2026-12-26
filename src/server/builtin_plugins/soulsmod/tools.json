@@ -1,0 +1,136 @@
+[
+  {
+    "name": "soulsmod__get_state",
+    "description": "Get the current SoulsMod Studio workspace state, configured Mod A / Mod B / Vanilla directories, auto-discovered runtime libraries (oo2core, libzstd, Paramdex, WitchyBND, ModEngine2), and latest scan summary.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "soulsmod__configure_project",
+    "description": "Configure Mod A, Mod B, optional Vanilla base, and output ModEngine2 directories, and auto-discover local oo2core_6_win64.dll, libzstd.dll, Paramdex, WitchyBND, and ModEngine2.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "vanilla_dir": { "type": "string", "description": "Optional unpacked vanilla game/mod directory for 3-way diff." },
+        "mod_a_dir": { "type": "string", "description": "Primary Mod A directory (e.g. Convergence / 法魂 / overhaul)." },
+        "mod_b_dir": { "type": "string", "description": "Secondary Mod B directory (e.g. Deflect Me Not / 只狼弹刀)." },
+        "output_dir": { "type": "string", "description": "Destination folder where merged ModEngine2 pack and config_eldenring.toml will be built." },
+        "mod_a_label": { "type": "string" },
+        "mod_b_label": { "type": "string" },
+        "tools_dir": { "type": "string", "description": "Optional directory to scan for oo2core_6_win64.dll, libzstd.dll, Paramdex, WitchyBND, ModEngine2." }
+      }
+    }
+  },
+  {
+    "name": "soulsmod__scan_registry",
+    "description": "Scan configured Mod A / Mod B / Vanilla folders to build the unified Elden Ring Asset & Signal Registry: file/material/sound conflicts, native regulation.bin PARAM tables, BND4/DCX container manifests (.behbnd/.anibnd), and HKS memory-slot/SpEffect/Ride-guard conflict audit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "soulsmod__inspect_regulation",
+    "description": "Decrypt and inspect an Elden Ring regulation.bin natively (AES-256-CBC + DCX + BND4 + PARAM + Paramdex XML fields). Omit `table` to list all ~194 PARAM tables; specify `table` (e.g. `SpEffectParam`, `BehaviorParam_PC`, `EquipParamWeapon`) to query decoded rows.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "Path to regulation.bin." },
+        "table": { "type": "string", "description": "Optional PARAM table stem name, e.g. SpEffectParam." },
+        "row_id": { "type": "integer", "description": "Optional exact row ID filter." },
+        "name_contains": { "type": "string", "description": "Optional substring filter on row name." },
+        "limit": { "type": "integer", "description": "Max rows returned (default 20, max 100)." }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "soulsmod__param_diff_merge",
+    "description": "Perform 3-way (or 2-way) binary diff and merge of two regulation.bin files with Paramdex field-level conflict reporting and optional colliding ID remapping (`id_remaps`). Optionally writes a valid re-encrypted regulation.bin to `write_to`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "vanilla_regulation": { "type": "string" },
+        "mod_a_regulation": { "type": "string" },
+        "mod_b_regulation": { "type": "string" },
+        "prefer": { "type": "string", "enum": ["a", "b"], "description": "Tie-break preference for unremapped conflicting rows (default `a`)." },
+        "id_remaps": {
+          "type": "object",
+          "description": "Map of param_name -> { old_mod_b_id_str: new_id_int } to relocate colliding Mod B rows cleanly."
+        },
+        "write_to": { "type": "string", "description": "Optional output path to write the merged encrypted regulation.bin." }
+      },
+      "required": ["mod_a_regulation", "mod_b_regulation"]
+    }
+  },
+  {
+    "name": "soulsmod__hks_audit",
+    "description": "Slice 30k-60k line c0000.hks / Lua scripts by function, perform 3-way auto-merge, and run the Havok Memory-Slot (`SetVariable`), `SpEffect`, Lua global, and critical Ride/Dismount `Fire(...)` redline auditor. Pass `inspect_function` to retrieve both Mod A and Mod B bodies of a specific conflicting function.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "vanilla_hks": { "type": "string" },
+        "mod_a_hks": { "type": "string" },
+        "mod_b_hks": { "type": "string" },
+        "prefer": { "type": "string", "enum": ["a", "b"] },
+        "inspect_function": { "type": "string", "description": "Optional conflicting function name to return exact Mod A & Mod B Lua bodies." }
+      },
+      "required": ["mod_a_hks", "mod_b_hks"]
+    }
+  },
+  {
+    "name": "soulsmod__hks_merge_function",
+    "description": "Surgically replace a single conflicting Lua function in the active merged HKS buffer (or `target_hks`) with Lua block/brace balance validation, preventing syntax errors or broken state machines.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "function_name": { "type": "string" },
+        "new_body": { "type": "string", "description": "Complete merged `function Name(...) ... end` Lua block." },
+        "target_hks": { "type": "string", "description": "Optional explicit HKS file path instead of the in-memory merged buffer." },
+        "write_to": { "type": "string", "description": "Optional path to persist the updated HKS script." }
+      },
+      "required": ["function_name", "new_body"]
+    }
+  },
+  {
+    "name": "soulsmod__container_io",
+    "description": "Inspect, unpack, or repack FromSoftware BND4/DCX containers (`.behbnd.dcx`, `.anibnd.dcx`, `.msgbnd.dcx`, `.tpf.dcx`, `.matbinbnd.dcx`) using pure Rust DFLT or dynamic local Oodle/Zstd codecs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "op": { "type": "string", "enum": ["inspect", "unpack", "repack"] },
+        "container_path": { "type": "string" },
+        "out_dir": { "type": "string" },
+        "template_container": { "type": "string" },
+        "in_dir": { "type": "string" },
+        "out_container": { "type": "string" }
+      },
+      "required": ["op"]
+    }
+  },
+  {
+    "name": "soulsmod__generate_weapon_list_lua",
+    "description": "Auto-generate a complete VIZZO Deflection `WeaponIDList.lua` table (Motion1H, Motion2H, PhysGuard, StaminaGuard, SPMotion, STR/DEX/INT/FTH/ARC, AOW) directly from a `regulation.bin`'s `EquipParamWeapon` via Paramdex.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "regulation_path": { "type": "string", "description": "Path to merged or Convergence regulation.bin." },
+        "write_to": { "type": "string", "description": "Optional output Lua path (e.g. _Deflection/CustomWeaponIDList.lua)." }
+      },
+      "required": ["regulation_path"]
+    }
+  },
+  {
+    "name": "soulsmod__build_pack",
+    "description": "Assemble the final runnable ModEngine2 merged mod folder (`mod/regulation.bin`, `mod/action/script/c0000.hks`, materials/VFX/audio assets, and `config_eldenring.toml`).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prefer": { "type": "string", "enum": ["a", "b"] },
+        "id_remaps": { "type": "object" }
+      }
+    }
+  }
+]

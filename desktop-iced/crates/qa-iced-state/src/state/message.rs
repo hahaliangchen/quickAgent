@@ -54,6 +54,7 @@ pub enum Message {
     Design(DesignMessage),
     Medical(MedicalMessage),
     Nes(NesMessage),
+    SoulsMod(SoulsModMessage),
     Studio3D(Studio3DMessage),
     SetOfficeFilter(String),
     SetOfficeSearch(String),

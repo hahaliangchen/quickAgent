@@ -9,6 +9,7 @@ pub(super) mod menu_icons;
 mod nes;
 mod pdf;
 mod ppt;
+mod soulsmod;
 mod studio3d;
 mod studio_home;
 mod word;
@@ -22,6 +23,7 @@ pub use medical::view_medical_studio;
 pub use nes::view_nes_studio;
 pub use pdf::view_pdf_studio;
 pub use ppt::view_ppt_studio;
+pub use soulsmod::view_soulsmod_studio;
 pub use studio3d::view_studio3d;
 pub use word::view_word_studio;
 

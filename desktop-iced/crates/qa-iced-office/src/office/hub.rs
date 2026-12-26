@@ -16,7 +16,7 @@ struct HubModuleSpec {
     formats: &'static str,
 }
 
-const HUB_MODULES: [HubModuleSpec; 10] = [
+const HUB_MODULES: [HubModuleSpec; 11] = [
     HubModuleSpec {
         slot_id: "word",
         title: "Word 文档",
@@ -77,6 +77,12 @@ const HUB_MODULES: [HubModuleSpec; 10] = [
         subtitle: "纯 Rust WGPU 4×MSAA 实时 PBR 建模与光影引擎、三维拖拽、场景大纲与 glTF / OBJ 资产互通",
         formats: ".glb / .obj",
     },
+    HubModuleSpec {
+        slot_id: "soulsmod",
+        title: "魂游 Mod 工坊",
+        subtitle: "纯 Rust regulation.bin 解密合并、5 万行 HKS 内存槽位与动作信号体检、容器整合与 ModEngine2 出包",
+        formats: ".bin / .hks / .dcx",
+    },
 ];
 
 fn render_module_card<'a>(
@@ -121,6 +127,14 @@ fn render_module_card<'a>(
             .into()
     } else if spec.slot_id == "studio3d" {
         text("点击直接进入建模工厂")
+            .size(10.8)
+            .font(ui_font())
+            .wrapping(text::Wrapping::None)
+            .shaping(text::Shaping::Advanced)
+            .color(brand_deep.scale_alpha(0.85))
+            .into()
+    } else if spec.slot_id == "soulsmod" {
+        text("点击直接进入 Mod 工坊")
             .size(10.8)
             .font(ui_font())
             .wrapping(text::Wrapping::None)

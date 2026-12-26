@@ -508,6 +508,7 @@ pub(super) fn parse_dock(raw: &str) -> Result<ActiveDock> {
         "design" | "svg" | "vector" => Ok(ActiveDock::Design),
         "medical" | "dicom" | "dcm" => Ok(ActiveDock::Medical),
         "nes" | "fc" | "famicom" => Ok(ActiveDock::Nes),
+        "soulsmod" | "elden" | "modstudio" => Ok(ActiveDock::SoulsMod),
         "studio3d" | "3d" | "blender" => Ok(ActiveDock::Studio3D),
         other => bail!("unknown dock `{other}` (expected home|workbench|git|ssh|office|plugins|design|medical|nes|studio3d)"),
     }

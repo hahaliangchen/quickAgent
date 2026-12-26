@@ -45,6 +45,7 @@ pub mod medical_client;
 pub mod memory;
 pub mod nes_client;
 pub mod os_and_paths;
+pub mod soulsmod_client;
 pub mod storage_root;
 pub mod types_and_parsers;
 pub mod updater;

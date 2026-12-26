@@ -228,6 +228,7 @@ impl QuickAgentApp {
             design_studio: DesignStudioState::default(),
             medical_studio: MedicalStudioState::default(),
             nes_studio: NesStudioState::default(),
+            soulsmod_studio: SoulsModStudioState::default(),
             studio3d: {
                 let mut st = Studio3DState::default();
                 if load_prefs {
@@ -958,6 +959,7 @@ impl QuickAgentApp {
             ActiveDock::Design => views::office::view_design_studio(&self.state, p),
             ActiveDock::Medical => views::office::view_medical_studio(&self.state, p),
             ActiveDock::Nes => views::office::view_nes_studio(&self.state, p),
+            ActiveDock::SoulsMod => views::office::view_soulsmod_studio(&self.state, p),
             ActiveDock::Studio3D => views::office::view_studio3d(&self.state, p),
         };
 

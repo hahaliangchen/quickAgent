@@ -1185,6 +1185,7 @@ dependencies = [
  "qa-hermitcrab",
  "qa-plugin-medical",
  "qa-plugin-nes",
+ "qa-plugin-soulsmod",
  "qa-plugin-ssh",
  "rand 0.10.4",
  "regex",
@@ -6416,6 +6417,24 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "windows-sys 0.61.2",
+ "zip 4.6.1",
+]
+
+[[package]]
+name = "qa-plugin-soulsmod"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.4",
+ "anyhow",
+ "axum",
+ "chrono",
+ "flate2",
+ "libloading",
+ "quick-xml 0.41.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "zip 4.6.1",
 ]
 
